@@ -1,0 +1,124 @@
+namespace media.ivfwriter
+
+/// KEY_FRAME is a VP8 payload that starts a key frame.
+priv const KEY_FRAME: [u8; 5] = [0x98, 0x36, 0xbe, 0x88, 0x9e]
+
+/// DELTA_FRAME is a VP8 payload that starts another frame.
+priv const DELTA_FRAME: [u8; 5] = [0x98, 0x36, 0xbe, 0x89, 0x9e]
+
+/// CONTINUATION is a VP8 payload that starts no partition.
+priv const CONTINUATION: [u8; 5] = [0x88, 0x36, 0xbe, 0x89, 0x9e]
+
+/// packet returns a packet with the payload.
+priv fn packet(payload: [u8], timestamp: u32, marker: bool) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { marker, payload_type: 96, sequence_number: 1, timestamp, ssrc: 3 }, payload: payload.to_vec() }
+}
+
+/// read_frames returns the frames of a whole file.
+priv fn read_frames(file: [u8]) -> Vec<media.ivfreader.Frame> fails { media.Error } {
+    let r = media.ivfreader.Reader.new()
+    r.push(file)
+    r.finish()
+    let frames: Vec<media.ivfreader.Frame> = []
+    while r.next()? is .Some(frame) { frames.push(frame.clone()) }
+    frames
+}
+
+test "the file header names the codec and the video" {
+    let w = Writer.new(Options { codec: .Av1 })?
+    assert w.file_header() == [
+        0x44, 0x4b, 0x49, 0x46, 0, 0, 0x20, 0, 0x41, 0x56, 0x30, 0x31, 0x80, 2, 0xe0, 1, 0x1e, 0, 0, 0, 1, 0, 0, 0, 0x84, 3, 0, 0, 0, 0, 0, 0,
+    ]
+    let r = media.ivfreader.Reader.new()
+    r.push(Writer.new(Options { codec: .Vp9, width: 1920, height: 1080, timebase_numerator: 2, timebase_denominator: 50 })?.file_header())
+    let .Some(header) = r.file_header()? else { fail media.Error.UnexpectedEnd }
+    assert header.four_cc == "VP90" && header.width == 1920 && header.height == 1080
+    assert header.timebase_numerator == 2 && header.timebase_denominator == 50
+}
+
+test "a timebase has no zeros" {
+    assert (try Writer.new(Options { timebase_numerator: 0 })).err() == .Some(.InvalidTimebase)
+    assert (try Writer.new(Options { timebase_denominator: 0 })).err() == .Some(.InvalidTimebase)
+}
+
+test "VP8 starts at a key frame and skips packets of unknown frames" {
+    let w = Writer.new(Options {})?
+    assert w.push(packet([], 0, true))?.is_empty()
+    for payload in [DELTA_FRAME, CONTINUATION] { assert w.push(packet(payload, 5, true))?.is_empty() }
+    assert w.push(packet(KEY_FRAME, 9000, true))? == [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x9e]
+    assert w.push(packet(CONTINUATION, 18000, true))?.is_empty()
+
+    // The second frame has two packets, 1.2 seconds after the first one.
+    assert w.push(packet(DELTA_FRAME, 117000, false))?.is_empty()
+    assert w.push(packet(CONTINUATION, 117000, true))? == [4, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0x89, 0x9e, 0x89, 0x9e]
+    assert w.finish() == media.Patch { offset: 24, data: [2, 0, 0, 0] }
+}
+
+test "a VP8 payload may hold only a descriptor" {
+    for payload in [b"\x10".to_vec(), b"\x90\x00".to_vec(), b"\x90\x80\x05".to_vec()] {
+        let w = Writer.new(Options {})?
+        assert w.push(packet(payload, 0, true))?.is_empty()
+    }
+}
+
+test "VP9 starts at a frame that refers to no other" {
+    let w = Writer.new(Options { codec: .Vp9 })?
+    assert w.push(packet([0x4c, 1], 0, true))?.is_empty()
+    assert w.push(packet([0x04, 1], 0, true))?.is_empty()
+    assert w.push(packet([0x08, 1, 2], 0, false))?.is_empty()
+    assert w.push(packet([0x04, 3], 0, true))? == [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]
+    assert w.push(packet([0x4c, 4], 3000, true))? == [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4]
+}
+
+test "AV1 frames start with a temporal delimiter" {
+    let w = Writer.new(Options { codec: .Av1 })?
+    assert w.push(packet([0x08, 1, 0x20], 0, true))? == [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0, 0x22, 0]
+}
+
+test "AV1 units in fragments wait for the marker" {
+    let w = Writer.new(Options { codec: .Av1 })?
+    for payload in [b"\x48\x02\x00\x01".to_vec(), b"\xc0\x02\x02\x03".to_vec(), b"\xc0\x02\x04\x04".to_vec(), b"\x80\x01\x05".to_vec()] {
+        assert w.push(packet(payload, 0, false))?.is_empty()
+    }
+    assert w.push(packet([0x08, 1, 0x20], 0, true))? == [
+        12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0, 0x02, 6, 1, 2, 3, 4, 4, 5, 0x22, 0,
+    ]
+}
+
+test "AV1 starts at a sequence and refuses broken units" {
+    let w = Writer.new(Options { codec: .Av1 })?
+    assert w.push(packet([0x10, 0x20, 1], 0, true))?.is_empty()
+    assert w.push(packet([0x10, 0x08, 1], 0, true))? == [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0, 0x0a, 1, 1]
+    assert (try w.push(packet([0x08, 2, 0xff], 0, true))).err() == .Some(.UnexpectedEnd)
+    assert (try w.push(packet([0x08, 1, 0xff], 0, true))).err() == .Some(.InvalidUnit)
+}
+
+test "a file returns its frames and its patched count" {
+    let options: Vec<Options> = [Options {}, Options { timebase_denominator: 90000, timing: .Direct }]
+    for option in options {
+        // Write five frames of three packets, across the wrap of the clock.
+        let w = Writer.new(option)?
+        let file = w.file_header()
+        let start: u32 = 0xffff_f000
+        for i in 0..5u64 {
+            let timestamp = start.wrapping_add((i * 3000).to_u32())
+            file.push_bytes(w.push(packet([0x10, (i * 2).to_u8(), 1], timestamp, false))?)
+            file.push_bytes(w.push(packet([0x00, 2], timestamp, false))?)
+            file.push_bytes(w.push(packet([0x00, 3], timestamp, true))?)
+        }
+        let patch = w.finish()
+        for i in 0..patch.data.len() { file[patch.offset + i] = patch.data[i] }
+
+        // Read them back.
+        let frames = read_frames(file)?
+        assert frames.map { frame => frame.data.clone() } == [[0, 1, 2, 3], [2, 1, 2, 3], [4, 1, 2, 3], [6, 1, 2, 3], [8, 1, 2, 3]]
+        let r = media.ivfreader.Reader.new()
+        r.push(file)
+        assert r.file_header()?.map { move header => header.frame_count } == .Some(5)
+        if option.timing == .Direct {
+            assert std.bytes.load_u64_le(file, 32 + 4 * 16 + 4) == 12000
+        } else {
+            assert frames.map { frame => frame.timestamp } == [0, 30, 60, 90, 120]
+        }
+    }
+}

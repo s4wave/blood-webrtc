@@ -1,0 +1,89 @@
+namespace media.ivfreader
+
+/// FILE_HEADER describes 29 frames of 176 by 144 pixels in VP8 with a timebase of 1000 over 30000.
+priv const FILE_HEADER: [u8; 32] = [
+    0x44, 0x4b, 0x49, 0x46, 0x00, 0x00, 0x20, 0x00, 0x56, 0x50, 0x38, 0x30, 0xb0, 0x00, 0x90, 0x00,
+    0x30, 0x75, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+/// file_with returns a file with the header and the bytes behind it.
+priv fn file_with(rest: [u8]) -> Vec<u8> {
+    let file = FILE_HEADER[..].to_vec()
+    file.push_bytes(rest)
+    file
+}
+
+test "the file header describes the video" {
+    let r = Reader.new()
+    r.push(FILE_HEADER[..31])
+    assert r.file_header()?.is_none() && r.next()?.is_none()
+    r.push(FILE_HEADER[31..])
+    let header = FileHeader {
+        four_cc: "VP80", width: 176, height: 144, timebase_denominator: 30000, timebase_numerator: 1000, frame_count: 29,
+    }
+    assert r.file_header()? == .Some(header.clone()) && r.file_header()? == .Some(header)
+    assert r.bytes_read() == 32
+    r.finish()
+    assert r.next()?.is_none()
+}
+
+test "frames arrive in chunks of any size" {
+    let file = file_with([4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9])
+    let frames: Vec<Frame> = [
+        Frame { timestamp: 0, data: [0xde, 0xad, 0xbe, 0xef] }, Frame { timestamp: 30, data: [] }, Frame { timestamp: 210, data: [9] },
+    ]
+    for chunk in 1..80u64 {
+        let r = Reader.new()
+        let found: Vec<Frame> = []
+        let at: u64 = 0
+        while at < file.len() {
+            let end = std.num.min(at + chunk, file.len())
+            r.push(file[at..end])
+            while r.next()? is .Some(frame) { found.push(frame.clone()) }
+            at = end
+        }
+        r.finish()
+        assert found == frames && r.next()?.is_none() && r.bytes_read() == file.len()
+    }
+}
+
+test "headers with another format, version or timebase are refused" {
+    let cases: Vec<(u64, u8, media.Error)> = [(0, 0, .InvalidSignature), (4, 3, .UnsupportedVersion { version: 3 })]
+    for case in cases {
+        let file = file_with([])
+        file[case.0] = case.1
+        let r = Reader.new()
+        r.push(file)
+        assert (try r.file_header()).err() == .Some(case.2)
+    }
+    for start in [16u64, 20] {
+        let file = file_with([])
+        for i in 0..4u64 { file[start + i] = 0 }
+        let r = Reader.new()
+        r.push(file)
+        assert (try r.next()).err() == .Some(.InvalidTimebase)
+    }
+}
+
+test "a file that ends inside a header or frame fails" {
+    let rests: Vec<Vec<u8>> = [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad]]
+    for rest in rests {
+        let r = Reader.new()
+        r.push(file_with(rest))
+        assert r.next()?.is_none()
+        r.finish()
+        assert (try r.next()).err() == .Some(.UnexpectedEnd)
+    }
+    for size in [0u64, 31] {
+        let r = Reader.new()
+        r.push(FILE_HEADER[..size])
+        r.finish()
+        assert (try r.file_header()).err() == .Some(.UnexpectedEnd)
+    }
+}
+
+test "an absurd presentation time wraps" {
+    let r = Reader.new()
+    r.push(file_with([0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]))
+    assert r.next()?.map { move frame => frame.timestamp } == .Some((std.u64.MAX - 29999) / 1000)
+}

@@ -1,0 +1,43 @@
+/// FileHeader describes the video of an IVF file.
+namespace media.ivfreader
+
+/// FILE_HEADER_SIZE is the size of the header at the start of a file.
+priv const FILE_HEADER_SIZE: u64 = 32
+
+/// FileHeader is the content of the file header.
+@derive(Eq, Show)
+pub struct FileHeader {
+    /// four_cc names the codec, such as VP80, VP90 or AV01.
+    pub four_cc: str
+    /// width is the width of the video in pixels.
+    pub width: u16
+    /// height is the height of the video in pixels.
+    pub height: u16
+    /// timebase_denominator is the denominator of the timebase, and never zero.
+    pub timebase_denominator: u32
+    /// timebase_numerator is the numerator of the timebase, and never zero.
+    pub timebase_numerator: u32
+    /// frame_count is the number of frames that the writer stated, which live writers cannot know.
+    pub frame_count: u32
+}
+
+/// parse_file_header reads a header whose bytes are all present.
+priv fn parse_file_header(data: [u8]) -> FileHeader fails { media.Error } {
+    // Check the format and its version.
+    if !std.bytes.starts_with(data, "DKIF") { fail .InvalidSignature }
+    let version = std.bytes.load_u16_le(data, 4)
+    if version != 0 { fail .UnsupportedVersion { version } }
+
+    // Timestamps are fractions of the timebase.
+    let timebase_denominator = std.bytes.load_u32_le(data, 16)
+    let timebase_numerator = std.bytes.load_u32_le(data, 20)
+    if timebase_denominator == 0 || timebase_numerator == 0 { fail .InvalidTimebase }
+    FileHeader {
+        four_cc: std.text.from_utf8_lossy(data[8..12]),
+        width: std.bytes.load_u16_le(data, 12),
+        height: std.bytes.load_u16_le(data, 14),
+        timebase_denominator,
+        timebase_numerator,
+        frame_count: std.bytes.load_u32_le(data, 24),
+    }
+}

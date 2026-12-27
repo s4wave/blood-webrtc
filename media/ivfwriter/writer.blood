@@ -1,0 +1,191 @@
+/// Writer turns the RTP packets of a video stream into an IVF file.
+namespace media.ivfwriter
+
+/// FRAME_COUNT_OFFSET is the position of the frame count in the file header.
+priv const FRAME_COUNT_OFFSET: u64 = 24
+
+/// UNKNOWN_FRAME_COUNT is the frame count of a file whose header was never completed.
+priv const UNKNOWN_FRAME_COUNT: u32 = 900
+
+/// AV1_NEW_SEQUENCE marks an AV1 payload that starts a coded video sequence.
+priv const AV1_NEW_SEQUENCE: u8 = 0x08
+
+/// AV1_KIND_MASK keeps the type of a unit's first byte.
+priv const AV1_KIND_MASK: u8 = 0x78
+
+/// AV1_SEQUENCE_HEADER is the first byte of a sequence header under that mask.
+priv const AV1_SEQUENCE_HEADER: u8 = 0x08
+
+/// Codec is a video codec that IVF files carry.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// Vp8 is VP8.
+    Vp8
+    /// Vp9 is VP9.
+    Vp9
+    /// Av1 is AV1.
+    Av1
+}
+
+/// Options describes the video and its timing.
+@derive(Copy)
+pub struct Options {
+    /// codec is the codec of the stream.
+    pub codec: Codec = .Vp8
+    /// width is the width in pixels that the header states.
+    pub width: u16 = 640
+    /// height is the height in pixels that the header states.
+    pub height: u16 = 480
+    /// timebase_numerator is the numerator of the timebase.
+    pub timebase_numerator: u32 = 1
+    /// timebase_denominator is the denominator of the timebase.
+    pub timebase_denominator: u32 = 30
+    /// timing states how frames get their presentation time.
+    pub timing: Timing = .Milliseconds
+}
+
+/// Timing is the way a writer turns RTP timestamps into presentation times.
+@derive(Copy, Eq, Show)
+pub enum Timing {
+    /// Milliseconds counts milliseconds since the first frame and multiplies them by the timebase.
+    Milliseconds
+    /// Direct counts ticks of the 90 kHz RTP clock since the first frame, for a timebase of 1/90000.
+    Direct
+}
+
+/// CLOCK_RATE is the rate of the RTP clock of every video codec in WebRTC.
+priv const CLOCK_RATE: u64 = 90000
+
+/// Writer drops packets until the first key frame and joins the packets of each frame after it.
+pub struct Writer {
+    /// options describes the file.
+    priv options: Options
+    /// av1 rebuilds the units of an AV1 stream.
+    priv av1: rtp.codecs.Av1Depacketizer
+    /// frame is the current frame so far.
+    priv frame: Vec<u8>
+    /// first_timestamp is the RTP timestamp of the first frame.
+    priv first_timestamp: u32
+    /// frame_count counts the finished frames.
+    priv frame_count: u64
+    /// has_key_frame reports that a key frame has begun.
+    priv has_key_frame: bool
+}
+
+/// new returns a writer for one file, or fails when the timebase has a zero.
+pub fn Writer.new(options: Options) -> Writer fails { media.Error } {
+    if options.timebase_numerator == 0 || options.timebase_denominator == 0 { fail .InvalidTimebase }
+    Writer { options, av1: rtp.codecs.Av1Depacketizer.new(), frame: [], first_timestamp: 0, frame_count: 0, has_key_frame: false }
+}
+
+/// file_header returns the bytes that start the file.
+/// Their frame count is a placeholder that the patch of finish replaces.
+pub fn Writer.file_header(w: Writer) -> Vec<u8> {
+    // Name the format, its version, the header size and the codec.
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("DKIF")
+    out.push_u16_le(0)
+    out.push_u16_le(32)
+    out.push_str(match w.options.codec {
+        .Vp8 => "VP80",
+        .Vp9 => "VP90",
+        .Av1 => "AV01",
+    })
+
+    // Describe the video.
+    out.push_u16_le(w.options.width)
+    out.push_u16_le(w.options.height)
+    out.push_u32_le(w.options.timebase_denominator)
+    out.push_u32_le(w.options.timebase_numerator)
+    out.push_u32_le(UNKNOWN_FRAME_COUNT)
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+/// push reads the next packet in sequence order and returns the bytes to append to the file, which may be none.
+pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
+    // The packets up to the first finished frame set the start of the clock.
+    if packet.payload.is_empty() { return [] }
+    if w.frame_count == 0 { w.first_timestamp = packet.header.timestamp }
+
+    // Collect the data of the packet.
+    let is_used = match w.options.codec {
+        .Vp8 => w.add_vp8(packet.payload)?,
+        .Vp9 => w.add_vp9(packet.payload)?,
+        .Av1 => w.add_av1(packet.payload)?,
+    }
+    if !is_used || !packet.header.marker { return [] }
+
+    // The marker ends the frame.
+    let data = std.mem.take(mut w.frame)
+    if w.options.codec == .Av1 { data = with_temporal_delimiter(data) }
+    if data.is_empty() { return [] }
+    w.frame_count += 1
+    let out = std.bytes.Bytes.with_capacity(12 + data.len())
+    out.push_u32_le(data.len().to_u32())
+    out.push_u64_le(presentation_time(w.options, packet.header.timestamp.wrapping_sub(w.first_timestamp)))
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+/// finish returns the patch that states the number of frames, for an output that can seek.
+pub fn Writer.finish(move w: Writer) -> media.Patch {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(w.frame_count.to_u32())
+    media.Patch { offset: FRAME_COUNT_OFFSET, data: out.into_vec() }
+}
+
+/// add_vp8 appends the data of a VP8 payload and reports whether it belongs to a frame that the file holds.
+priv fn Writer.add_vp8(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error } {
+    // A payload may hold only a descriptor.
+    let descriptor = rtp.codecs.parse_vp8(payload)?
+    let data = payload[descriptor.size..]
+    if data.is_empty() { return false }
+
+    // The first bit of a frame is zero for a key frame.
+    if !w.has_key_frame && data[0] & 1 != 0 { return false }
+    if w.frame.is_empty() && !descriptor.starts_partition { return false }
+    w.has_key_frame = true
+    w.frame.push_bytes(data)
+    true
+}
+
+/// add_vp9 appends the data of a VP9 payload and reports whether it belongs to a frame that the file holds.
+priv fn Writer.add_vp9(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error } {
+    let descriptor = rtp.codecs.parse_vp9(payload)?
+    if !w.has_key_frame && descriptor.predicted { return false }
+    if w.frame.is_empty() && !descriptor.starts_frame { return false }
+    w.has_key_frame = true
+    w.frame.push_bytes(payload[descriptor.size..])
+    true
+}
+
+/// add_av1 appends the units that an AV1 payload completes and reports whether they belong to a frame that the file holds.
+priv fn Writer.add_av1(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error } {
+    // Read the payload even before the key frame, because its last unit may continue.
+    let units = w.av1.push(payload)?
+    let starts_sequence = !units.is_empty() && units[0] & AV1_KIND_MASK == AV1_SEQUENCE_HEADER
+    if !w.has_key_frame && payload[0] & AV1_NEW_SEQUENCE == 0 && !starts_sequence { return false }
+    w.has_key_frame = true
+    w.frame.push_bytes(units)
+    true
+}
+
+/// with_temporal_delimiter returns the units of a frame behind the unit that starts each frame in a file.
+priv fn with_temporal_delimiter(units: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(units.len() + 2)
+    out.push_bytes([0x12, 0])
+    out.push_bytes(units)
+    out.into_vec()
+}
+
+/// presentation_time returns the time of a frame from the RTP ticks since the first one.
+priv fn presentation_time(options: Options, ticks: u32) -> u64 {
+    match options.timing {
+        .Direct => ticks.to_u64(),
+        .Milliseconds => {
+            let milliseconds = ticks.to_u64() * 1000 / CLOCK_RATE
+            milliseconds * options.timebase_numerator.to_u64() / options.timebase_denominator.to_u64()
+        }
+    }
+}

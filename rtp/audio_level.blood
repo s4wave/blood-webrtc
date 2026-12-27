@@ -1,0 +1,23 @@
+/// AudioLevel travels in the ssrc-audio-level extension.
+namespace rtp
+
+/// AudioLevel is the loudness of a packet, as RFC 6464 describes.
+@derive(Copy, Eq, Show)
+pub struct AudioLevel {
+    /// level is the loudness in decibels under the overload point, from 0 through 127.
+    pub level: u8
+    /// voice reports that the sender detected speech.
+    pub voice: bool
+}
+
+/// encode returns the one-byte value.
+pub fn AudioLevel.encode(a: AudioLevel) -> Vec<u8> fails { Error } {
+    if a.level > 127 { fail .TooLong }
+    [if a.voice { a.level | 128 } else { a.level }]
+}
+
+/// decode reads the value.
+pub fn AudioLevel.decode(value: [u8]) -> AudioLevel fails { Error } {
+    if value.len() < 1 { fail .UnexpectedEnd }
+    AudioLevel { level: value[0] & 127, voice: value[0] & 128 != 0 }
+}

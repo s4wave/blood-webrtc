@@ -1,0 +1,46 @@
+/// Packet is one RTP packet with its payload.
+namespace rtp
+
+/// Packet is a header, a payload and the count of padding bytes behind it.
+@derive(Eq, Show)
+pub struct Packet {
+    /// header is the packet header.
+    pub header: Header
+    /// payload is the codec data without padding.
+    pub payload: Vec<u8> = []
+    /// padding is the number of padding bytes, or zero for none.
+    pub padding: u8 = 0
+}
+
+/// unmarshal reads a whole packet.
+pub fn Packet.unmarshal(packet: [u8]) -> Packet fails { Error } {
+    // Read the header and the padding count in the last byte.
+    let parsed = Header.unmarshal(packet)?
+    let body = packet.len() - parsed.size
+    let padding: u8 = 0
+    if parsed.has_padding {
+        if body == 0 { fail .InvalidPadding }
+        padding = packet[packet.len() - 1]
+        if padding == 0 || padding.to_u64() > body { fail .InvalidPadding }
+    }
+
+    // The payload lies between them.
+    let payload = packet[parsed.size..packet.len() - padding.to_u64()].to_vec()
+    let ParsedHeader { header, .. } = move parsed
+    Packet { header: move header, payload: move payload, padding }
+}
+
+/// marshal returns the packet with zeroed padding.
+pub fn Packet.marshal(p: Packet) -> Vec<u8> fails { Error } {
+    // Write the header and payload.
+    let out = std.bytes.Bytes.with_capacity(MIN_HEADER_SIZE + p.payload.len() + p.padding.to_u64() + 32)
+    p.header.marshal_into(mut out, p.padding > 0)?
+    out.push_bytes(p.payload)
+
+    // The last padding byte counts them all.
+    if p.padding > 0 {
+        for _ in 1..p.padding { out.push_byte(0) }
+        out.push_byte(p.padding)
+    }
+    out.into_vec()
+}

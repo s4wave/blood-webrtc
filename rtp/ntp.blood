@@ -1,0 +1,21 @@
+/// NTP timestamps count seconds since 1900 in 32.32 fixed point.
+namespace rtp
+
+/// NTP_UNIX_OFFSET is the number of seconds from the NTP epoch to the Unix epoch.
+priv const NTP_UNIX_OFFSET: u64 = 2208988800
+
+/// NANOS_PER_SECOND converts seconds to nanoseconds.
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// ntp_from_unix_nanos converts nanoseconds since the Unix epoch, and wraps in 2036 as NTP does.
+pub fn ntp_from_unix_nanos(nanos: u64) -> u64 {
+    let seconds = (nanos / NANOS_PER_SECOND + NTP_UNIX_OFFSET) & 0xffff_ffff
+    let fraction = ((nanos % NANOS_PER_SECOND) << 32) / NANOS_PER_SECOND
+    (seconds << 32) | fraction
+}
+
+/// unix_nanos_from_ntp converts an NTP timestamp and reads a time before 1970 as one after the wrap in 2036.
+pub fn unix_nanos_from_ntp(ntp: u64) -> u64 {
+    let seconds = (ntp >> 32).wrapping_sub(NTP_UNIX_OFFSET) & 0xffff_ffff
+    seconds * NANOS_PER_SECOND + (((ntp & 0xffff_ffff) * NANOS_PER_SECOND) >> 32)
+}

@@ -1,0 +1,114 @@
+/// H265Depacketizer rebuilds the units of an H.265 stream.
+namespace rtp.codecs
+
+/// H265Depacketizer owns the fragments of a unit that has not ended.
+/// It reads streams without decoding order numbers, which WebRTC does not negotiate.
+pub struct H265Depacketizer {
+    /// framing separates the returned units.
+    priv framing: UnitFraming
+    /// partial is the unit so far with its restored header, or empty between units.
+    priv partial: std.bytes.Bytes
+}
+
+/// new returns a depacketizer that waits for the start of a unit.
+pub fn H265Depacketizer.new(framing: UnitFraming) -> H265Depacketizer {
+    H265Depacketizer { framing, partial: std.bytes.Bytes.new() }
+}
+
+/// push reads one payload in sequence order and returns the units that it completes, which may be none.
+/// A failure drops the fragments held so far.
+pub fn H265Depacketizer.push(mut d: H265Depacketizer, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // Take the held fragments, so that only a continuing fragment puts them back.
+    let partial = std.mem.take(mut d.partial)
+    let header = read_h265_header(payload)?
+    if header.is_corrupt { fail .InvalidUnit }
+
+    // Unwrap a payload with control data, whose fields name the type that it hides.
+    if header.kind == H265_PACI {
+        let inner = unwrap_paci(payload, header)?
+        d.partial = move partial
+        return d.push(inner)?
+    }
+    if header.kind == H265_FRAGMENT { return d.push_fragment(move partial, payload)? }
+    if header.kind == H265_AGGREGATE { return split_h265_aggregate(d.framing, payload)? }
+
+    // A plain unit is the whole payload.
+    if payload.len() == 2 { fail .UnexpectedEnd }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    push_unit(mut out, d.framing, payload)
+    out.into_vec()
+}
+
+/// push_fragment appends a fragment and returns the unit when it is complete.
+priv fn H265Depacketizer.push_fragment(mut d: H265Depacketizer, move partial: std.bytes.Bytes, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // No fragment is both the first and the last, because the unit would have fit.
+    if payload.len() < 3 { fail .UnexpectedEnd }
+    let starts = payload[2] & 0x80 != 0
+    let ends = payload[2] & 0x40 != 0
+    if starts && ends { fail .InvalidUnit }
+
+    // The first fragment restores the unit's header.
+    if starts {
+        partial.clear()
+        partial.push_u16_be((std.bytes.load_u16_be(payload, 0) & 0x81ff) | ((payload[2] & 63).to_u16() << 9))
+    }
+    if partial.is_empty() { fail .MissingStart }
+    if partial.len() + payload.len() > MAX_UNIT_BYTES { fail .TooLong }
+    partial.push_bytes(payload[3..])
+
+    // Keep an unfinished unit for the next payload.
+    if !ends {
+        d.partial = move partial
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(partial.len() + 4)
+    push_unit(mut out, d.framing, partial.view_of())
+    out.into_vec()
+}
+
+/// starts_h265_unit reports whether a payload begins a unit.
+pub fn starts_h265_unit(payload: [u8]) -> bool {
+    let .Ok(header) = try read_h265_header(payload) else { return false }
+    header.kind != H265_FRAGMENT || (payload.len() > 2 && payload[2] & 0x80 != 0)
+}
+
+/// split_h265_aggregate returns the units of a payload that holds at least two.
+priv fn split_h265_aggregate(framing: UnitFraming, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // Each unit follows its length and must be a plain unit.
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    let count: u64 = 0
+    let at: u64 = 2
+    while at < payload.len() {
+        // Check that the unit lies in the payload.
+        if at + 2 > payload.len() { fail .UnexpectedEnd }
+        let end = at + 2 + std.bytes.load_u16_be(payload, at).to_u64()
+        if end > payload.len() || end < at + 5 { fail .UnexpectedEnd }
+
+        // Payloads do not nest.
+        let header = read_h265_header(payload[at + 2..end])?
+        if header.is_corrupt || (header.kind >= H265_AGGREGATE && header.kind <= H265_PACI) { fail .InvalidUnit }
+        push_unit(mut out, framing, payload[at + 2..end])
+        count += 1
+        at = end
+    }
+    if count < 2 { fail .InvalidUnit }
+    out.into_vec()
+}
+
+/// unwrap_paci returns the payload behind the control data under its own header.
+priv fn unwrap_paci(payload: [u8], outer: H265Header) -> Vec<u8> fails { rtp.Error } {
+    // The fields hold the corruption bit, the hidden type and the size of the control data.
+    if payload.len() < 4 { fail .UnexpectedEnd }
+    let fields = std.bytes.load_u16_be(payload, 2)
+    let kind = ((fields >> 9) & 63).to_u8()
+    let start = 4 + ((fields >> 4) & 31).to_u64()
+    if kind == H265_PACI { fail .InvalidUnit }
+    if payload.len() < start { fail .UnexpectedEnd }
+
+    // The layer and temporal identifiers stay in the outer header.
+    let header = H265Header { is_corrupt: fields >> 15 == 1, kind, layer: outer.layer, temporal: outer.temporal }
+    let inner = std.bytes.Bytes.with_capacity(payload.len())
+    inner.push_u16_be(h265_header_bits(header))
+    inner.push_bytes(payload[start..])
+    inner.into_vec()
+}

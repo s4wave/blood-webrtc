@@ -1,0 +1,26 @@
+/// AbsCaptureTime travels in the abs-capture-time extension.
+namespace rtp
+
+/// AbsCaptureTime is the time at which the first sender captured a frame.
+@derive(Copy, Eq, Show)
+pub struct AbsCaptureTime {
+    /// ntp is the capture time on the capturing system's clock.
+    pub ntp: u64
+    /// clock_offset is the difference to that clock in 32.32 fixed point, when the sender estimated it.
+    pub clock_offset: Option<i64> = .None
+}
+
+/// encode returns the 8-byte value, or 16 bytes with the clock offset.
+pub fn AbsCaptureTime.encode(t: AbsCaptureTime) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(t.ntp)
+    if t.clock_offset is .Some(offset) { out.push_u64_be(offset.cast_unsigned()) }
+    out.into_vec()
+}
+
+/// decode reads the value with or without the clock offset.
+pub fn AbsCaptureTime.decode(value: [u8]) -> AbsCaptureTime fails { Error } {
+    if value.len() < 8 { fail .UnexpectedEnd }
+    let clock_offset: Option<i64> = if value.len() >= 16 { .Some(std.bytes.load_u64_be(value, 8).cast_signed()) } else { .None }
+    AbsCaptureTime { ntp: std.bytes.load_u64_be(value, 0), clock_offset }
+}

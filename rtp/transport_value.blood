@@ -1,0 +1,34 @@
+/// Transport values let a congestion controller measure the path of each packet.
+namespace rtp
+
+/// ABS_SEND_TIME_MASK keeps the 24 bits of an absolute send time.
+priv const ABS_SEND_TIME_MASK: u64 = 0xff_ffff
+
+/// encode_transport_sequence returns the value of the transport wide congestion control extension.
+pub fn encode_transport_sequence(sequence: u16) -> Vec<u8> {
+    [(sequence >> 8).to_u8(), (sequence & 255).to_u8()]
+}
+
+/// decode_transport_sequence reads the value of the transport wide congestion control extension.
+pub fn decode_transport_sequence(value: [u8]) -> u16 fails { Error } {
+    if value.len() < 2 { fail .UnexpectedEnd }
+    std.bytes.load_u16_be(value, 0)
+}
+
+/// encode_abs_send_time returns the middle 24 bits of the NTP send time, which wrap every 64 seconds.
+pub fn encode_abs_send_time(ntp: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_u24_be(((ntp >> 14) & ABS_SEND_TIME_MASK).to_u32())
+    out.into_vec()
+}
+
+/// decode_abs_send_time completes the send time from the NTP receive time, which must follow it by under 64 seconds.
+pub fn decode_abs_send_time(value: [u8], received_ntp: u64) -> u64 fails { Error } {
+    // Join the bits that the sender left out.
+    if value.len() < 3 { fail .UnexpectedEnd }
+    let sent = (value[0].to_u64() << 16) | std.bytes.load_u16_be(value, 1).to_u64()
+    let ntp = (received_ntp & ~((1u64 << 38) - 1)) | (sent << 14)
+
+    // A time after the arrival belongs to the wrap before it.
+    if ntp > received_ntp { ntp.wrapping_sub(1u64 << 38) } else { ntp }
+}

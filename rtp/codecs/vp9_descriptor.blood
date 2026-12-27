@@ -1,0 +1,157 @@
+/// Vp9Descriptor is the header in front of the VP9 data of a payload.
+namespace rtp.codecs
+
+/// MAX_VP9_SPATIAL_LAYERS is the number of spatial layers that VP9 supports.
+pub const MAX_VP9_SPATIAL_LAYERS: u8 = 5
+
+/// MAX_VP9_REFERENCES is the number of frames that one frame may refer to.
+pub const MAX_VP9_REFERENCES: u64 = 3
+
+/// Vp9Layer places a frame in the temporal and spatial layers of a stream.
+@derive(Copy, Eq, Show)
+pub struct Vp9Layer {
+    /// temporal is the temporal layer.
+    pub temporal: u8
+    /// spatial is the spatial layer.
+    pub spatial: u8
+    /// switching_up reports that a receiver may switch to a higher temporal layer here.
+    pub switching_up: bool
+    /// depends_on_lower reports that the frame refers to the spatial layer under it.
+    pub depends_on_lower: bool
+    /// tl0_picture_index counts frames of the lowest temporal layer, in non flexible mode.
+    pub tl0_picture_index: Option<u8>
+}
+
+/// Vp9Picture is one picture of a repeating group.
+@derive(Eq, Show)
+pub struct Vp9Picture {
+    /// temporal is the temporal layer.
+    pub temporal: u8
+    /// switching_up reports that a receiver may switch to a higher temporal layer here.
+    pub switching_up: bool
+    /// references lists the distances to the pictures that this one refers to.
+    pub references: Vec<u8>
+}
+
+/// Vp9Structure is the scalability structure of a stream.
+@derive(Eq, Show)
+pub struct Vp9Structure {
+    /// spatial_layers is the number of spatial layers, from 1 through 8.
+    pub spatial_layers: u8
+    /// sizes lists the width and height of each spatial layer, or nothing when the sender left them out.
+    pub sizes: Vec<(u16, u16)>
+    /// pictures lists the repeating group.
+    pub pictures: Vec<Vp9Picture>
+}
+
+/// Vp9Descriptor states where a payload belongs.
+@derive(Eq, Show)
+pub struct Vp9Descriptor {
+    /// size is the number of bytes before the VP9 data.
+    pub size: u64
+    /// predicted reports that the frame refers to earlier frames.
+    pub predicted: bool
+    /// flexible reports that the frame names its own references.
+    pub flexible: bool
+    /// starts_frame reports that the data begins a frame of its spatial layer.
+    pub starts_frame: bool
+    /// ends_frame reports that the data ends a frame of its spatial layer.
+    pub ends_frame: bool
+    /// not_reference_for_upper reports that no higher spatial layer refers to this frame.
+    pub not_reference_for_upper: bool
+    /// picture_id is the 7-bit or 15-bit number of the frame, when present.
+    pub picture_id: Option<u16>
+    /// layer places the frame, when present.
+    pub layer: Option<Vp9Layer>
+    /// references lists the distances to the frames that a predicted frame in flexible mode refers to.
+    pub references: Vec<u8>
+    /// structure is the scalability structure, when present.
+    pub structure: Option<Vp9Structure>
+}
+
+/// parse_vp9 reads the descriptor of a payload, whose data starts at the descriptor's size.
+pub fn parse_vp9(payload: [u8]) -> Vp9Descriptor fails { rtp.Error } {
+    // The flags of the first byte announce the optional fields in order.
+    let r = std.bytes.Reader.new(payload)
+    let flags = next_byte(mut r)?
+    let flexible = flags & 0x10 != 0
+    let predicted = flags & 0x40 != 0
+    let picture_id: Option<u16> = if flags & 0x80 != 0 { .Some(read_picture_id(mut r)?) } else { .None }
+    let layer: Option<Vp9Layer> = if flags & 0x20 != 0 { .Some(read_layer(mut r, flexible)?) } else { .None }
+    let references: Vec<u8> = if flexible && predicted { read_references(mut r)? } else { [] }
+    let structure: Option<Vp9Structure> = if flags & 0x02 != 0 { .Some(read_structure(mut r)?) } else { .None }
+
+    // Everything else is VP9 data.
+    Vp9Descriptor {
+        size: payload.len() - r.remaining(),
+        predicted,
+        flexible,
+        starts_frame: flags & 0x08 != 0,
+        ends_frame: flags & 0x04 != 0,
+        not_reference_for_upper: flags & 0x01 != 0,
+        picture_id,
+        layer,
+        references: move references,
+        structure: move structure,
+    }
+}
+
+/// next_byte reads one byte.
+priv fn next_byte(mut r: std.bytes.Reader) -> u8 fails { rtp.Error } {
+    r.u8() ?? fail .UnexpectedEnd
+}
+
+/// read_picture_id reads one byte, or two when the high bit announces the longer form.
+priv fn read_picture_id(mut r: std.bytes.Reader) -> u16 fails { rtp.Error } {
+    let high = next_byte(mut r)?
+    let id = (high & 0x7f).to_u16()
+    if high & 0x80 == 0 { return id }
+    (id << 8) | next_byte(mut r)?.to_u16()
+}
+
+/// read_layer reads the layer indices.
+priv fn read_layer(mut r: std.bytes.Reader, flexible: bool) -> Vp9Layer fails { rtp.Error } {
+    // One byte holds both layers and their flags.
+    let byte = next_byte(mut r)?
+    let spatial = (byte >> 1) & 7
+    if spatial >= MAX_VP9_SPATIAL_LAYERS { fail .InvalidUnit }
+    let tl0_picture_index: Option<u8> = if flexible { .None } else { .Some(next_byte(mut r)?) }
+    Vp9Layer { temporal: byte >> 5, spatial, switching_up: byte & 0x10 != 0, depends_on_lower: byte & 1 != 0, tl0_picture_index }
+}
+
+/// read_references reads up to three distances, each of which announces the next.
+priv fn read_references(mut r: std.bytes.Reader) -> Vec<u8> fails { rtp.Error } {
+    let references: Vec<u8> = []
+    loop {
+        let byte = next_byte(mut r)?
+        references.push(byte >> 1)
+        if byte & 1 == 0 { return references }
+        if references.len() >= MAX_VP9_REFERENCES { fail .InvalidUnit }
+    }
+}
+
+/// read_structure reads the scalability structure.
+priv fn read_structure(mut r: std.bytes.Reader) -> Vp9Structure fails { rtp.Error } {
+    // Read the size of every spatial layer.
+    let flags = next_byte(mut r)?
+    let spatial_layers = (flags >> 5) + 1
+    let sizes: Vec<(u16, u16)> = []
+    if flags & 0x10 != 0 {
+        for _ in 0..spatial_layers {
+            let width = r.u16_be() ?? fail .UnexpectedEnd
+            let height = r.u16_be() ?? fail .UnexpectedEnd
+            sizes.push((width, height))
+        }
+    }
+
+    // Read the group of pictures.
+    let count: u8 = if flags & 0x08 != 0 { next_byte(mut r)? } else { 0 }
+    let pictures: Vec<Vp9Picture> = []
+    for _ in 0..count {
+        let byte = next_byte(mut r)?
+        let references: Vec<u8> = []
+        for _ in 0..(byte >> 2) & 3 { references.push(next_byte(mut r)?) }
+        pictures.push(Vp9Picture { temporal: byte >> 5, switching_up: byte & 0x10 != 0, references: move references })
+    }
+    Vp9Structure { spatial_layers, sizes: move sizes, pictures: move pictures }
+}

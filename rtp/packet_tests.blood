@@ -1,0 +1,111 @@
+namespace rtp
+
+/// RAW_EXTENSION_PACKET carries a block of profile 1 and a 5-byte payload.
+priv fn raw_extension_packet() -> Vec<u8> {
+    [
+        0x90, 0xe0, 0x69, 0x8f, 0xd9, 0xc2, 0x93, 0xda, 0x1c, 0x64, 0x27, 0x82, 0x00, 0x01, 0x00, 0x01,
+        0xff, 0xff, 0xff, 0xff, 0x98, 0x36, 0xbe, 0x88, 0x9e,
+    ]
+}
+
+/// with_block returns a packet whose extension block has the profile and data.
+priv fn with_block(profile: u16, data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x90, 0x60, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3])
+    out.push_u16_be(profile)
+    out.push_u16_be((data.len() / 4).to_u16())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+test "a packet with a raw extension round trips" {
+    let p = Packet.unmarshal(raw_extension_packet())?
+    assert p.header.marker && p.header.payload_type == 96
+    assert p.header.sequence_number == 27023 && p.header.timestamp == 3653407706 && p.header.ssrc == 476325762
+    assert p.header.extensions.form() == .Raw { profile: 1 }
+    assert p.header.extensions.get(0) == .Some([0xff, 0xff, 0xff, 0xff])
+    assert p.payload == [0x98, 0x36, 0xbe, 0x88, 0x9e]
+    assert p.marshal()? == raw_extension_packet()
+}
+
+test "padding is counted by the last byte" {
+    let bytes = raw_extension_packet()
+    bytes[0] = 0xb0
+    for count in 1..6u64 {
+        bytes[24] = count.to_u8()
+        let p = Packet.unmarshal(bytes)?
+        assert p.padding == count.to_u8() && p.payload.len() == 5 - count
+        let marshaled = p.marshal()?
+        assert marshaled.len() == bytes.len() && marshaled[24] == count.to_u8()
+        assert Packet.unmarshal(marshaled)? == p
+    }
+    for count in [0u8, 6, 255] {
+        bytes[24] = count
+        assert (try Packet.unmarshal(bytes)).err() == .Some(.InvalidPadding)
+    }
+}
+
+test "padding needs a body and contains only zeros before its count" {
+    assert (try Packet.unmarshal([0xa0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3])).err() == .Some(.InvalidPadding)
+    let p = Packet { header: Header { payload_type: 0, sequence_number: 1, timestamp: 2, ssrc: 3 }, payload: [9], padding: 4 }
+    assert p.marshal()? == [0xa0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 9, 0, 0, 0, 4]
+}
+
+test "contributing sources round trip up to 15" {
+    let header = Header { payload_type: 0, sequence_number: 0, timestamp: 0, ssrc: 0 }
+    for i in 0..15u64 { header.csrc.push(i.to_u32() + 7) }
+    let p = Packet { header: move header, payload: [1] }
+    assert Packet.unmarshal(p.marshal()?)? == p
+    p.header.csrc.push(1)
+    assert (try p.marshal()).err() == .Some(.InvalidHeader)
+}
+
+test "headers reject bad versions, payload types and truncation" {
+    let bytes = raw_extension_packet()
+    for end in 0..20u64 { assert (try Packet.unmarshal(bytes[0..end])).err() == .Some(.UnexpectedEnd) }
+    bytes[0] = 0x50
+    assert (try Packet.unmarshal(bytes)).err() == .Some(.InvalidVersion { version: 1 })
+    let p = Packet { header: Header { payload_type: 128, sequence_number: 0, timestamp: 0, ssrc: 0 } }
+    assert (try p.marshal()).err() == .Some(.InvalidHeader)
+}
+
+test "one-byte extensions parse with padding between them" {
+    let data: Vec<u8> = [0x10, 0xaa, 0x21, 0xbb, 0xbb, 0x00, 0x00, 0x33, 0xcc, 0xcc, 0xcc, 0xcc]
+    let e = Packet.unmarshal(with_block(PROFILE_ONE_BYTE, data))?.header.extensions.clone()
+    assert e.ids() == [1, 2, 3]
+    assert e.get(1) == .Some([0xaa]) && e.get(2) == .Some([0xbb, 0xbb]) && e.get(3) == .Some([0xcc, 0xcc, 0xcc, 0xcc])
+    assert e.get(4).is_none()
+}
+
+test "one-byte extensions stop at reserved identifiers" {
+    for stop in [0xf0u8, 0x01] {
+        let e = Packet.unmarshal(with_block(PROFILE_ONE_BYTE, [0x10, 0xaa, stop, 0x55]))?.header.extensions.clone()
+        assert e.ids() == [1]
+    }
+}
+
+test "two-byte extensions carry empty and long values" {
+    let data: Vec<u8> = [1, 0, 2, 1, 0xbb, 0, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc]
+    let p = Packet.unmarshal(with_block(PROFILE_TWO_BYTE, data))?
+    assert p.header.extensions.ids() == [1, 2, 3]
+    assert p.header.extensions.get(1) == .Some([])
+    assert Packet.unmarshal(with_block(0x100f, [7, 1, 9, 0]))?.header.extensions.get(7) == .Some([9])
+    p.header.extensions.set(200, Vec.filled<u8>(255, 6))?
+    assert Packet.unmarshal(p.marshal()?)? == p
+}
+
+test "extensions that leave their block fail" {
+    let blocks: Vec<(u16, Vec<u8>)> = [
+        (PROFILE_ONE_BYTE, [0x17, 1, 2, 3]),
+        (PROFILE_TWO_BYTE, [1, 4, 2, 3]),
+        (PROFILE_TWO_BYTE, [1, 1, 2, 3]),
+    ]
+    for block in blocks { assert (try Packet.unmarshal(with_block(block.0, block.1))).err() == .Some(.UnexpectedEnd) }
+}
+
+test "an empty extension block keeps its bit" {
+    for profile in [PROFILE_ONE_BYTE, PROFILE_TWO_BYTE, 0x1234] {
+        let bytes = with_block(profile, [])
+        assert Packet.unmarshal(bytes)?.marshal()? == bytes
+    }
+}

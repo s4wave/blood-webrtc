@@ -1,0 +1,119 @@
+/// H.265 units start with a two-byte header, as RFC 7798 section 1.1.4 describes.
+namespace rtp.codecs
+
+/// H265_VPS is the type of a video parameter set.
+priv const H265_VPS: u8 = 32
+
+/// H265_SPS is the type of a sequence parameter set.
+priv const H265_SPS: u8 = 33
+
+/// H265_PPS is the type of a picture parameter set.
+priv const H265_PPS: u8 = 34
+
+/// H265_ACCESS_DELIMITER is the type of a unit that only separates frames.
+priv const H265_ACCESS_DELIMITER: u8 = 35
+
+/// H265_FILLER is the type of a unit that only fills space.
+priv const H265_FILLER: u8 = 38
+
+/// H265_AGGREGATE is the type of a payload that holds several units.
+priv const H265_AGGREGATE: u8 = 48
+
+/// H265_FRAGMENT is the type of a payload that holds a fragment.
+priv const H265_FRAGMENT: u8 = 49
+
+/// H265_PACI is the type of a payload that puts extra control data before another payload.
+priv const H265_PACI: u8 = 50
+
+/// H265Header is the header of a unit or payload.
+@derive(Copy, Eq, Show)
+priv struct H265Header {
+    /// is_corrupt is the bit that a network element sets on a damaged unit.
+    priv is_corrupt: bool
+    /// kind is the 6-bit type.
+    priv kind: u8
+    /// layer is the 6-bit layer identifier.
+    priv layer: u8
+    /// temporal is the 3-bit temporal identifier plus one.
+    priv temporal: u8
+}
+
+/// read_h265_header reads the header at the start of a unit.
+priv fn read_h265_header(unit: [u8]) -> H265Header fails { rtp.Error } {
+    if unit.len() < 2 { fail .UnexpectedEnd }
+    let bits = std.bytes.load_u16_be(unit, 0)
+    H265Header { is_corrupt: bits >> 15 == 1, kind: ((bits >> 9) & 63).to_u8(), layer: ((bits >> 3) & 63).to_u8(), temporal: (bits & 7).to_u8() }
+}
+
+/// h265_header_bits returns the wire form of a header.
+priv fn h265_header_bits(h: H265Header) -> u16 {
+    let corrupt_bit: u16 = if h.is_corrupt { 0x8000 } else { 0 }
+    corrupt_bit | (h.kind.to_u16() << 9) | (h.layer.to_u16() << 3) | h.temporal.to_u16()
+}
+
+/// parameter_set_id returns the identifier of a parameter set, or nothing for other units and for sets that do not parse.
+priv fn parameter_set_id(unit: [u8]) -> Option<u64> {
+    // A set that does not parse travels like any other unit.
+    let .Ok(header) = try read_h265_header(unit) else { return .None }
+    let id: Option<u64> = match header.kind {
+        32 => (try read_vps_id(unit[2..])).ok(),
+        33 => (try read_sps_id(unit[2..], header.layer)).ok(),
+        34 => (try read_pps_id(unit[2..])).ok(),
+        _ => .None,
+    }
+
+    // The bitstream allows 64 picture sets and 16 of the others.
+    let limit: u64 = if header.kind == H265_PPS { 64 } else { 16 }
+    let .Some(number) = id else { return .None }
+    if number < limit { .Some(number) } else { .None }
+}
+
+/// read_vps_id reads the identifier of a video parameter set.
+priv fn read_vps_id(body: [u8]) -> u64 fails { rtp.Error } {
+    let r = bit_reader(body[0..std.num.min(body.len(), 1)])
+    read_bits(mut r, 4)?
+}
+
+/// read_pps_id reads the identifier of a picture parameter set.
+priv fn read_pps_id(body: [u8]) -> u64 fails { rtp.Error } {
+    let r = bit_reader(strip_emulation(body))
+    read_exp_golomb(mut r)?
+}
+
+/// read_sps_id skips the profile and level of a sequence parameter set to reach its identifier.
+priv fn read_sps_id(body: [u8], layer: u8) -> u64 fails { rtp.Error } {
+    // An enhancement layer may take its profile and level from the video parameter set.
+    let r = bit_reader(strip_emulation(body))
+    skip_bits(mut r, 4)?
+    let sub_layers = read_bits(mut r, 3)?
+    if layer != 0 && sub_layers == 7 { return read_exp_golomb(mut r)? }
+    if sub_layers > 6 { fail .InvalidUnit }
+
+    // Skip the nesting flag, the 88 bits of the general profile and its 8-bit level.
+    skip_bits(mut r, 97)?
+    if sub_layers == 0 { return read_exp_golomb(mut r)? }
+
+    // Each sub layer states in two flags whether it repeats the profile and the level, in 8 aligned pairs.
+    let skipped: u64 = 0
+    for _ in 0..sub_layers {
+        if read_flag(mut r)? { skipped += 88 }
+        if read_flag(mut r)? { skipped += 8 }
+    }
+    skip_bits(mut r, (8 - sub_layers) * 2 + skipped)?
+    read_exp_golomb(mut r)?
+}
+
+/// strip_emulation removes each 3 that an encoder put behind two zeros to avoid a start code.
+priv fn strip_emulation(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len())
+    let zeros: u64 = 0
+    for byte in body {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0
+            continue
+        }
+        out.push(byte)
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}

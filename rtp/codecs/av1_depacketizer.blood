@@ -1,0 +1,81 @@
+/// Av1Depacketizer rebuilds the units of an AV1 stream.
+namespace rtp.codecs
+
+/// MAX_AV1_UNIT_BYTES bounds a unit that arrives in fragments, so that a peer cannot exhaust memory.
+pub const MAX_AV1_UNIT_BYTES: u64 = 16777216
+
+/// Av1Depacketizer owns the fragments of a unit that has not ended.
+pub struct Av1Depacketizer {
+    /// partial is the unit so far, or empty between units.
+    priv partial: std.bytes.Bytes
+}
+
+/// new returns a depacketizer that waits for the start of a unit.
+pub fn Av1Depacketizer.new() -> Av1Depacketizer {
+    Av1Depacketizer { partial: std.bytes.Bytes.new() }
+}
+
+/// push reads one payload in sequence order and returns the units that it completes, each with its size.
+/// It skips the rest of a unit whose start did not arrive. A failure drops the fragments held so far.
+pub fn Av1Depacketizer.push(mut d: Av1Depacketizer, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // Take the held fragments, which count only when this payload continues them.
+    let unit = std.mem.take(mut d.partial)
+    if payload.len() < 2 { fail .UnexpectedEnd }
+    let continues = payload[0] & AV1_CONTINUES != 0
+    if continues && payload[0] & AV1_NEW_SEQUENCE != 0 { fail .InvalidUnit }
+    if !continues { unit.clear() }
+
+    // The payload states its number of units, or zero when each unit has a length.
+    let stated = ((payload[0] >> 4) & 3).to_u64()
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    let count: u64 = 0
+    let at: u64 = 1
+    while at < payload.len() {
+        // The last of a stated number of units has no length.
+        count += 1
+        let size = payload.len() - at
+        if count != stated {
+            let length = read_leb128(payload[at..])?
+            at += length.size
+            size = length.value
+        }
+        if size > payload.len() - at { fail .UnexpectedEnd }
+
+        // Join the unit with its earlier fragments, or drop it when they are missing.
+        let is_lost = count == 1 && continues && unit.is_empty()
+        if !is_lost { unit.push_bytes(payload[at..at + size]) }
+        if unit.len() > MAX_AV1_UNIT_BYTES { fail .TooLong }
+        at += size
+
+        // Hold a unit that continues in the next payload.
+        if at == payload.len() && payload[0] & AV1_CONTINUED != 0 {
+            if stated != 0 && count != stated { fail .InvalidUnit }
+            d.partial = move unit
+            return out.into_vec()
+        }
+        if !unit.is_empty() { push_sized_obu(mut out, unit.view_of())? }
+        unit.clear()
+    }
+    if stated != 0 && count != stated { fail .InvalidUnit }
+    out.into_vec()
+}
+
+/// starts_av1_unit reports whether a payload begins with a new unit.
+pub fn starts_av1_unit(payload: [u8]) -> bool {
+    !payload.is_empty() && payload[0] & AV1_CONTINUES == 0
+}
+
+/// push_sized_obu appends a unit with its size and leaves out the units that receivers ignore.
+priv fn push_sized_obu(mut out: std.bytes.Bytes, unit: [u8]) fails { rtp.Error } {
+    // Skip a size that the sender left in the unit, because the payload already delimits it.
+    let header = read_obu_header(unit)?
+    let kind = obu_kind(header)
+    if kind == OBU_TEMPORAL_DELIMITER || kind == OBU_TILE_LIST { return }
+    let start = obu_header_size(header)
+    if header.first & OBU_SIZE_FLAG != 0 { start += read_leb128(unit[start..])?.size }
+
+    // Write the unit in the form that decoders and files expect.
+    push_obu_header(mut out, header, true)
+    push_leb128(mut out, unit.len() - start)
+    out.push_bytes(unit[start..])
+}

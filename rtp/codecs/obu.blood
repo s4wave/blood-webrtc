@@ -1,0 +1,98 @@
+/// Open bitstream units are the packets of the AV1 bitstream.
+namespace rtp.codecs
+
+/// OBU_SEQUENCE_HEADER is the type of a unit that starts a coded video sequence.
+priv const OBU_SEQUENCE_HEADER: u8 = 1
+
+/// OBU_TEMPORAL_DELIMITER is the type of a unit that only separates frames.
+priv const OBU_TEMPORAL_DELIMITER: u8 = 2
+
+/// OBU_TILE_LIST is the type of a unit that RTP does not carry.
+priv const OBU_TILE_LIST: u8 = 8
+
+/// OBU_PADDING is the type of a unit that only fills space.
+priv const OBU_PADDING: u8 = 15
+
+/// OBU_SIZE_FLAG marks a unit whose size follows its header.
+priv const OBU_SIZE_FLAG: u8 = 0x02
+
+/// ObuHeader is the header of a unit.
+@derive(Copy, Eq, Show)
+priv struct ObuHeader {
+    /// first is the leading byte.
+    priv first: u8
+    /// extension holds the layer identifiers, when present.
+    priv extension: Option<u8>
+}
+
+/// read_obu_header reads the header at the start of a unit.
+priv fn read_obu_header(unit: [u8]) -> ObuHeader fails { rtp.Error } {
+    // The leading bit is always zero.
+    if unit.is_empty() { fail .UnexpectedEnd }
+    if unit[0] & 0x80 != 0 { fail .InvalidUnit }
+    if unit[0] & 0x04 == 0 { return ObuHeader { first: unit[0], extension: .None } }
+
+    // A second byte holds the layer identifiers.
+    if unit.len() < 2 { fail .UnexpectedEnd }
+    ObuHeader { first: unit[0], extension: .Some(unit[1]) }
+}
+
+/// obu_kind returns the type of the unit.
+priv fn obu_kind(h: ObuHeader) -> u8 {
+    (h.first >> 3) & 15
+}
+
+/// obu_header_size returns the number of header bytes.
+priv fn obu_header_size(h: ObuHeader) -> u64 {
+    if h.extension.is_some() { 2 } else { 1 }
+}
+
+/// push_obu_header appends the header with the size flag set or cleared.
+priv fn push_obu_header(mut out: std.bytes.Bytes, h: ObuHeader, has_size: bool) {
+    out.push_byte((h.first & ~OBU_SIZE_FLAG) | if has_size { OBU_SIZE_FLAG } else { 0 })
+    if h.extension is .Some(byte) { out.push_byte(byte) }
+}
+
+/// Leb128 is a number with the count of bytes that it took.
+@derive(Copy, Eq, Show)
+priv struct Leb128 {
+    /// value is the number.
+    priv value: u64
+    /// size is the number of bytes.
+    priv size: u64
+}
+
+/// read_leb128 reads a number of at most 8 bytes and 32 bits, as section 4.10.5 of the AV1 specification limits it.
+priv fn read_leb128(data: [u8]) -> Leb128 fails { rtp.Error } {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        if i >= data.len() { fail .UnexpectedEnd }
+        value = value | ((data[i] & 0x7f).to_u64() << (i * 7).to_u8())
+        if data[i] & 0x80 == 0 {
+            if value > 0xffff_ffff { fail .TooLong }
+            return Leb128 { value, size: i + 1 }
+        }
+    }
+    fail .InvalidUnit
+}
+
+/// push_leb128 appends a number in the fewest bytes.
+priv fn push_leb128(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest > 0x7f {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// leb128_size returns the number of bytes that push_leb128 writes.
+priv fn leb128_size(value: u64) -> u64 {
+    let size: u64 = 1
+    let rest = value >> 7
+    while rest > 0 {
+        size += 1
+        rest = rest >> 7
+    }
+    size
+}

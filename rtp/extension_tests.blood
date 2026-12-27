@@ -1,0 +1,115 @@
+namespace rtp
+
+test "the first value picks the header form" {
+    let short = Extensions.none()
+    short.set(1, Vec.filled<u8>(16, 1))?
+    assert short.form() == .OneByte
+    let long = Extensions.none()
+    long.set(1, Vec.filled<u8>(17, 1))?
+    assert long.form() == .TwoByte
+    let high = Extensions.none()
+    high.set(15, [1])?
+    assert high.form() == .TwoByte
+}
+
+test "a value that does not fit leaves the block unchanged" {
+    let e = Extensions.none()
+    assert (try e.set(0, [1])).err() == .Some(.InvalidExtension { id: 0 })
+    assert (try e.set(1, Vec.filled<u8>(256, 0))).is_err()
+    assert e == Extensions.none()
+    e.set(1, [1])?
+    assert (try e.set(15, [1])).is_err()
+    assert (try e.set(2, [])).is_err()
+    assert (try e.set(2, Vec.filled<u8>(17, 0))).is_err()
+    assert e.ids() == [1]
+    e.use_two_byte()
+    e.set(15, [])?
+    assert e.ids() == [1, 15]
+}
+
+test "values are replaced and removed" {
+    let e = Extensions.none()
+    e.set(1, [1])?
+    e.set(2, [2])?
+    e.set(1, [3, 4])?
+    assert e.get(1) == .Some([3, 4]) && e.ids() == [1, 2]
+    assert e.remove(1) && !e.remove(1)
+    assert e.remove(2)
+    assert e.form() == .Absent
+}
+
+test "a raw block takes whole words and no values" {
+    assert (try Extensions.raw(1, [1, 2, 3])).err() == .Some(.InvalidExtension { id: 0 })
+    let e = Extensions.raw(1, [1, 2, 3, 4])?
+    assert (try e.set(1, [1])).err() == .Some(.InvalidExtension { id: 1 })
+}
+
+test "audio levels round trip" {
+    for byte in 0..256u64 {
+        assert AudioLevel.decode([byte.to_u8()])?.encode()? == [byte.to_u8()]
+    }
+    assert AudioLevel { level: 8, voice: true }.encode()? == [0x88]
+    assert (try AudioLevel { level: 128, voice: false }.encode()).err() == .Some(.TooLong)
+    assert (try AudioLevel.decode([])).err() == .Some(.UnexpectedEnd)
+}
+
+test "playout delays pack two 12-bit values" {
+    let delay = PlayoutDelay { min: 256, max: 0xabc }
+    assert delay.encode()? == [0x10, 0x0a, 0xbc]
+    assert PlayoutDelay.decode([0x10, 0x0a, 0xbc])? == delay
+    assert (try PlayoutDelay { min: 4096, max: 0 }.encode()).is_err()
+    assert (try PlayoutDelay.decode([1, 2])).is_err()
+}
+
+test "capture times carry a signed clock offset" {
+    let plain = AbsCaptureTime { ntp: 0x0102030405060708 }
+    assert plain.encode() == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert AbsCaptureTime.decode(plain.encode())? == plain
+    let shifted = AbsCaptureTime { ntp: 1, clock_offset: .Some(-2) }
+    assert shifted.encode() == [0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255, 255, 255, 255, 254]
+    assert AbsCaptureTime.decode(shifted.encode())? == shifted
+    assert (try AbsCaptureTime.decode([1])).is_err()
+}
+
+test "a block that outgrows its word count in two-byte form is refused" {
+    // Values of one byte take two bytes in the one-byte form and three in the other.
+    let data: Vec<u8> = []
+    for _ in 0..65535u64 { data.append_cloned([0x10, 7, 0x10, 7]) }
+    let packet = with_block(PROFILE_ONE_BYTE, data)
+    let header = Header.unmarshal(packet)?.header.clone()
+    let out = std.bytes.Bytes.new()
+    header.marshal_into(mut out, false)?
+    assert out.view_of() == packet
+
+    // The packet stays an error and does not trap.
+    header.extensions.use_two_byte()
+    assert (try header.marshal_into(mut out, false)).err() == .Some(.TooLong)
+}
+
+test "transport sequence numbers are big endian" {
+    assert encode_transport_sequence(0x0102) == [1, 2]
+    assert decode_transport_sequence([1, 2])? == 0x0102
+    assert (try decode_transport_sequence([1])).is_err()
+}
+
+test "NTP times match the published pairs" {
+    // These pairs come from the tests of Pion.
+    let pairs: Vec<(u64, u64)> = [
+        (488365200000000000, 0xa0c65b1000000000),
+        (946702799000500000, 0xbc18084f0020c49b),
+        (1553711970008675309, 0xe04641e202388b88),
+    ]
+    for pair in pairs {
+        assert ntp_from_unix_nanos(pair.0) == pair.1
+        assert pair.0 - unix_nanos_from_ntp(pair.1) <= 1
+    }
+}
+
+test "a send time survives the wrap of its 24 bits" {
+    let sent = ntp_from_unix_nanos(1561862133000000000)
+    for delay in [0u64, 1 << 20, 63 << 32] {
+        let estimate = decode_abs_send_time(encode_abs_send_time(sent), sent + delay)?
+        assert estimate <= sent && sent - estimate < 1 << 14
+    }
+    assert (try decode_abs_send_time([1, 2], 0)).is_err()
+}

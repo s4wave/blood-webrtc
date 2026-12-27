@@ -1,0 +1,144 @@
+namespace rtp.codecs
+
+/// stap_a returns the aggregate that Pion tests.
+priv fn stap_a() -> Vec<u8> {
+    [0x78, 0x00, 0x0f, 0x67, 0x42, 0xc0, 0x1f, 0x1a, 0x32, 0x35, 0x01, 0x40, 0x7a, 0x40, 0x3c
+        , 0x22, 0x11, 0xa8, 0x00, 0x05, 0x68, 0x1a, 0x34, 0xe3, 0xc8]
+}
+
+/// rebuild feeds payloads to an H.264 depacketizer and joins the output.
+priv fn rebuild(payloads: Vec<Vec<u8>>, framing: UnitFraming) -> Vec<u8> fails { rtp.Error } {
+    let d = H264Depacketizer.new(framing)
+    let out = std.bytes.Bytes.new()
+    for payload in payloads { out.push_bytes(d.push(payload)?) }
+    out.into_vec()
+}
+
+/// rebuild_h265 feeds payloads to an H.265 depacketizer and joins the output.
+priv fn rebuild_h265(payloads: Vec<Vec<u8>>) -> Vec<u8> fails { rtp.Error } {
+    let d = H265Depacketizer.new(.AnnexB)
+    let out = std.bytes.Bytes.new()
+    for payload in payloads { out.push_bytes(d.push(payload)?) }
+    out.into_vec()
+}
+
+test "start codes of both lengths separate units" {
+    let spans = split_units([9, 0, 0, 1, 5, 6, 0, 0, 0, 1, 7, 0, 0, 1, 0, 0, 1, 8, 0])
+    assert spans == [UnitSpan { from: 4, to: 6 }, UnitSpan { from: 10, to: 11 }, UnitSpan { from: 17, to: 19 }]
+    assert split_units([1, 2]) == [UnitSpan { from: 0, to: 2 }]
+    assert split_units([]).is_empty() && split_units([0, 0, 1]).is_empty()
+}
+
+test "H.264 fragments match the vectors of Pion" {
+    let payloads: Vec<Vec<u8>> = [
+        [0x1c, 0x80, 0x01, 0x02, 0x03], [0x1c, 0x00, 0x04, 0x05, 0x06], [0x1c, 0x00, 0x07, 0x08, 0x09],
+        [0x1c, 0x00, 0x10, 0x11, 0x12], [0x1c, 0x40, 0x13, 0x14, 0x15],
+    ]
+    let unit: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
+    let annex_b: Vec<u8> = [0, 0, 0, 1]
+    annex_b.push_bytes(unit)
+    assert rebuild(payloads, .AnnexB)? == annex_b
+    annex_b[3] = 16
+    assert rebuild(payloads, .LengthPrefixed)? == annex_b
+    let p = H264Payloader.new()
+    assert p.split(unit, 5) == payloads
+}
+
+test "an H.264 aggregate splits into its units" {
+    let out = rebuild([stap_a()], .AnnexB)?
+    assert out.len() == 28 && out[0..5] == [0, 0, 0, 1, 0x67] && out[19..24] == [0, 0, 0, 1, 0x68]
+    let cut = stap_a()
+    cut.truncate(17)
+    assert (try rebuild([move cut], .AnnexB)).err() == .Some(.UnexpectedEnd)
+}
+
+test "H.264 parameter sets wait for a frame" {
+    let p = H264Payloader.new()
+    assert p.split([0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x09, 5], 100).is_empty()
+    assert p.split([0, 0, 1, 0x65, 9], 100) == [[0x78, 0, 3, 0x67, 1, 2, 0, 2, 0x68, 3], [0x65, 9]]
+    assert p.split([0, 0, 1, 0x65, 9], 100) == [[0x65, 9]]
+}
+
+test "H.264 parameter sets that do not fit together are sent apart" {
+    let p = H264Payloader.new()
+    let payloads = p.split([0, 0, 1, 0x67, 1, 2, 3, 4, 5, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9], 5)
+    assert payloads == [[0x7c, 0x87, 1, 2, 3], [0x7c, 0x47, 4, 5], [0x68, 3], [0x65, 9]]
+}
+
+test "H.264 refuses lost starts and unknown units" {
+    let d = H264Depacketizer.new(.AnnexB)
+    assert (try d.push([0x1c, 0x05, 1])).err() == .Some(.MissingStart)
+    assert d.push([0x1c, 0x85, 1])?.is_empty()
+    assert (try d.push([])).err() == .Some(.UnexpectedEnd)
+    assert (try d.push([0x1c, 0x45, 2])).err() == .Some(.MissingStart)
+    assert (try d.push([0xff, 0, 0])).err() == .Some(.UnsupportedUnit { kind: 31 })
+    assert (try d.push([0xfc])).err() == .Some(.UnexpectedEnd)
+    assert d.push([0x1c, 0x85, 1])?.is_empty()
+    assert d.push([0x1c, 0x85, 2])?.is_empty()
+    assert d.push([0x1c, 0x45, 3])? == [0, 0, 0, 1, 5, 2, 3]
+}
+
+test "H.264 bounds a unit that never ends" {
+    let d = H264Depacketizer.new(.AnnexB)
+    assert d.push([0x1c, 0x85])?.is_empty()
+    let part: Vec<u8> = Vec.filled<u8>(1 << 20, 1)
+    part[0] = 0x1c
+    let failure: Option<rtp.Error> = .None
+    for _ in 0..20u64 {
+        if failure.is_none() { failure = (try d.push(part)).err() }
+    }
+    assert failure == .Some(.TooLong)
+}
+
+test "partition heads are units and first fragments" {
+    assert starts_h264_unit([0x1c, 0x80]) && starts_h264_unit([0x01, 0x00])
+    assert !starts_h264_unit([0x1c, 0x00]) && !starts_h264_unit([0x1d, 0x00]) && !starts_h264_unit([0])
+    assert starts_h265_unit([0x62, 1, 0x93]) && starts_h265_unit([0x02, 1])
+    assert !starts_h265_unit([0x62, 1, 0x13]) && !starts_h265_unit([0x62, 1]) && !starts_h265_unit([])
+}
+
+test "H.265 units aggregate, fragment and return" {
+    let frame = std.bytes.Bytes.new()
+    for size in [3u64, 4, 5, 40, 3] {
+        frame.push_bytes([0, 0, 0, 1, 0x02, 0x09])
+        for i in 2..size { frame.push_byte((i + 9).to_u8()) }
+    }
+    for max_size in 4..60u64 {
+        let p = H265Payloader.new()
+        let payloads = p.split(frame.view_of(), max_size)
+        for payload in payloads { assert payload.len() <= max_size }
+        assert rebuild_h265(payloads)? == frame.view_of()
+    }
+}
+
+test "H.265 holds the latest version of each parameter set" {
+    // Picture sets 0 and 1 have Exp-Golomb identifiers 1 and 010.
+    let p = H265Payloader.new()
+    assert p.split([0, 0, 1, 0x44, 1, 0x81, 0, 0, 1, 0x44, 1, 0x41, 0, 0, 1, 0x44, 1, 0x82], 100).is_empty()
+    let payloads = p.split([0, 0, 1, 0x02, 1, 9], 100)
+    assert payloads == [[0x60, 1, 0, 3, 0x44, 1, 0x41, 0, 3, 0x44, 1, 0x82, 0, 3, 0x02, 1, 9]]
+}
+
+test "H.265 aggregates take the lowest layer and temporal identifier" {
+    let p = H265Payloader.new()
+    let payloads = p.split([0, 0, 1, 0x02, 0x1b, 9, 0, 0, 1, 0x82, 0x12, 9], 100)
+    assert payloads.len() == 1 && payloads[0][0..2] == [0xe0, 0x12]
+}
+
+test "H.265 control data hides another payload" {
+    let d = H265Depacketizer.new(.AnnexB)
+    assert d.push([0x64, 1, 0x02, 0x30, 7, 7, 7, 5, 6])? == [0, 0, 0, 1, 0x02, 1, 5, 6]
+    assert d.push([0x64, 1, 0x62, 0x00, 0x81, 5])?.is_empty()
+    assert d.push([0x62, 1, 0x41, 6])? == [0, 0, 0, 1, 0x02, 1, 5, 6]
+    assert (try d.push([0x64, 1, 0x64, 0, 1])).err() == .Some(.InvalidUnit)
+    assert (try d.push([0x64, 1, 0x02, 0x30, 7])).err() == .Some(.UnexpectedEnd)
+}
+
+test "H.265 refuses malformed payloads" {
+    let cases: Vec<(Vec<u8>, rtp.Error)> = [
+        ([], .UnexpectedEnd), ([0x02, 1], .UnexpectedEnd), ([0x82, 1, 1], .InvalidUnit), ([0x62, 1, 0x01, 1], .MissingStart),
+        ([0x62, 1, 0xc1, 1], .InvalidUnit), ([0x60, 1, 0, 3, 2, 1, 1], .InvalidUnit), ([0x60, 1, 0, 9, 2, 1, 1], .UnexpectedEnd),
+        ([0x60, 1, 0, 3, 0x62, 1, 1, 0, 3, 2, 1, 1], .InvalidUnit),
+    ]
+    for case in cases { assert (try rebuild_h265([case.0.clone()])).err() == .Some(case.1) }
+}

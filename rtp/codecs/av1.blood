@@ -1,0 +1,131 @@
+/// AV1 payloads carry units and fragments of units behind one byte, as the AV1 RTP specification describes.
+namespace rtp.codecs
+
+/// AV1_CONTINUES marks a payload whose first unit began in an earlier payload.
+priv const AV1_CONTINUES: u8 = 0x80
+
+/// AV1_CONTINUED marks a payload whose last unit ends in a later payload.
+priv const AV1_CONTINUED: u8 = 0x40
+
+/// AV1_NEW_SEQUENCE marks the first payload of a coded video sequence.
+priv const AV1_NEW_SEQUENCE: u8 = 0x08
+
+/// AV1_MAX_COUNTED is the largest number of units that the count field states.
+priv const AV1_MAX_COUNTED: u64 = 3
+
+/// Av1Writer collects units into payloads.
+/// The last unit of a payload needs no length when the payload states how many units it holds.
+priv struct Av1Writer {
+    /// max_size is the largest payload.
+    priv max_size: u64
+    /// done lists the finished payloads.
+    priv done: Vec<Vec<u8>>
+    /// open is the payload that still has room, or empty.
+    priv open: std.bytes.Bytes
+    /// count is the number of units with a length in the open payload.
+    priv count: u64
+}
+
+/// PendingUnit is a unit that waits until the writer knows whether it ends its payload.
+priv struct PendingUnit {
+    /// unit is the unit without a size field.
+    priv unit: Vec<u8>
+    /// starts_sequence reports a sequence header.
+    priv starts_sequence: bool
+}
+
+/// split_av1 cuts a temporal unit, whose units state their sizes, into payloads of at most the given size.
+/// It returns none when a payload has no room for data, and fails when the temporal unit is malformed.
+pub fn split_av1(frame: [u8], max_size: u64) -> Vec<Vec<u8>> fails { rtp.Error } {
+    // Hold one unit back, because its form depends on the unit after it.
+    let writer = Av1Writer { max_size, done: [], open: std.bytes.Bytes.new(), count: 0 }
+    if max_size < 2 { return [] }
+    let pending: Option<PendingUnit> = .None
+    let layer: Option<u8> = .None
+    let at: u64 = 0
+    while at < frame.len() {
+        // Find the unit's data.
+        let header = read_obu_header(frame[at..])?
+        let kind = obu_kind(header)
+        at += obu_header_size(header)
+        let size = frame.len() - at
+        if header.first & OBU_SIZE_FLAG != 0 {
+            let stated = read_leb128(frame[at..])?
+            at += stated.size
+            size = stated.value
+        }
+        if size > frame.len() - at { fail .UnexpectedEnd }
+        let from = at
+        at += size
+
+        // Receivers ignore tile lists and gain nothing from padding.
+        if kind == OBU_PADDING || kind == OBU_TILE_LIST { continue }
+
+        // A payload stays within one temporal unit, one sequence and one layer.
+        let ids: Option<u8> = header.extension.map { move byte => byte >> 3 }
+        let changes_layer = ids.is_some() && layer.is_some() && ids != layer
+        let closes = kind == OBU_TEMPORAL_DELIMITER || kind == OBU_SEQUENCE_HEADER || changes_layer
+        if closes { layer = .None }
+        if pending is .Some(held) { add_av1_unit(mut writer, held, closes) }
+        pending = .None
+        if kind == OBU_TEMPORAL_DELIMITER { continue }
+        if ids.is_some() { layer = ids }
+
+        // Hold the unit without its size field.
+        let unit = std.bytes.Bytes.with_capacity(size + 2)
+        push_obu_header(mut unit, header, false)
+        unit.push_bytes(frame[from..at])
+        pending = .Some(PendingUnit { unit: unit.into_vec(), starts_sequence: kind == OBU_SEQUENCE_HEADER })
+    }
+
+    // The last unit ends the last payload.
+    if pending is .Some(held) { add_av1_unit(mut writer, held, true) }
+    writer.done
+}
+
+/// add_av1_unit writes a unit across as many payloads as it needs and finishes the last one when closes is set.
+priv fn add_av1_unit(mut w: Av1Writer, held: PendingUnit, closes: bool) {
+    // Open a payload when none has room.
+    if w.open.is_empty() { w.open.push_byte(if held.starts_sequence { AV1_NEW_SEQUENCE } else { 0 }) }
+    let at = add_av1_part(mut w, held.unit, closes)
+    let is_fragment = at > 0
+    while at < held.unit.len() {
+        // Link the payloads when the unit began in the previous one.
+        if is_fragment { w.open.set(0, w.open.byte(0) | AV1_CONTINUED) }
+        finish_av1(mut w)
+        w.open.push_byte(if is_fragment { AV1_CONTINUES } else { 0 })
+        at += add_av1_part(mut w, held.unit[at..], closes)
+        is_fragment = true
+    }
+
+    // Finish a payload that is full or that must not take the next unit.
+    if closes || w.open.len() >= w.max_size { finish_av1(mut w) }
+}
+
+/// add_av1_part writes as much of the data as the open payload holds and returns the number of bytes.
+priv fn add_av1_part(mut w: Av1Writer, data: [u8], closes: bool) -> u64 {
+    // The last unit of a payload goes without a length while the count field can state its position.
+    let room = w.max_size - w.open.len()
+    if (closes || data.len() >= room) && w.count < AV1_MAX_COUNTED {
+        let size = std.num.min(data.len(), room)
+        w.open.set(0, w.open.byte(0) | ((w.count + 1) << 4).to_u8())
+        w.open.push_bytes(data[0..size])
+        return size
+    }
+
+    // Shrink the part until it fits behind its length.
+    if room < 2 { return 0 }
+    let size = std.num.min(data.len(), room - 1)
+    while size + leb128_size(size) > room { size -= 1 }
+    push_leb128(mut w.open, size)
+    w.open.push_bytes(data[0..size])
+    w.count += 1
+    size
+}
+
+/// finish_av1 moves the open payload to the finished ones.
+priv fn finish_av1(mut w: Av1Writer) {
+    let payload = std.mem.take(mut w.open)
+    w.done.push(payload.into_vec())
+    w.count = 0
+}

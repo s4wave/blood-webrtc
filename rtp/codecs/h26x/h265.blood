@@ -1,0 +1,139 @@
+/// H.265 payloads carry one unit, several small units or a fragment, as RFC 7798 describes.
+namespace rtp.codecs
+
+/// HeldSet is a parameter set that waits for the unit that uses it.
+priv struct HeldSet {
+    /// kind is the unit type.
+    priv kind: u8
+    /// id is the identifier within the type.
+    priv id: u64
+    /// unit is the whole unit.
+    priv unit: Vec<u8>
+}
+
+/// H265Payloader splits H.265 frames and holds parameter sets until the unit that uses them.
+pub struct H265Payloader {
+    /// held lists the latest version of each parameter set in arrival order.
+    priv held: Vec<HeldSet>
+}
+
+/// H265Batch collects small units for one payload.
+priv struct H265Batch {
+    /// max_size is the largest payload.
+    priv max_size: u64
+    /// payloads lists the finished payloads.
+    priv payloads: Vec<Vec<u8>>
+    /// units lists the units that wait to be sent together.
+    priv units: Vec<Vec<u8>>
+    /// size is the size of a payload that holds the waiting units.
+    priv size: u64
+}
+
+/// new returns a payloader that holds no parameter sets.
+pub fn H265Payloader.new() -> H265Payloader {
+    H265Payloader { held: [] }
+}
+
+/// split cuts a frame with start codes into payloads of at most the given size.
+/// It returns none when a fragment header leaves no room.
+pub fn H265Payloader.split(mut p: H265Payloader, frame: [u8], max_size: u64) -> Vec<Vec<u8>> {
+    // Without room for a fragment, no unit is safe to send.
+    let batch = H265Batch { max_size: std.num.min(max_size, MAX_PAYLOAD_BYTES), payloads: [], units: [], size: 2 }
+    if max_size <= 3 { return [] }
+    for span in split_units(frame) {
+        // Skip broken units, payload types and units that receivers do not need.
+        let unit = frame[span.from..span.to]
+        let .Ok(header) = try read_h265_header(unit) else { continue }
+        if header.kind >= H265_AGGREGATE && header.kind <= H265_PACI { continue }
+        if header.kind == H265_ACCESS_DELIMITER || header.kind == H265_FILLER { continue }
+
+        // A new version of a parameter set replaces the held one and moves to the end.
+        if parameter_set_id(unit) is .Some(id) {
+            p.held.retain { set => set.kind != header.kind || set.id != id }
+            p.held.push(HeldSet { kind: header.kind, id, unit: unit.to_vec() })
+            continue
+        }
+
+        // Send the held sets in front of the unit.
+        for set in move std.mem.take(mut p.held) { add_h265_unit(mut batch, set.unit) }
+        add_h265_unit(mut batch, unit)
+    }
+
+    // Send what still waits.
+    flush_batch(mut batch)
+    batch.payloads
+}
+
+/// add_h265_unit sends a unit in fragments when it exceeds a payload and lets it wait otherwise.
+priv fn add_h265_unit(mut b: H265Batch, unit: [u8]) {
+    // A unit that is too large or that holds only a header travels alone, behind the units before it.
+    if unit.len() > b.max_size || unit.len() == 2 {
+        flush_batch(mut b)
+        push_h265_fragments(mut b.payloads, unit, b.max_size)
+        return
+    }
+
+    // Send the waiting units when this one does not fit behind them.
+    if b.size + 2 + unit.len() > b.max_size { flush_batch(mut b) }
+    b.size += 2 + unit.len()
+    b.units.push(unit.to_vec())
+}
+
+/// flush_batch sends the waiting units as one payload.
+priv fn flush_batch(mut b: H265Batch) {
+    // A single unit needs no payload header.
+    let units = std.mem.take(mut b.units)
+    let size = b.size
+    b.size = 2
+    if units.len() < 2 {
+        for unit in move units { b.payloads.push(unit) }
+        return
+    }
+
+    // The payload header takes the lowest layer and temporal identifier and any corruption bit.
+    let header = H265Header { is_corrupt: false, kind: H265_AGGREGATE, layer: 63, temporal: 7 }
+    for unit in units {
+        let bits = std.bytes.load_u16_be(unit, 0)
+        header.is_corrupt = header.is_corrupt || bits >> 15 == 1
+        header.layer = std.num.min(header.layer, ((bits >> 3) & 63).to_u8())
+        header.temporal = std.num.min(header.temporal, (bits & 7).to_u8())
+    }
+
+    // Each unit follows its length.
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_u16_be(h265_header_bits(header))
+    for unit in units {
+        out.push_u16_be(unit.len().to_u16())
+        out.push_bytes(unit)
+    }
+    b.payloads.push(out.into_vec())
+}
+
+/// push_h265_fragments sends a unit whole when it fits and in fragments otherwise.
+priv fn push_h265_fragments(mut payloads: Vec<Vec<u8>>, unit: [u8], max_size: u64) {
+    // A whole unit needs no payload header.
+    if unit.len() <= max_size {
+        payloads.push(unit.to_vec())
+        return
+    }
+
+    // The payload header keeps every field of the unit's header except the type.
+    let bits = std.bytes.load_u16_be(unit, 0)
+    let kind = ((bits >> 9) & 63).to_u8()
+    let head = (bits & 0x81ff) | (H265_FRAGMENT.to_u16() << 9)
+    let at: u64 = 2
+    while at < unit.len() {
+        // Flag the ends of the unit.
+        let end = std.num.min(at + max_size - 3, unit.len())
+        let start_flag: u8 = if at == 2 { 0x80 } else { 0 }
+        let end_flag: u8 = if end == unit.len() { 0x40 } else { 0 }
+
+        // Write the fragment behind its three header bytes.
+        let out = std.bytes.Bytes.with_capacity(end - at + 3)
+        out.push_u16_be(head)
+        out.push_byte(start_flag | end_flag | kind)
+        out.push_bytes(unit[at..end])
+        payloads.push(out.into_vec())
+        at = end
+    }
+}

@@ -1,0 +1,50 @@
+/// BitReader reads the bit fields at the start of codec units.
+namespace rtp.codecs
+
+/// BitReader owns a copy of a unit's first bytes and a position in bits.
+priv struct BitReader {
+    /// data is the unit without emulation prevention bytes.
+    priv data: Vec<u8>
+    /// at is the offset of the next bit.
+    priv at: u64
+}
+
+/// bit_reader returns a reader at the first bit.
+priv fn bit_reader(data: [u8]) -> BitReader {
+    BitReader { data: data.to_vec(), at: 0 }
+}
+
+/// read_bits returns the next bits as a number, most significant first.
+priv fn read_bits(mut r: BitReader, count: u64) -> u64 fails { rtp.Error } {
+    // Check that the bits exist.
+    if count > 64 || r.at + count > r.data.len() * 8 { fail .UnexpectedEnd }
+
+    // Append one bit at a time.
+    let value: u64 = 0
+    for _ in 0..count {
+        value = (value << 1) | ((r.data[r.at / 8] >> (7 - r.at % 8).to_u8()) & 1).to_u64()
+        r.at += 1
+    }
+    value
+}
+
+/// read_flag returns the next bit.
+priv fn read_flag(mut r: BitReader) -> bool fails { rtp.Error } {
+    read_bits(mut r, 1)? == 1
+}
+
+/// skip_bits moves past bits that the caller does not need.
+priv fn skip_bits(mut r: BitReader, count: u64) fails { rtp.Error } {
+    if r.at + count > r.data.len() * 8 { fail .UnexpectedEnd }
+    r.at += count
+}
+
+/// read_exp_golomb returns an unsigned Exp-Golomb number under 2^32.
+priv fn read_exp_golomb(mut r: BitReader) -> u64 fails { rtp.Error } {
+    let zeros: u64 = 0
+    while !read_flag(mut r)? {
+        zeros += 1
+        if zeros > 31 { fail .InvalidUnit }
+    }
+    (1u64 << zeros) - 1 + read_bits(mut r, zeros)?
+}

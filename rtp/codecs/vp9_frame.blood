@@ -1,0 +1,45 @@
+/// Vp9Frame tells the payloader what the uncompressed header of a VP9 frame states.
+namespace rtp.codecs
+
+/// Vp9Frame is the kind of a frame.
+@derive(Copy, Eq, Show)
+priv enum Vp9Frame {
+    /// Key starts the stream anew at a size in pixels, whose fields wrap at 65536.
+    Key { width: u16, height: u16 }
+    /// Dependent refers to earlier frames or shows one of them again.
+    Dependent
+}
+
+/// parse_vp9_frame reads the header up to the frame size, as section 6.2 of the VP9 bitstream specification describes.
+priv fn parse_vp9_frame(frame: [u8]) -> Vp9Frame fails { rtp.Error } {
+    // Check the marker and read the profile, which reserves a bit in profile 3.
+    let r = bit_reader(frame[0..std.num.min(frame.len(), 16)])
+    if read_bits(mut r, 2)? != 2 { fail .InvalidUnit }
+    let low = read_bits(mut r, 1)?
+    let profile = read_bits(mut r, 1)? * 2 + low
+    if profile == 3 { skip_bits(mut r, 1)? }
+
+    // A frame that shows an earlier one has no more fields than its index.
+    if read_flag(mut r)? {
+        skip_bits(mut r, 3)?
+        return .Dependent
+    }
+
+    // Skip show_frame and error_resilient_mode, and stop unless this is a key frame.
+    let dependent = read_flag(mut r)?
+    skip_bits(mut r, 2)?
+    if dependent { return .Dependent }
+
+    // Check the sync code and skip the color configuration.
+    if read_bits(mut r, 24)? != 0x498342 { fail .InvalidUnit }
+    if profile >= 2 { skip_bits(mut r, 1)? }
+    let is_rgb = read_bits(mut r, 3)? == 7
+    let has_subsampling = profile == 1 || profile == 3
+    if !is_rgb { skip_bits(mut r, if has_subsampling { 4 } else { 1 })? }
+    if is_rgb && has_subsampling { skip_bits(mut r, 1)? }
+
+    // The header stores each side less one.
+    let width = (read_bits(mut r, 16)? + 1) & 0xffff
+    let height = (read_bits(mut r, 16)? + 1) & 0xffff
+    .Key { width: width.to_u16(), height: height.to_u16() }
+}

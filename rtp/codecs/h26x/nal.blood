@@ -1,0 +1,65 @@
+/// NAL units are the packets of the H.264 and H.265 bitstreams.
+namespace rtp.codecs
+
+/// MAX_UNIT_BYTES bounds a unit that arrives in fragments, so that a peer cannot exhaust memory.
+pub const MAX_UNIT_BYTES: u64 = 16777216
+
+/// MAX_PAYLOAD_BYTES is the largest payload that the 16-bit lengths of aggregates can describe.
+priv const MAX_PAYLOAD_BYTES: u64 = 65535
+
+/// UnitFraming is the way a depacketizer separates the units that it returns.
+@derive(Copy, Eq, Show)
+pub enum UnitFraming {
+    /// AnnexB puts a start code before each unit, as decoders and files expect.
+    AnnexB
+    /// LengthPrefixed puts a 4-byte length before each unit, as MP4 expects.
+    LengthPrefixed
+}
+
+/// UnitSpan locates one unit in a frame.
+@derive(Copy, Eq, Show)
+priv struct UnitSpan {
+    /// from is the offset of the first byte.
+    priv from: u64
+    /// to is the offset after the last byte.
+    priv to: u64
+}
+
+/// split_units finds the units between the start codes of a frame, or one unit in a frame without start codes.
+priv fn split_units(frame: [u8]) -> Vec<UnitSpan> {
+    // Bytes before the first start code belong to no unit.
+    let spans: Vec<UnitSpan> = []
+    let code = find_start_code(frame, 0)
+    if code == frame.len() && code > 0 { return [UnitSpan { from: 0, to: code }] }
+
+    // A start code ends the unit before it, and a zero before the code belongs to the code.
+    while code < frame.len() {
+        let from = code + 3
+        code = find_start_code(frame, from)
+        let to = if code < frame.len() && code > from && frame[code - 1] == 0 { code - 1 } else { code }
+        if to > from { spans.push(UnitSpan { from, to }) }
+    }
+    spans
+}
+
+/// find_start_code returns the offset of the next 3-byte start code, or the length of the frame.
+priv fn find_start_code(frame: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 2 < frame.len() {
+        // A byte over 1 at the end of the window rules out three positions.
+        if frame[at + 2] > 1 {
+            at += 3
+        } else if frame[at] == 0 && frame[at + 1] == 0 && frame[at + 2] == 1 {
+            return at
+        } else {
+            at += 1
+        }
+    }
+    frame.len()
+}
+
+/// push_unit appends a unit with its framing.
+priv fn push_unit(mut out: std.bytes.Bytes, framing: UnitFraming, unit: [u8]) {
+    out.push_u32_be(if framing == .AnnexB { 1 } else { unit.len().to_u32() })
+    out.push_bytes(unit)
+}

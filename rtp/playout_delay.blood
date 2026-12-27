@@ -1,0 +1,28 @@
+/// PlayoutDelay travels in the playout-delay extension.
+namespace rtp
+
+/// MAX_PLAYOUT_DELAY is the largest delay in units of 10 milliseconds.
+pub const MAX_PLAYOUT_DELAY: u16 = 4095
+
+/// PlayoutDelay limits how long a receiver may buffer a frame.
+@derive(Copy, Eq, Show)
+pub struct PlayoutDelay {
+    /// min is the shortest delay in units of 10 milliseconds.
+    pub min: u16
+    /// max is the longest delay in units of 10 milliseconds.
+    pub max: u16
+}
+
+/// encode returns the three-byte value.
+pub fn PlayoutDelay.encode(p: PlayoutDelay) -> Vec<u8> fails { Error } {
+    if p.min > MAX_PLAYOUT_DELAY || p.max > MAX_PLAYOUT_DELAY { fail .TooLong }
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_u24_be((p.min.to_u32() << 12) | p.max.to_u32())
+    out.into_vec()
+}
+
+/// decode reads the value.
+pub fn PlayoutDelay.decode(value: [u8]) -> PlayoutDelay fails { Error } {
+    if value.len() < 3 { fail .UnexpectedEnd }
+    PlayoutDelay { min: std.bytes.load_u16_be(value, 0) >> 4, max: std.bytes.load_u16_be(value, 1) & MAX_PLAYOUT_DELAY }
+}

@@ -1,0 +1,115 @@
+/// H.264 payloads carry one unit, several small units or a fragment, as RFC 6184 describes.
+namespace rtp.codecs
+
+/// H264_SPS is the type of a sequence parameter set.
+priv const H264_SPS: u8 = 7
+
+/// H264_PPS is the type of a picture parameter set.
+priv const H264_PPS: u8 = 8
+
+/// H264_ACCESS_DELIMITER is the type of a unit that only separates frames.
+priv const H264_ACCESS_DELIMITER: u8 = 9
+
+/// H264_FILLER is the type of a unit that only fills space.
+priv const H264_FILLER: u8 = 12
+
+/// H264_STAP_A is the type of a payload that holds several units.
+priv const H264_STAP_A: u8 = 24
+
+/// H264_FU_A is the type of a payload that holds a fragment.
+priv const H264_FU_A: u8 = 28
+
+/// H264_TYPE_MASK keeps the type of a unit's first byte.
+priv const H264_TYPE_MASK: u8 = 0x1f
+
+/// H264_IMPORTANCE_MASK keeps the reference importance of a unit's first byte.
+priv const H264_IMPORTANCE_MASK: u8 = 0x60
+
+/// H264Payloader splits H.264 frames and holds parameter sets until the unit that uses them.
+pub struct H264Payloader {
+    /// sps is the held sequence parameter set, or empty.
+    priv sps: Vec<u8>
+    /// pps is the held picture parameter set, or empty.
+    priv pps: Vec<u8>
+}
+
+/// new returns a payloader that holds no parameter sets.
+pub fn H264Payloader.new() -> H264Payloader {
+    H264Payloader { sps: [], pps: [] }
+}
+
+/// split cuts a frame with start codes into payloads of at most the given size.
+/// It returns none when a fragment header leaves no room.
+pub fn H264Payloader.split(mut p: H264Payloader, frame: [u8], max_size: u64) -> Vec<Vec<u8>> {
+    // Without room for a fragment, no unit is safe to send.
+    let payloads: Vec<Vec<u8>> = []
+    let room = std.num.min(max_size, MAX_PAYLOAD_BYTES)
+    if room <= 2 { return payloads }
+    for span in split_units(frame) {
+        // Receivers need neither delimiters nor filler, and parameter sets wait for a frame.
+        let kind = frame[span.from] & H264_TYPE_MASK
+        if kind == H264_ACCESS_DELIMITER || kind == H264_FILLER { continue }
+        if kind == H264_SPS {
+            p.sps = frame[span.from..span.to].to_vec()
+            continue
+        }
+        if kind == H264_PPS {
+            p.pps = frame[span.from..span.to].to_vec()
+            continue
+        }
+
+        // Send complete parameter sets in front of the unit.
+        if !p.sps.is_empty() && !p.pps.is_empty() {
+            push_parameter_sets(mut payloads, p.sps, p.pps, room)
+            p.sps.clear()
+            p.pps.clear()
+        }
+        push_h264_unit(mut payloads, frame[span.from..span.to], room)
+    }
+    payloads
+}
+
+/// push_parameter_sets packs both sets into one payload, or sends them apart when they do not fit.
+priv fn push_parameter_sets(mut payloads: Vec<Vec<u8>>, sps: [u8], pps: [u8], max_size: u64) {
+    // An aggregate spends one byte on its header and two on each length.
+    let size = 5 + sps.len() + pps.len()
+    if size > max_size {
+        push_h264_unit(mut payloads, sps, max_size)
+        push_h264_unit(mut payloads, pps, max_size)
+        return
+    }
+
+    // The header claims the highest importance, as parameter sets have.
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte(H264_IMPORTANCE_MASK | H264_STAP_A)
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps)
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps)
+    payloads.push(out.into_vec())
+}
+
+/// push_h264_unit sends a unit whole when it fits and in fragments otherwise.
+priv fn push_h264_unit(mut payloads: Vec<Vec<u8>>, unit: [u8], max_size: u64) {
+    // A whole unit needs no payload header.
+    if unit.len() <= max_size {
+        payloads.push(unit.to_vec())
+        return
+    }
+
+    // The fragments leave out the unit's first byte, because their headers repeat its fields.
+    let at: u64 = 1
+    while at < unit.len() {
+        let end = std.num.min(at + max_size - 2, unit.len())
+        let start_flag: u8 = if at == 1 { 0x80 } else { 0 }
+        let end_flag: u8 = if end == unit.len() { 0x40 } else { 0 }
+
+        // Write the fragment behind its two header bytes.
+        let out = std.bytes.Bytes.with_capacity(end - at + 2)
+        out.push_byte((unit[0] & H264_IMPORTANCE_MASK) | H264_FU_A)
+        out.push_byte(start_flag | end_flag | (unit[0] & H264_TYPE_MASK))
+        out.push_bytes(unit[at..end])
+        payloads.push(out.into_vec())
+        at = end
+    }
+}

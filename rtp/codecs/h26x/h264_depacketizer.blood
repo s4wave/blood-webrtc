@@ -1,0 +1,68 @@
+/// H264Depacketizer rebuilds the units of an H.264 stream.
+namespace rtp.codecs
+
+/// H264Depacketizer owns the fragments of a unit that has not ended.
+pub struct H264Depacketizer {
+    /// framing separates the returned units.
+    priv framing: UnitFraming
+    /// partial is the unit so far with its restored first byte, or empty between units.
+    priv partial: std.bytes.Bytes
+}
+
+/// new returns a depacketizer that waits for the start of a unit.
+pub fn H264Depacketizer.new(framing: UnitFraming) -> H264Depacketizer {
+    H264Depacketizer { framing, partial: std.bytes.Bytes.new() }
+}
+
+/// push reads one payload in sequence order and returns the units that it completes, which may be none.
+/// A failure drops the fragments held so far.
+pub fn H264Depacketizer.push(mut d: H264Depacketizer, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // Take the held fragments, so that only a continuing fragment puts them back.
+    let partial = std.mem.take(mut d.partial)
+    if payload.is_empty() { fail .UnexpectedEnd }
+    let kind = payload[0] & H264_TYPE_MASK
+    let out = std.bytes.Bytes.new()
+
+    // A plain unit is the whole payload.
+    if kind > 0 && kind < H264_STAP_A {
+        push_unit(mut out, d.framing, payload)
+        return out.into_vec()
+    }
+    if kind == H264_STAP_A { return split_aggregate(d.framing, payload)? }
+    if kind != H264_FU_A { fail .UnsupportedUnit { kind } }
+
+    // The first fragment restores the unit's first byte.
+    if payload.len() < 2 { fail .UnexpectedEnd }
+    if payload[1] & 0x80 != 0 {
+        partial.clear()
+        partial.push_byte((payload[0] & H264_IMPORTANCE_MASK) | (payload[1] & H264_TYPE_MASK))
+    }
+    if partial.is_empty() { fail .MissingStart }
+    if partial.len() + payload.len() > MAX_UNIT_BYTES { fail .TooLong }
+    partial.push_bytes(payload[2..])
+
+    // The last fragment completes the unit.
+    if payload[1] & 0x40 != 0 { push_unit(mut out, d.framing, partial.view_of()) } else { d.partial = move partial }
+    out.into_vec()
+}
+
+/// starts_h264_unit reports whether a payload begins a unit.
+pub fn starts_h264_unit(payload: [u8]) -> bool {
+    if payload.len() < 2 { return false }
+    let kind = payload[0] & H264_TYPE_MASK
+    let is_fragment = kind == H264_FU_A || kind == H264_FU_A + 1
+    !is_fragment || payload[1] & 0x80 != 0
+}
+
+/// split_aggregate returns the units of a payload that holds several.
+priv fn split_aggregate(framing: UnitFraming, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    let at: u64 = 1
+    while at + 2 <= payload.len() {
+        let end = at + 2 + std.bytes.load_u16_be(payload, at).to_u64()
+        if end > payload.len() { fail .UnexpectedEnd }
+        push_unit(mut out, framing, payload[at + 2..end])
+        at = end
+    }
+    out.into_vec()
+}

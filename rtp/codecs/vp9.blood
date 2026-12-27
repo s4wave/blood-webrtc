@@ -1,0 +1,85 @@
+/// VP9 payloads carry fragments of a frame behind a descriptor, as RFC 9628 describes.
+namespace rtp.codecs
+
+/// VP9_BASE_SIZE is the size of a descriptor with a two-byte picture identifier.
+priv const VP9_BASE_SIZE: u64 = 3
+
+/// Vp9Mode is the way that a stream states the dependencies between its frames.
+@derive(Copy, Eq, Show)
+pub enum Vp9Mode {
+    /// Flexible lets each frame name its references.
+    Flexible
+    /// NonFlexible describes a repeating group of pictures in each key frame.
+    NonFlexible
+}
+
+/// Vp9Payloader splits VP9 frames and numbers them.
+pub struct Vp9Payloader {
+    /// mode is the descriptor form.
+    priv mode: Vp9Mode
+    /// picture_id is the 15-bit number of the next frame.
+    priv picture_id: u16
+}
+
+/// new returns a payloader that numbers frames from the given identifier, which the caller picks at random.
+pub fn Vp9Payloader.new(mode: Vp9Mode, first_picture_id: u16) -> Vp9Payloader {
+    Vp9Payloader { mode, picture_id: first_picture_id & 0x7fff }
+}
+
+/// split cuts a frame into payloads of at most the given size.
+/// It returns none when a descriptor leaves no room, and fails in non flexible mode when the frame header is not VP9.
+pub fn Vp9Payloader.split(mut p: Vp9Payloader, frame: [u8], max_size: u64) -> Vec<Vec<u8>> fails { rtp.Error } {
+    // Every frame takes a number, even one that cannot be sent.
+    let id = p.picture_id
+    p.picture_id = (id + 1) & 0x7fff
+    if frame.is_empty() { return [] }
+
+    // Choose the flags that all payloads share and the structure that starts a key frame.
+    let flags: u8 = 0x90
+    let structure: Vec<u8> = []
+    if p.mode == .NonFlexible {
+        match parse_vp9_frame(frame)? {
+            .Dependent => flags = 0xc1,
+            .Key { width, height } => {
+                flags = 0x81
+                structure = scalability_structure(width, height)
+            }
+        }
+    }
+
+    // Cut the frame.
+    let payloads: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < frame.len() {
+        // Only the first payload carries the structure.
+        let head = VP9_BASE_SIZE + if at == 0 { structure.len() } else { 0 }
+        if max_size <= head { return [] }
+        let end = std.num.min(at + max_size - head, frame.len())
+
+        // Flag the ends of the frame and the structure.
+        let start_flag: u8 = if at == 0 { 0x08 } else { 0 }
+        let end_flag: u8 = if end == frame.len() { 0x04 } else { 0 }
+        let structure_flag: u8 = if at == 0 && !structure.is_empty() { 0x02 } else { 0 }
+
+        // Write the descriptor and the fragment.
+        let out = std.bytes.Bytes.with_capacity(head + end - at)
+        out.push_byte(flags | start_flag | end_flag | structure_flag)
+        out.push_u16_be(id | 0x8000)
+        if at == 0 { out.push_bytes(structure) }
+        out.push_bytes(frame[at..end])
+        payloads.push(out.into_vec())
+        at = end
+    }
+    payloads
+}
+
+/// scalability_structure describes one spatial layer and a group of one picture that refers to the picture before it.
+priv fn scalability_structure(width: u16, height: u16) -> Vec<u8> {
+    // The leading byte announces the size and the group.
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte(0x18)
+    out.push_u16_be(width)
+    out.push_u16_be(height)
+    out.push_bytes([1, 0x14, 1])
+    out.into_vec()
+}

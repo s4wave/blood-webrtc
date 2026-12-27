@@ -1,0 +1,99 @@
+/// VP8 payloads carry fragments of a frame behind a descriptor, as RFC 7741 describes.
+namespace rtp.codecs
+
+/// VP8_START marks the first payload of a partition.
+priv const VP8_START: u8 = 0x10
+
+/// Vp8Payloader splits VP8 frames and numbers them.
+pub struct Vp8Payloader {
+    /// picture_id is the number of the next frame, when the stream numbers its frames.
+    priv picture_id: Option<u16>
+}
+
+/// new returns a payloader that numbers frames from the given 15-bit picture identifier, or leaves them unnumbered.
+pub fn Vp8Payloader.new(first_picture_id: Option<u16>) -> Vp8Payloader {
+    Vp8Payloader { picture_id: first_picture_id.map { move id => id & 0x7fff } }
+}
+
+/// split cuts a frame into payloads of at most the given size, or returns none when a descriptor leaves no room.
+/// The picture identifier always takes two bytes, so that a forwarding server can rewrite it in place.
+pub fn Vp8Payloader.split(mut p: Vp8Payloader, frame: [u8], max_size: u64) -> Vec<Vec<u8>> {
+    // Build the descriptor that every payload repeats.
+    let payloads: Vec<Vec<u8>> = []
+    let descriptor: Vec<u8> = [0]
+    if p.picture_id is .Some(id) { descriptor = [0x80, 0x80, 0x80 | (id >> 8).to_u8(), (id & 255).to_u8()] }
+    if frame.is_empty() || max_size <= descriptor.len() { return payloads }
+
+    // Cut the frame.
+    let at: u64 = 0
+    while at < frame.len() {
+        let end = std.num.min(at + max_size - descriptor.len(), frame.len())
+        let out = std.bytes.Bytes.with_capacity(descriptor.len() + end - at)
+        out.push_byte(if at == 0 { descriptor[0] | VP8_START } else { descriptor[0] })
+        out.push_bytes(descriptor[1..])
+        out.push_bytes(frame[at..end])
+        payloads.push(out.into_vec())
+        at = end
+    }
+
+    // The next frame has the next number.
+    if p.picture_id is .Some(id) { p.picture_id = .Some((id + 1) & 0x7fff) }
+    payloads
+}
+
+/// Vp8Descriptor is the header in front of the VP8 data of a payload.
+@derive(Copy, Eq, Show)
+pub struct Vp8Descriptor {
+    /// size is the number of bytes before the VP8 data.
+    pub size: u64
+    /// non_reference reports that no other frame depends on this one.
+    pub non_reference: bool
+    /// starts_partition reports that the data begins a partition.
+    pub starts_partition: bool
+    /// partition is the index of the partition.
+    pub partition: u8
+    /// picture_id is the 7-bit or 15-bit number of the frame, when present.
+    pub picture_id: Option<u16>
+    /// tl0_picture_index counts frames of the lowest temporal layer, when present.
+    pub tl0_picture_index: Option<u8>
+    /// temporal_layer is the temporal layer, when present.
+    pub temporal_layer: Option<u8>
+    /// layer_sync reports that the frame depends only on the lowest temporal layer.
+    pub layer_sync: bool
+    /// key_index numbers the latest key frame, when present.
+    pub key_index: Option<u8>
+}
+
+/// parse_vp8 reads the descriptor of a payload, whose data starts at the descriptor's size.
+pub fn parse_vp8(payload: [u8]) -> Vp8Descriptor fails { rtp.Error } {
+    // Read the required byte and the flags of the optional fields.
+    let r = std.bytes.Reader.new(payload)
+    let first = r.u8() ?? fail .UnexpectedEnd
+    let flags: u8 = if first & 0x80 != 0 { r.u8() ?? fail .UnexpectedEnd } else { 0 }
+
+    // Read the frame numbers; the high bit of the picture identifier announces a second byte.
+    let picture_id: Option<u16> = .None
+    if flags & 0x80 != 0 {
+        let high = r.u8() ?? fail .UnexpectedEnd
+        let id = (high & 0x7f).to_u16()
+        if high & 0x80 != 0 { id = (id << 8) | (r.u8() ?? fail .UnexpectedEnd).to_u16() }
+        picture_id = .Some(id)
+    }
+    let tl0_picture_index: Option<u8> = if flags & 0x40 != 0 { .Some(r.u8() ?? fail .UnexpectedEnd) } else { .None }
+
+    // The temporal layer and the key frame index share a byte.
+    let shared: u8 = if flags & 0x30 != 0 { r.u8() ?? fail .UnexpectedEnd } else { 0 }
+    let temporal_layer: Option<u8> = if flags & 0x20 != 0 { .Some(shared >> 6) } else { .None }
+    let key_index: Option<u8> = if flags & 0x10 != 0 { .Some(shared & 0x1f) } else { .None }
+    Vp8Descriptor {
+        size: payload.len() - r.remaining(),
+        non_reference: first & 0x20 != 0,
+        starts_partition: first & VP8_START != 0,
+        partition: first & 7,
+        picture_id,
+        tl0_picture_index,
+        temporal_layer,
+        layer_sync: flags & 0x20 != 0 && shared & 0x20 != 0,
+        key_index,
+    }
+}

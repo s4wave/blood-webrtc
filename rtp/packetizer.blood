@@ -1,0 +1,61 @@
+/// Packetizer numbers and times the packets of one outgoing stream.
+namespace rtp
+
+/// PADDING_PACKET_BYTES is the padding of each packet that only probes bandwidth.
+pub const PADDING_PACKET_BYTES: u8 = 255
+
+/// Packetizer owns the sequence number and timestamp of a stream.
+/// It takes payloads that a codec has already split, so it knows no codec.
+pub struct Packetizer {
+    /// payload_type names the codec in every packet.
+    priv payload_type: u8
+    /// ssrc identifies the stream.
+    priv ssrc: u32
+    /// next_sequence counts packets without wrapping; its low 16 bits are the sequence number.
+    priv next_sequence: u64
+    /// timestamp is the time of the next frame.
+    priv timestamp: u32
+}
+
+/// new returns a packetizer that starts at the given sequence number and timestamp, which the caller picks at random.
+/// Keep the first sequence number under 32768, so that losing early packets cannot confuse the rollover count of SRTP.
+pub fn Packetizer.new(payload_type: u8, ssrc: u32, first_sequence: u16, timestamp: u32) -> Packetizer requires payload_type <= MAX_PAYLOAD_TYPE {
+    Packetizer { payload_type, ssrc, next_sequence: first_sequence.to_u64(), timestamp }
+}
+
+/// packetize wraps the payloads of one frame, marks the last, and advances the timestamp by the samples of the frame.
+pub fn Packetizer.packetize(mut p: Packetizer, move payloads: Vec<Vec<u8>>, samples: u32) -> Vec<Packet> {
+    // Every packet of a frame carries the same timestamp.
+    let packets: Vec<Packet> = Vec.with_capacity(payloads.len())
+    let count = payloads.len()
+    for payload in move payloads {
+        let marker = packets.len() + 1 == count
+        packets.push(Packet { header: p.next_header(marker), payload: move payload })
+    }
+    p.skip_samples(samples)
+    packets
+}
+
+/// pad returns packets that carry only padding, at the current timestamp.
+pub fn Packetizer.pad(mut p: Packetizer, count: u64) -> Vec<Packet> {
+    let packets: Vec<Packet> = Vec.with_capacity(count)
+    for _ in 0..count { packets.push(Packet { header: p.next_header(false), padding: PADDING_PACKET_BYTES }) }
+    packets
+}
+
+/// skip_samples advances the timestamp over samples that the stream does not send.
+pub fn Packetizer.skip_samples(mut p: Packetizer, samples: u32) {
+    p.timestamp = p.timestamp.wrapping_add(samples)
+}
+
+/// rollover_count returns how often the sequence number has wrapped before the next packet.
+pub fn Packetizer.rollover_count(p: Packetizer) -> u64 {
+    p.next_sequence >> 16
+}
+
+/// next_header returns the header of the next packet and advances the sequence number.
+priv fn Packetizer.next_header(mut p: Packetizer, marker: bool) -> Header {
+    let sequence_number = (p.next_sequence & 0xffff).to_u16()
+    p.next_sequence += 1
+    Header { marker, payload_type: p.payload_type, sequence_number, timestamp: p.timestamp, ssrc: p.ssrc }
+}

@@ -1,0 +1,3 @@
+{
+  "affine": ["rtp.Packetizer", "rtp.codecs.Vp8Payloader", "rtp.codecs.Vp9Payloader"]
+}

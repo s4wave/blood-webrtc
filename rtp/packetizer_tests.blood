@@ -1,0 +1,26 @@
+namespace rtp
+
+test "packets of a frame share a timestamp and the last is marked" {
+    let p = Packetizer.new(96, 0x1234, 65534, 0xffff_ffff)
+    let packets = p.packetize([[1], [2], [3]], 10)
+    assert packets.map { x => x.header.sequence_number } == [65534, 65535, 0]
+    assert packets.map { x => x.header.marker } == [false, false, true]
+    for x in packets { assert x.header.timestamp == 0xffff_ffff && x.header.ssrc == 0x1234 && x.header.payload_type == 96 }
+    assert p.rollover_count() == 1
+    p.skip_samples(5)
+    assert p.packetize([[4]], 0)[0].header.timestamp == 14
+}
+
+test "an empty frame only advances the clock" {
+    let p = Packetizer.new(0, 1, 7, 100)
+    assert p.packetize([], 20).is_empty()
+    let next = p.packetize([[1]], 20)
+    assert next[0].header.sequence_number == 7 && next[0].header.timestamp == 120
+}
+
+test "padding packets are full of padding" {
+    let p = Packetizer.new(0, 1, 1, 100)
+    let packets = p.pad(2)
+    assert packets.len() == 2 && packets[1].header.sequence_number == 2 && !packets[1].header.marker
+    assert packets[0].marshal()?.len() == MIN_HEADER_SIZE + 255
+}

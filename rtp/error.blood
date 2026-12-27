@@ -1,0 +1,25 @@
+/// Error reports why an RTP packet, an extension or a codec payload was rejected.
+namespace rtp
+
+/// Error is a failure to read or write RTP data.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// UnexpectedEnd reports data that is shorter than its own lengths state.
+    UnexpectedEnd
+    /// InvalidVersion reports a packet of another RTP version than 2, with the version.
+    InvalidVersion { version: u8 }
+    /// InvalidPadding reports a padding count of zero or one that exceeds the packet.
+    InvalidPadding
+    /// InvalidHeader reports a payload type over 127 or more than 15 contributing sources.
+    InvalidHeader
+    /// InvalidExtension reports an extension that its header form cannot carry, with its identifier.
+    InvalidExtension { id: u8 }
+    /// InvalidUnit reports a codec unit that breaks the payload format.
+    InvalidUnit
+    /// UnsupportedUnit reports a codec unit type that the payload format does not define, with the type.
+    UnsupportedUnit { kind: u8 }
+    /// MissingStart reports a fragment whose first part did not arrive.
+    MissingStart
+    /// TooLong reports a value or a reassembled unit over its limit.
+    TooLong
+}

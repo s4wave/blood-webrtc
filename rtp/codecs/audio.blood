@@ -1,0 +1,24 @@
+/// Audio payloads carry whole encoded frames without a payload header.
+namespace rtp.codecs
+
+/// split_samples cuts sample based audio, such as G.711 and G.722, into payloads of at most the given size.
+pub fn split_samples(audio: [u8], max_size: u64) -> Vec<Vec<u8>> {
+    // Without room no payload can carry anything.
+    let payloads: Vec<Vec<u8>> = []
+    if max_size == 0 { return payloads }
+
+    // Any byte boundary is a sample boundary in these codecs.
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + max_size, audio.len())
+        payloads.push(audio[at..end].to_vec())
+        at = end
+    }
+    payloads
+}
+
+/// opus_payload wraps one Opus packet, which must never be split.
+pub fn opus_payload(packet: [u8]) -> Vec<Vec<u8>> {
+    if packet.is_empty() { return [] }
+    [packet.to_vec()]
+}

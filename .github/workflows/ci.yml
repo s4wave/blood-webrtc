@@ -97,5 +97,5 @@ jobs:
       - name: Build and smoke-test webrtc CLI
         run: |
           set -euo pipefail
-          blood build cmd/webrtc -o webrtc
-          ./webrtc peer-to-peer --messages 5
+          blood build cmd/webrtc -o "${RUNNER_TEMP}/webrtc"
+          "${RUNNER_TEMP}/webrtc" peer-to-peer --messages 5

@@ -201,7 +201,7 @@ for details.
 Build the `webrtc` binary from `cmd/webrtc`:
 
 ```bash
-blood build cmd/webrtc -o webrtc
+blood build cmd/webrtc -o bin/webrtc
 ```
 
 The tool provides four subcommands:

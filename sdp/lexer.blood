@@ -1,0 +1,98 @@
+/// Lexer splits session description text into types, fields and lines.
+namespace sdp
+
+/// Lexer reads one session description from start to end.
+priv struct Lexer {
+    /// text is the whole description.
+    priv text: str
+    /// at is the offset of the next unread byte.
+    priv at: u64
+}
+
+/// new_lexer returns a lexer at the start of the text.
+priv fn new_lexer(text: str) -> Lexer {
+    Lexer { text: text.clone(), at: 0 }
+}
+
+/// read_type returns the letter of the next line and skips its equals sign, or returns none at the end.
+priv fn read_type(mut l: Lexer) -> Option<u8> fails { Error } {
+    // Other parsers accept empty lines, so skip them.
+    skip_newlines(mut l)
+    if l.at + 1 >= l.text.len() { return .None }
+
+    // A line starts with one letter and an equals sign.
+    let key = l.text.byte(l.at)
+    l.at += 2
+    if l.text.byte(l.at - 1) != '=' { fail .Syntax { at: l.at - 1 } }
+    .Some(key)
+}
+
+/// read_field returns the text up to the next blank and skips the blanks, or returns "" at the end of the line.
+priv fn read_field(mut l: Lexer) -> str fails { Error } {
+    // A field may end with the text but may not start there.
+    let start = l.at
+    if start >= l.text.len() { fail .UnexpectedEnd }
+    while l.at < l.text.len() && !is_blank(l.text.byte(l.at)) && !is_newline(l.text.byte(l.at)) { l.at += 1 }
+
+    // Leave the line ending for the caller.
+    let field = l.text[start..l.at].clone()
+    while l.at < l.text.len() && is_blank(l.text.byte(l.at)) { l.at += 1 }
+    field
+}
+
+/// read_number returns the next field as an unsigned number, where an empty field is zero.
+priv fn read_number(mut l: Lexer) -> u64 fails { Error } {
+    // Report the first byte that is not a digit.
+    let start = l.at
+    let field = read_field(mut l)?
+    for i in 0..field.len() {
+        if !std.text.is_ascii_digit(field.byte(i)) { fail .Syntax { at: start + i } }
+    }
+    if field.is_empty() { return 0 }
+
+    // Only a number over 64 bits can still fail.
+    parse_unsigned(field)?
+}
+
+/// read_line returns the text up to the line feed without its line ending.
+priv fn read_line(mut l: Lexer) -> str fails { Error } {
+    // A line must end with a line feed.
+    let start = l.at
+    let end = std.text.find_byte_in(l.text, start, l.text.len(), '\n')
+    if end >= l.text.len() { fail .UnexpectedEnd }
+    l.at = end + 1
+
+    // Drop the carriage returns before the line feed.
+    let stop = end
+    while stop > start && l.text.byte(stop - 1) == '\r' { stop -= 1 }
+    l.text[start..stop].clone()
+}
+
+/// skip_newlines moves past carriage returns and line feeds.
+priv fn skip_newlines(mut l: Lexer) {
+    while l.at < l.text.len() && is_newline(l.text.byte(l.at)) { l.at += 1 }
+}
+
+/// is_newline reports whether the byte belongs to a line ending.
+priv fn is_newline(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+/// is_blank reports whether the byte separates fields.
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// parse_unsigned returns a decimal field as an unsigned number.
+priv fn parse_unsigned(field: str) -> u64 fails { Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(field)
+    let .Some(value) = parsed else { fail .InvalidNumber(field.clone()) }
+    value
+}
+
+/// parse_signed returns a decimal field as a signed number.
+priv fn parse_signed(field: str) -> i64 fails { Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(field)
+    let .Some(value) = parsed else { fail .InvalidNumber(field.clone()) }
+    value
+}

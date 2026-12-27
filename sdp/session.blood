@@ -1,0 +1,188 @@
+/// Session describes a multimedia session and the settings that JSEP adds to it.
+namespace sdp
+
+/// Session is a parsed or constructed session description.
+@derive(Eq, Show)
+pub struct Session {
+    /// version is the protocol version of the "v=" line, which is always zero.
+    pub version: u64 = 0
+    /// origin is the "o=" line.
+    pub origin: Origin
+    /// name is the "s=" line.
+    pub name: str
+    /// information is the "i=" line.
+    pub information: Option<str> = .None
+    /// uri is the "u=" line.
+    pub uri: Option<str> = .None
+    /// email is the "e=" line.
+    pub email: Option<str> = .None
+    /// phone is the "p=" line.
+    pub phone: Option<str> = .None
+    /// connection is the "c=" line, which applies to every media section without its own.
+    pub connection: Option<Connection> = .None
+    /// bandwidths holds the "b=" lines.
+    pub bandwidths: Vec<Bandwidth> = []
+    /// times holds the "t=" lines with their "r=" lines.
+    pub times: Vec<TimeDescription> = []
+    /// time_zones holds the adjustments of the "z=" line.
+    pub time_zones: Vec<TimeZone> = []
+    /// encryption_key is the "k=" line.
+    pub encryption_key: Option<str> = .None
+    /// attributes holds the session level "a=" lines.
+    pub attributes: Vec<Attribute> = []
+    /// media holds the media sections.
+    pub media: Vec<Media> = []
+}
+
+/// Origin identifies the session and the version of its description.
+@derive(Eq, Show)
+pub struct Origin {
+    /// username is the originator's login name, or "-".
+    pub username: str
+    /// session_id identifies the session.
+    pub session_id: u64
+    /// session_version grows with each change to the description.
+    pub session_version: u64
+    /// network_type is the registered network type, which is always IN.
+    pub network_type: str
+    /// address_type is IP4 or IP6.
+    pub address_type: str
+    /// unicast_address is the address of the originating machine.
+    pub unicast_address: str
+}
+
+/// Connection holds the connection data of a "c=" line.
+@derive(Eq, Show)
+pub struct Connection {
+    /// network_type is the registered network type, which is always IN.
+    pub network_type: str
+    /// address_type is IP4 or IP6.
+    pub address_type: str
+    /// address is the connection address, which parsing leaves absent when the line omits it.
+    pub address: Option<Address> = .None
+}
+
+/// Address is a connection address with its multicast fields.
+///
+/// Parsing keeps the whole token in address and leaves ttl and range empty, as the token writes them.
+@derive(Eq, Show)
+pub struct Address {
+    /// address is the host name or IP address.
+    pub address: str
+    /// ttl is the multicast time to live.
+    pub ttl: Option<u64> = .None
+    /// range is the number of contiguous multicast addresses.
+    pub range: Option<u64> = .None
+}
+
+/// Bandwidth is the proposed bandwidth of a "b=" line.
+@derive(Eq, Show)
+pub struct Bandwidth {
+    /// experimental marks a type written with the "X-" prefix.
+    pub experimental: bool = false
+    /// kind is the bandwidth type without the prefix, such as AS or TIAS.
+    pub kind: str
+    /// value is the bandwidth in the unit of its type.
+    pub value: u64
+}
+
+/// TimeDescription is one "t=" line and the "r=" lines after it.
+@derive(Eq, Show)
+pub struct TimeDescription {
+    /// start is the start time in NTP seconds, or zero for a permanent session.
+    pub start: u64
+    /// stop is the stop time in NTP seconds, or zero for an unbounded session.
+    pub stop: u64
+    /// repeats holds the repeat times.
+    pub repeats: Vec<RepeatTime> = []
+}
+
+/// RepeatTime is the schedule of an "r=" line, in seconds.
+@derive(Eq, Show)
+pub struct RepeatTime {
+    /// interval is the time between repetitions.
+    pub interval: i64
+    /// duration is the active duration of each repetition.
+    pub duration: i64
+    /// offsets holds the offsets from the start time.
+    pub offsets: Vec<i64>
+}
+
+/// TimeZone is one adjustment of a "z=" line.
+@derive(Copy, Eq, Show)
+pub struct TimeZone {
+    /// at is the NTP time of the adjustment.
+    pub at: u64
+    /// offset is the change in seconds from the session's base time.
+    pub offset: i64
+}
+
+/// Attribute is one "a=" line.
+@derive(Eq, Show)
+pub struct Attribute {
+    /// key is the text before the first colon.
+    pub key: str
+    /// value is the text after the first colon, or empty for a property attribute.
+    pub value: str = ""
+}
+
+/// new_jsep returns a description with the fields that JSEP requires.
+///
+/// random must come from a secure source. JSEP keeps its low 63 bits as the session identifier.
+pub fn Session.new_jsep(random: u64, session_version: u64) -> Session {
+    Session {
+        origin: Origin {
+            username: "-"
+            session_id: random & 0x7fff_ffff_ffff_ffff
+            session_version
+            network_type: "IN"
+            address_type: "IP4"
+            unicast_address: "0.0.0.0"
+        }
+        name: "-"
+        times: [TimeDescription { start: 0, stop: 0 }]
+    }
+}
+
+/// attribute returns the value of the first session attribute with the key.
+pub fn Session.attribute(s: Session, key: str) -> Option<str> {
+    find_attribute(s.attributes, key)
+}
+
+/// add_property appends the session attribute "a=key".
+pub fn Session.add_property(mut s: Session, key: str) {
+    s.attributes.push(Attribute { key: key.clone() })
+}
+
+/// add_value appends the session attribute "a=key:value".
+pub fn Session.add_value(mut s: Session, key: str, value: str) {
+    s.attributes.push(Attribute { key: key.clone(), value: value.clone() })
+}
+
+/// add_ice_option adds an option such as trickle or renomination to the one ice-options attribute.
+pub fn Session.add_ice_option(mut s: Session, option: str) {
+    // Extend the attribute that already lists options.
+    for attribute in mut s.attributes {
+        if attribute.key == ATTR_ICE_OPTIONS {
+            if !attribute.value.is_empty() { attribute.value.push(" ") }
+            attribute.value.push(option)
+            return
+        }
+    }
+
+    // Start the list with this option.
+    s.add_value(ATTR_ICE_OPTIONS, option)
+}
+
+/// add_fingerprint appends a certificate fingerprint that applies to every media section.
+pub fn Session.add_fingerprint(mut s: Session, algorithm: str, fingerprint: str) {
+    s.add_value(ATTR_FINGERPRINT, "$algorithm $fingerprint")
+}
+
+/// find_attribute returns the value of the first attribute with the key.
+priv fn find_attribute(attributes: Vec<Attribute>, key: str) -> Option<str> {
+    for attribute in attributes {
+        if attribute.key == key { return .Some(attribute.value.clone()) }
+    }
+    .None
+}

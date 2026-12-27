@@ -1,0 +1,120 @@
+/// The names in this file are the attributes, tokens and roles that JSEP puts in a session description.
+namespace sdp
+
+/// ATTR_CANDIDATE carries an ICE candidate.
+pub const ATTR_CANDIDATE: str = "candidate"
+
+/// ATTR_END_OF_CANDIDATES marks the last ICE candidate.
+pub const ATTR_END_OF_CANDIDATES: str = "end-of-candidates"
+
+/// ATTR_IDENTITY carries an identity assertion.
+pub const ATTR_IDENTITY: str = "identity"
+
+/// ATTR_GROUP groups media sections.
+pub const ATTR_GROUP: str = "group"
+
+/// ATTR_SSRC describes one RTP source.
+pub const ATTR_SSRC: str = "ssrc"
+
+/// ATTR_SSRC_GROUP groups RTP sources.
+pub const ATTR_SSRC_GROUP: str = "ssrc-group"
+
+/// ATTR_MSID names a media stream and track.
+pub const ATTR_MSID: str = "msid"
+
+/// ATTR_MSID_SEMANTIC lists the media stream semantics.
+pub const ATTR_MSID_SEMANTIC: str = "msid-semantic"
+
+/// ATTR_SETUP carries the DTLS connection role.
+pub const ATTR_SETUP: str = "setup"
+
+/// ATTR_MID names a media section.
+pub const ATTR_MID: str = "mid"
+
+/// ATTR_ICE_LITE marks an ICE lite agent.
+pub const ATTR_ICE_LITE: str = "ice-lite"
+
+/// ATTR_ICE_OPTIONS lists ICE options.
+pub const ATTR_ICE_OPTIONS: str = "ice-options"
+
+/// ATTR_ICE_UFRAG carries the ICE user name fragment.
+pub const ATTR_ICE_UFRAG: str = "ice-ufrag"
+
+/// ATTR_ICE_PWD carries the ICE password.
+pub const ATTR_ICE_PWD: str = "ice-pwd"
+
+/// ATTR_FINGERPRINT carries a certificate fingerprint.
+pub const ATTR_FINGERPRINT: str = "fingerprint"
+
+/// ATTR_RTPMAP maps a payload type to an encoding.
+pub const ATTR_RTPMAP: str = "rtpmap"
+
+/// ATTR_FMTP carries format parameters.
+pub const ATTR_FMTP: str = "fmtp"
+
+/// ATTR_RTCP_FB lists an RTCP feedback type.
+pub const ATTR_RTCP_FB: str = "rtcp-fb"
+
+/// ATTR_RTCP_MUX puts RTP and RTCP on one port.
+pub const ATTR_RTCP_MUX: str = "rtcp-mux"
+
+/// ATTR_RTCP_RSIZE allows reduced size RTCP.
+pub const ATTR_RTCP_RSIZE: str = "rtcp-rsize"
+
+/// ATTR_EXTMAP activates an RTP header extension.
+pub const ATTR_EXTMAP: str = "extmap"
+
+/// ATTR_EXTMAP_ALLOW_MIXED allows one and two byte header extensions in one stream.
+pub const ATTR_EXTMAP_ALLOW_MIXED: str = "extmap-allow-mixed"
+
+/// ATTR_CRYPTEX offers encrypted RTP header extensions.
+pub const ATTR_CRYPTEX: str = "cryptex"
+
+/// SEMANTIC_LIP_SYNC groups media sections for lip synchronization.
+pub const SEMANTIC_LIP_SYNC: str = "LS"
+
+/// SEMANTIC_FLOW_ID groups the RTP flows of one media stream.
+pub const SEMANTIC_FLOW_ID: str = "FID"
+
+/// SEMANTIC_FEC groups a source with its forward error correction.
+pub const SEMANTIC_FEC: str = "FEC"
+
+/// SEMANTIC_FEC_FR groups a source with its repair flow under the FEC framework of RFC 5956.
+pub const SEMANTIC_FEC_FR: str = "FEC-FR"
+
+/// SEMANTIC_MEDIA_STREAMS names the WebRTC media stream semantic.
+pub const SEMANTIC_MEDIA_STREAMS: str = "WMS"
+
+/// ConnectionRole states which end starts the DTLS connection.
+@derive(Copy, Eq, Show)
+pub enum ConnectionRole {
+    /// Active starts an outgoing connection.
+    Active
+    /// Passive accepts an incoming connection.
+    Passive
+    /// Actpass accepts or starts a connection, as the answerer chooses.
+    Actpass
+    /// Holdconn keeps the connection from being established for now.
+    Holdconn
+}
+
+/// as_str returns the value of the setup attribute.
+pub fn ConnectionRole.as_str(role: ConnectionRole) -> str {
+    match role {
+        .Active => "active",
+        .Passive => "passive",
+        .Actpass => "actpass",
+        .Holdconn => "holdconn",
+    }
+}
+
+/// parse returns the role that a setup attribute names, or none for other text.
+pub fn ConnectionRole.parse(text: str) -> Option<ConnectionRole> {
+    match text {
+        "active" => .Some(.Active),
+        "passive" => .Some(.Passive),
+        "actpass" => .Some(.Actpass),
+        "holdconn" => .Some(.Holdconn),
+        _ => .None,
+    }
+}

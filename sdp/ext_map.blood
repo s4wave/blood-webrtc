@@ -1,0 +1,128 @@
+/// ExtMap activates one RTP header extension, as RFC 8285 describes.
+namespace sdp
+
+/// MAX_EXT_MAP_ID is the largest identifier that a header extension may use.
+pub const MAX_EXT_MAP_ID: u64 = 246
+
+/// URI_ABS_SEND_TIME names the absolute send time extension.
+pub const URI_ABS_SEND_TIME: str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
+
+/// URI_TRANSPORT_CC names the transport wide congestion control extension.
+pub const URI_TRANSPORT_CC: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+
+/// URI_SDES_MID names the media section identifier extension.
+pub const URI_SDES_MID: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+
+/// URI_SDES_RTP_STREAM_ID names the RTP stream identifier extension.
+pub const URI_SDES_RTP_STREAM_ID: str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"
+
+/// URI_SDES_REPAIRED_RTP_STREAM_ID names the repaired RTP stream identifier extension.
+pub const URI_SDES_REPAIRED_RTP_STREAM_ID: str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id"
+
+/// URI_AUDIO_LEVEL names the client audio level extension.
+pub const URI_AUDIO_LEVEL: str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+
+/// Direction states which way media flows.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// SendRecv sends and receives.
+    SendRecv
+    /// SendOnly only sends.
+    SendOnly
+    /// RecvOnly only receives.
+    RecvOnly
+    /// Inactive neither sends nor receives.
+    Inactive
+}
+
+/// ExtMap is the value of one extmap attribute.
+@derive(Eq, Show)
+pub struct ExtMap {
+    /// id is the local identifier, from 1 through MAX_EXT_MAP_ID.
+    pub id: u64
+    /// direction limits the extension to one direction, when stated.
+    pub direction: Option<Direction> = .None
+    /// uri names the extension.
+    pub uri: str
+    /// attributes holds the extension's own parameters, when stated.
+    pub attributes: Option<str> = .None
+}
+
+/// as_str returns the attribute name of the direction.
+pub fn Direction.as_str(direction: Direction) -> str {
+    match direction {
+        .SendRecv => "sendrecv",
+        .SendOnly => "sendonly",
+        .RecvOnly => "recvonly",
+        .Inactive => "inactive",
+    }
+}
+
+/// parse returns the direction that the text names.
+pub fn Direction.parse(text: str) -> Direction fails { Error } {
+    match text {
+        "sendrecv" => .SendRecv,
+        "sendonly" => .SendOnly,
+        "recvonly" => .RecvOnly,
+        "inactive" => .Inactive,
+        _ => fail .InvalidDirection(text.clone()),
+    }
+}
+
+/// parse reads the value of an extmap attribute, such as "2/sendrecv URI parameters".
+pub fn ExtMap.parse(value: str) -> ExtMap fails { Error } {
+    // An identifier and a URI are required.
+    let fields = value.split_whitespace()
+    if fields.len() < 2 { fail .InvalidExtMap(value.clone()) }
+
+    // The identifier may carry a direction.
+    let parts = fields[0].split("/")
+    let id = parse_unsigned(parts[0])?
+    if id < 1 || id > MAX_EXT_MAP_ID || parts.len() > 2 { fail .InvalidExtMap(value.clone()) }
+    let direction: Option<Direction> = if parts.len() == 2 { .Some(Direction.parse(parts[1])?) } else { .None }
+
+    // Everything after the URI belongs to the extension.
+    check_uri(fields[1])?
+    let attributes: Option<str> = if fields.len() > 2 { .Some(std.text.join(fields.slice(2, fields.len()), " ")) } else { .None }
+    ExtMap { id, direction, uri: fields[1].clone(), attributes: move attributes }
+}
+
+/// to_value returns the text of the attribute after "extmap:".
+pub fn ExtMap.to_value(e: ExtMap) -> str {
+    // Write the identifier and its direction.
+    let text = "${e.id}"
+    if e.direction is .Some(direction) {
+        text.push("/")
+        text.push(direction.as_str())
+    }
+
+    // Write the URI and the extension's parameters.
+    text.push(" ")
+    text.push(e.uri)
+    if e.attributes is .Some(attributes) {
+        text.push(" ")
+        text.push(attributes)
+    }
+    text
+}
+
+/// to_attribute returns the attribute that activates the extension.
+pub fn ExtMap.to_attribute(e: ExtMap) -> Attribute {
+    Attribute { key: ATTR_EXTMAP, value: e.to_value() }
+}
+
+/// check_uri rejects control bytes, spaces and broken percent escapes, and leaves the scheme rules to the reader.
+priv fn check_uri(text: str) fails { Error } {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= ' ' || b == 127 { fail .InvalidUri(text.clone()) }
+        if b == '%' {
+            if i + 2 >= text.len() || !std.text.is_ascii_hexdigit(text.byte(i + 1)) || !std.text.is_ascii_hexdigit(text.byte(i + 2)) {
+                fail .InvalidUri(text.clone())
+            }
+            i += 2
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,27 @@
+/// Error reports why a session description or one of its attributes was rejected.
+namespace sdp
+
+/// Error is a failure to read a session description or to find a codec in one.
+@derive(Eq, Show)
+pub enum Error {
+    /// UnexpectedEnd reports a description that ended inside a line.
+    UnexpectedEnd
+    /// Syntax reports a byte that the grammar does not allow, with its offset in the text.
+    Syntax { at: u64 }
+    /// InvalidUtf8 reports bytes that are not UTF-8 text.
+    InvalidUtf8
+    /// InvalidValue reports a field outside its registered values, with the field.
+    InvalidValue(str)
+    /// InvalidNumber reports a field that is not a number in range, with the field.
+    InvalidNumber(str)
+    /// InvalidPort reports a media port that is not a number from 0 through 65535, with the field.
+    InvalidPort(str)
+    /// InvalidExtMap reports a malformed extmap attribute, with its text.
+    InvalidExtMap(str)
+    /// InvalidDirection reports text that names no media direction, with the text.
+    InvalidDirection(str)
+    /// InvalidUri reports text that is not a URI, with the text.
+    InvalidUri(str)
+    /// CodecNotFound reports that no codec matches the request.
+    CodecNotFound
+}

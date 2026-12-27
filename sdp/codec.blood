@@ -1,0 +1,199 @@
+/// Codec collects what a description says about each RTP payload type.
+namespace sdp
+
+/// Codec is one payload type with its encoding, format parameters and feedback types.
+@derive(Eq, Show)
+pub struct Codec {
+    /// payload_type is the RTP payload type.
+    pub payload_type: u8 = 0
+    /// name is the encoding name, such as VP8.
+    pub name: str = ""
+    /// clock_rate is the RTP clock rate in hertz.
+    pub clock_rate: u32 = 0
+    /// encoding_parameters is the text after the clock rate, which is the channel count for audio.
+    pub encoding_parameters: str = ""
+    /// fmtp holds the format parameters.
+    pub fmtp: str = ""
+    /// rtcp_feedback holds the feedback types, such as "nack pli".
+    pub rtcp_feedback: Vec<str> = []
+}
+
+/// Target is the payload type that an rtcp-fb attribute applies to.
+@derive(Copy, Eq)
+priv enum Target {
+    /// Every applies to all payload types, written as "*".
+    Every
+    /// One applies to a single payload type.
+    One(u8)
+}
+
+/// codecs returns the codecs of every media section in ascending payload type order.
+///
+/// The static payload types 0, 8 and 9 are always present, because RFC 3551 defines them without an
+/// rtpmap. Malformed attributes are ignored.
+pub fn Session.codecs(s: Session) -> Vec<Codec> {
+    // Index by payload type, starting with the static assignments.
+    let slots: Vec<Option<Codec>> = Vec.filled(256, .None)
+    slots[0] = .Some(Codec { payload_type: 0, name: "PCMU", clock_rate: 8000 })
+    slots[8] = .Some(Codec { payload_type: 8, name: "PCMA", clock_rate: 8000 })
+    slots[9] = .Some(Codec { payload_type: 9, name: "G722", clock_rate: 8000 })
+
+    // Merge the attributes of every section.
+    let shared: Vec<str> = []
+    for media in s.media {
+        for attribute in media.attributes { merge_attribute(mut slots, mut shared, attribute) }
+    }
+
+    // Apply the feedback types that name every payload type.
+    let codecs: Vec<Codec> = []
+    for slot in move slots {
+        let .Some(codec) = move slot else { continue }
+        let known: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        for feedback in codec.rtcp_feedback { known.insert(feedback.clone()) }
+        for feedback in shared {
+            if known.insert(feedback.clone()) { codec.rtcp_feedback.push(feedback.clone()) }
+        }
+        codecs.push(move codec)
+    }
+    codecs
+}
+
+/// codec_for_payload_type returns the codec of a payload type.
+pub fn Session.codec_for_payload_type(s: Session, payload_type: u8) -> Codec fails { Error } {
+    for codec in move s.codecs() {
+        if codec.payload_type == payload_type { return codec }
+    }
+    fail .CodecNotFound
+}
+
+/// payload_type_for_codec returns the lowest payload type whose codec has every field that wanted sets.
+///
+/// It ignores the payload type and feedback types of wanted.
+pub fn Session.payload_type_for_codec(s: Session, wanted: Codec) -> u8 fails { Error } {
+    for codec in s.codecs() {
+        if wanted.accepts(codec) { return codec.payload_type }
+    }
+    fail .CodecNotFound
+}
+
+/// accepts reports whether got has the same value for every field that wanted sets.
+pub fn Codec.accepts(wanted: Codec, got: Codec) -> bool {
+    // Compare the encoding.
+    if !wanted.name.is_empty() && !std.text.eq_ignore_ascii_case(wanted.name, got.name) { return false }
+    if wanted.clock_rate != 0 && wanted.clock_rate != got.clock_rate { return false }
+    if !wanted.encoding_parameters.is_empty() && wanted.encoding_parameters != got.encoding_parameters { return false }
+
+    // Compare the format parameters in any order.
+    wanted.fmtp.is_empty() || sorted_parameters(wanted.fmtp) == sorted_parameters(got.fmtp)
+}
+
+/// merge_attribute adds an rtpmap, fmtp or rtcp-fb attribute to the slot of its payload type.
+///
+/// The first value of each field wins, and feedback types accumulate.
+priv fn merge_attribute(mut slots: Vec<Option<Codec>>, mut shared: Vec<str>, attribute: Attribute) {
+    // Attributes built by hand may hold the whole line in the key.
+    let line = if attribute.value.is_empty() { attribute.key.clone() } else { "${attribute.key}:${attribute.value}" }
+    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+    if colon >= line.len() { return }
+    let value = line[colon + 1..].clone()
+
+    // Fold what the attribute says into the codec.
+    match line[..colon] {
+        "rtpmap" => {
+            let .Some(codec) = parse_rtpmap(value) else { return }
+            merge_codec(mut slots, codec)
+        },
+        "fmtp" => {
+            let .Some(codec) = parse_fmtp(value) else { return }
+            merge_codec(mut slots, codec)
+        },
+        "rtcp-fb" => {
+            let .Some((target, feedback)) = parse_rtcp_fb(value) else { return }
+            match target {
+                .Every => shared.push(move feedback),
+                .One(payload_type) => merge_codec(mut slots, Codec { payload_type, rtcp_feedback: [move feedback] }),
+            }
+        },
+        _ => (),
+    }
+}
+
+/// merge_codec fills the empty fields of the payload type's codec and appends the feedback types.
+priv fn merge_codec(mut slots: Vec<Option<Codec>>, codec: Codec) {
+    // Take what earlier attributes said, because a copy for each line would make long lists slow.
+    let index = codec.payload_type.to_u64()
+    let saved = std.mem.replace(mut slots[index], .None) ?? Codec { payload_type: codec.payload_type }
+
+    // Fill the fields that are still empty.
+    if saved.name.is_empty() { saved.name = codec.name.clone() }
+    if saved.clock_rate == 0 { saved.clock_rate = codec.clock_rate }
+    if saved.encoding_parameters.is_empty() { saved.encoding_parameters = codec.encoding_parameters.clone() }
+    if saved.fmtp.is_empty() { saved.fmtp = codec.fmtp.clone() }
+    saved.rtcp_feedback.append_cloned(codec.rtcp_feedback)
+    slots[index] = .Some(move saved)
+}
+
+/// parse_rtpmap reads "payload name/clock[/parameters]", or returns none when it is malformed.
+priv fn parse_rtpmap(value: str) -> Option<Codec> {
+    // One space separates the payload type from the encoding.
+    let fields = value.split(" ")
+    if fields.len() != 2 { return .None }
+    let .Some(payload_type) = parse_payload_type(fields[0]) else { return .None }
+
+    // The clock rate and parameters are optional.
+    let parts = fields[1].split("/")
+    let clock_rate: u32 = 0
+    if parts.len() > 1 {
+        let parsed: Option<u64> = try std.num.parse_u64(parts[1])
+        let .Some(rate) = parsed else { return .None }
+        if rate > std.u32.MAX.to_u64() { return .None }
+        clock_rate = rate.to_u32()
+    }
+    let encoding_parameters = if parts.len() > 2 { parts[2].clone() } else { "" }
+    .Some(Codec { payload_type, name: parts[0].clone(), clock_rate, encoding_parameters: move encoding_parameters })
+}
+
+/// parse_fmtp reads "payload parameters", or returns none when it is malformed.
+priv fn parse_fmtp(value: str) -> Option<Codec> {
+    let .Some((format, fmtp)) = split_at_space(value) else { return .None }
+    let .Some(payload_type) = parse_payload_type(format) else { return .None }
+    .Some(Codec { payload_type, fmtp: move fmtp })
+}
+
+/// parse_rtcp_fb reads "payload feedback" or "* feedback", or returns none when it is malformed.
+priv fn parse_rtcp_fb(value: str) -> Option<(Target, str)> {
+    // Separate the target from the feedback type.
+    let .Some((format, feedback)) = split_at_space(value) else { return .None }
+
+    // A star names every payload type.
+    if format == "*" { return .Some((Target.Every, move feedback)) }
+    let .Some(payload_type) = parse_payload_type(format) else { return .None }
+    .Some((Target.One(payload_type), move feedback))
+}
+
+/// split_at_space returns the text before and after the first space, or none without a space.
+priv fn split_at_space(value: str) -> Option<(str, str)> {
+    // Find the separator.
+    let space = std.text.find_byte_in(value, 0, value.len(), ' ')
+    if space >= value.len() { return .None }
+
+    // Copy both sides.
+    let before = value[..space].clone()
+    let after = value[space + 1..].clone()
+    .Some((move before, move after))
+}
+
+/// parse_payload_type returns a payload type, or none when the text is not a number that fits a byte.
+priv fn parse_payload_type(text: str) -> Option<u8> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = parsed else { return .None }
+    if value > 255 { return .None }
+    .Some(value.to_u8())
+}
+
+/// sorted_parameters returns the trimmed parameters of a format line in ascending order.
+priv fn sorted_parameters(fmtp: str) -> Vec<str> {
+    let parts = [part.trim().clone() for part in fmtp.split(";")]
+    parts.sort()
+    parts
+}

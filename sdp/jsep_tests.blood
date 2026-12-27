@@ -1,0 +1,100 @@
+namespace sdp
+
+test "a JSEP session has the required fields" {
+    let session = Session.new_jsep(std.u64.MAX, 7)
+    assert session.marshal() == "v=0\r\no=- 9223372036854775807 7 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+}
+
+test "ice options share one attribute" {
+    let session = Session.new_jsep(1, 1)
+    session.add_ice_option("trickle")
+    session.add_ice_option("renomination")
+    session.add_ice_option("sped")
+    assert session.attributes == [Attribute { key: "ice-options", value: "trickle renomination sped" }]
+    let bare = Session.new_jsep(1, 1)
+    bare.add_property("ice-options")
+    bare.add_ice_option("trickle")
+    assert bare.attributes == [Attribute { key: "ice-options", value: "trickle" }]
+}
+
+test "session builders append attributes in order" {
+    let session = Session.new_jsep(1, 1)
+    session.add_property(ATTR_IDENTITY)
+    session.add_value(ATTR_MID, "video")
+    session.add_fingerprint("sha-256", "test-fingerprint")
+    assert session.attributes == [
+        Attribute { key: "identity" },
+        Attribute { key: "mid", value: "video" },
+        Attribute { key: "fingerprint", value: "sha-256 test-fingerprint" },
+    ]
+}
+
+test "media builders write the section that JSEP describes" {
+    let media = Media.new_jsep("audio")
+    media.add_property(ATTR_RTCP_MUX)
+    media.add_fingerprint("sha-256", "AB:CD")
+    media.add_ice_credentials("test-ufrag", "test-pwd")
+    media.add_codec(111, "opus", 48000, 2, "minptime=10;useinbandfec=1")
+    media.add_codec(96, "VP8", 90000, 0, "")
+    media.add_source(1234567890, "test-cname", "test-stream", "test-label")
+    media.add_ext_map(ExtMap { id: 3, uri: URI_TRANSPORT_CC })
+    let session = Session.new_jsep(1, 1)
+    session.media.push(move media)
+    let lines: Vec<str> = [
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111 96",
+        "c=IN IP4 0.0.0.0",
+        "a=rtcp-mux",
+        "a=fingerprint:sha-256 AB:CD",
+        "a=ice-ufrag:test-ufrag",
+        "a=ice-pwd:test-pwd",
+        "a=rtpmap:111 opus/48000/2",
+        "a=fmtp:111 minptime=10;useinbandfec=1",
+        "a=rtpmap:96 VP8/90000",
+        "a=ssrc:1234567890 cname:test-cname",
+        "a=ssrc:1234567890 msid:test-stream test-label",
+        "a=ssrc:1234567890 mslabel:test-stream",
+        "a=ssrc:1234567890 label:test-label",
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        "",
+    ]
+    assert session.marshal().ends_with(std.text.join(lines, "\r\n"))
+    assert Session.unmarshal(session.marshal())? == session
+}
+
+test "an address writes its multicast fields" {
+    let session = Session.new_jsep(1, 1)
+    session.connection = .Some(Connection { network_type: "IN", address_type: "IP4", address: .Some(Address { address: "224.2.1.1", ttl: .Some(127), range: .Some(3) }) })
+    assert session.marshal().contains("c=IN IP4 224.2.1.1/127/3\r\n")
+}
+
+test "connection roles have one spelling each" {
+    for role in [ConnectionRole.Active, .Passive, .Actpass, .Holdconn] {
+        assert ConnectionRole.parse(role.as_str()) == .Some(role)
+    }
+    assert ConnectionRole.Actpass.as_str() == "actpass"
+    assert ConnectionRole.parse("Unknown").is_none()
+}
+
+test "extension maps keep their direction and parameters" {
+    let values: Vec<str> = [
+        "1 http://example.com/082005/ext.htm#ttime",
+        "2/sendrecv http://example.com/082005/ext.htm#xmeta short",
+        "5 urn:ietf:params:rtp-hdrext:ssrc-audio-level vad=on",
+        "246/inactive urn:x",
+    ]
+    for value in values {
+        assert ExtMap.parse(value)?.to_attribute() == Attribute { key: "extmap", value: value.clone() }
+    }
+    assert ExtMap.parse("4/recvonly urn:x a b")? == ExtMap { id: 4, direction: .Some(.RecvOnly), uri: "urn:x", attributes: .Some("a b") }
+}
+
+test "malformed extension maps are rejected" {
+    let bad: Vec<str> = [
+        "", "1", "0 urn:x", "247 urn:x", "257/sendrecv http://example.com/082005/ext.htm#xmeta short", "x urn:x", "-1 urn:x",
+        "2/blorg http://example.com", "2/sendrecv/recvonly urn:x", "1 http://example.com/%zz", "1 http://example.com/%2",
+    ]
+    for value in bad {
+        let parsed = try ExtMap.parse(value)
+        assert parsed.is_err()
+    }
+}

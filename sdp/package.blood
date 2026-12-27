@@ -1,0 +1,5 @@
+/// sdp parses and writes session descriptions as RFC 4566 and JSEP define them.
+Package {
+    name: "sdp"
+    caps: []
+}

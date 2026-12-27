@@ -1,0 +1,93 @@
+/// Media describes one media section and builds the attributes that JSEP puts in it.
+namespace sdp
+
+/// JSEP_MEDIA_PORT is the discard port that JSEP writes before a transport address is known.
+priv const JSEP_MEDIA_PORT: u16 = 9
+
+/// Media is one "m=" line and the lines that belong to it.
+@derive(Eq, Show)
+pub struct Media {
+    /// kind is the media type, such as audio, video or application.
+    pub kind: str
+    /// port is the transport port, where zero rejects the section.
+    pub port: u16
+    /// port_count is the number of consecutive port pairs, when the line states it.
+    pub port_count: Option<u64> = .None
+    /// protocols holds the parts of the transport protocol, such as UDP, TLS, RTP and SAVPF.
+    pub protocols: Vec<str>
+    /// formats holds the media formats, which are payload types for RTP.
+    pub formats: Vec<str> = []
+    /// title is the "i=" line.
+    pub title: Option<str> = .None
+    /// connection is the "c=" line.
+    pub connection: Option<Connection> = .None
+    /// bandwidths holds the "b=" lines.
+    pub bandwidths: Vec<Bandwidth> = []
+    /// encryption_key is the "k=" line.
+    pub encryption_key: Option<str> = .None
+    /// attributes holds the "a=" lines.
+    pub attributes: Vec<Attribute> = []
+}
+
+/// new_jsep returns an RTP media section with the transport fields that JSEP requires.
+pub fn Media.new_jsep(kind: str) -> Media {
+    Media {
+        kind: kind.clone()
+        port: JSEP_MEDIA_PORT
+        protocols: ["UDP", "TLS", "RTP", "SAVPF"]
+        connection: .Some(Connection { network_type: "IN", address_type: "IP4", address: .Some(Address { address: "0.0.0.0" }) })
+    }
+}
+
+/// attribute returns the value of the first attribute with the key.
+pub fn Media.attribute(m: Media, key: str) -> Option<str> {
+    find_attribute(m.attributes, key)
+}
+
+/// add_property appends the attribute "a=key".
+pub fn Media.add_property(mut m: Media, key: str) {
+    m.attributes.push(Attribute { key: key.clone() })
+}
+
+/// add_value appends the attribute "a=key:value".
+pub fn Media.add_value(mut m: Media, key: str, value: str) {
+    m.attributes.push(Attribute { key: key.clone(), value: value.clone() })
+}
+
+/// add_fingerprint appends the fingerprint of the certificate that this section's transport uses.
+pub fn Media.add_fingerprint(mut m: Media, algorithm: str, fingerprint: str) {
+    m.add_value(ATTR_FINGERPRINT, "$algorithm $fingerprint")
+}
+
+/// add_ice_credentials appends the ICE user name fragment and password.
+pub fn Media.add_ice_credentials(mut m: Media, user_fragment: str, password: str) {
+    m.add_value(ATTR_ICE_UFRAG, user_fragment)
+    m.add_value(ATTR_ICE_PWD, password)
+}
+
+/// add_codec appends a payload type with its rtpmap and, unless they are empty, its format parameters.
+///
+/// Zero channels omits the encoding parameter, as a video codec does.
+pub fn Media.add_codec(mut m: Media, payload_type: u8, name: str, clock_rate: u32, channels: u16, fmtp: str) {
+    // List the payload type on the "m=" line.
+    m.formats.push("$payload_type")
+
+    // Describe the encoding.
+    let rtpmap = "$payload_type $name/$clock_rate"
+    if channels > 0 { rtpmap.push("/$channels") }
+    m.add_value(ATTR_RTPMAP, rtpmap)
+    if !fmtp.is_empty() { m.add_value(ATTR_FMTP, "$payload_type $fmtp") }
+}
+
+/// add_source appends the ssrc attributes that tie a source to its stream and track.
+pub fn Media.add_source(mut m: Media, ssrc: u32, cname: str, stream: str, track: str) {
+    m.add_value(ATTR_SSRC, "$ssrc cname:$cname")
+    m.add_value(ATTR_SSRC, "$ssrc msid:$stream $track")
+    m.add_value(ATTR_SSRC, "$ssrc mslabel:$stream")
+    m.add_value(ATTR_SSRC, "$ssrc label:$track")
+}
+
+/// add_ext_map appends the activation of an RTP header extension.
+pub fn Media.add_ext_map(mut m: Media, ext_map: ExtMap) {
+    m.attributes.push(ext_map.to_attribute())
+}

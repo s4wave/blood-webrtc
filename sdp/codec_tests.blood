@@ -1,0 +1,92 @@
+namespace sdp
+
+/// firefox_offer returns a video section like the one Firefox offers.
+priv fn firefox_offer() -> Session {
+    let session = Session.new_jsep(1, 1)
+    let media = Media { kind: "video", port: 51372, protocols: ["RTP", "AVP"], formats: ["120", "121", "126", "97", "98"] }
+    let lines: Vec<str> = [
+        "fmtp:126 profile-level-id=42e01f;level-asymmetry-allowed=1;packetization-mode=1",
+        "fmtp:97 profile-level-id=42e01f;level-asymmetry-allowed=1",
+        "fmtp:98 profile-level-id=42e01e; packetization-mode=1",
+        "fmtp:120 max-fs=12288;max-fr=60",
+        "fmtp:121 max-fs=12288;max-fr=60",
+        "rtpmap:120 VP8/90000",
+        "rtpmap:121 VP9/90000",
+        "rtpmap:126 H264/90000",
+        "rtpmap:97 H264/90000",
+        "rtpmap:98 H264/90000",
+        "rtcp-fb:97 ccm fir",
+        "rtcp-fb:97 nack",
+        "rtcp-fb:97 nack pli",
+        "rtcp-fb:* transport-cc",
+        "rtcp-fb:* nack",
+    ]
+    for line in lines { media.add_property(line) }
+    session.media.push(move media)
+    session
+}
+
+/// found returns the payload type for a codec with the name and format parameters, or zero.
+priv fn found(name: str, fmtp: str) -> u8 {
+    firefox_offer().payload_type_for_codec(Codec { name: name.clone(), fmtp: fmtp.clone() }) ?? 0
+}
+
+test "a codec is found by name and format parameters" {
+    assert found("VP8", "") == 120
+    assert found("vp9", "") == 121
+    assert found("H264", "profile-level-id=42e01f;level-asymmetry-allowed=1") == 97
+    assert found("H264", "level-asymmetry-allowed=1;profile-level-id=42e01f") == 97
+    assert found("H264", "profile-level-id=42e01f;level-asymmetry-allowed=1;packetization-mode=1") == 126
+    assert found("H264", "profile-level-id=42e01f; packetization-mode=0") == 0
+    assert found("missing", "") == 0
+}
+
+test "a payload type collects its attributes and the shared feedback" {
+    let session = firefox_offer()
+    let vp8 = Codec { payload_type: 120, name: "VP8", clock_rate: 90000, fmtp: "max-fs=12288;max-fr=60", rtcp_feedback: ["transport-cc", "nack"] }
+    let h264 = Codec {
+        payload_type: 97
+        name: "H264"
+        clock_rate: 90000
+        fmtp: "profile-level-id=42e01f;level-asymmetry-allowed=1"
+        rtcp_feedback: ["ccm fir", "nack", "nack pli", "transport-cc"]
+    }
+    assert session.codec_for_payload_type(120)? == vp8
+    assert session.codec_for_payload_type(97)? == h264
+    assert (try session.codec_for_payload_type(42)).err() == .Some(.CodecNotFound)
+    assert Session.unmarshal(session.marshal())?.codecs() == session.codecs()
+}
+
+test "static payload types need no attributes" {
+    let codecs = Session.new_jsep(1, 1).codecs()
+    assert codecs == [
+        Codec { payload_type: 0, name: "PCMU", clock_rate: 8000 },
+        Codec { payload_type: 8, name: "PCMA", clock_rate: 8000 },
+        Codec { payload_type: 9, name: "G722", clock_rate: 8000 },
+    ]
+}
+
+test "an rtpmap may carry encoding parameters" {
+    assert parse_rtpmap("111 opus/48000") == .Some(Codec { payload_type: 111, name: "opus", clock_rate: 48000 })
+    assert parse_rtpmap("96 MP4A-LATM/44100/2") == .Some(Codec { payload_type: 96, name: "MP4A-LATM", clock_rate: 44100, encoding_parameters: "2" })
+}
+
+test "malformed codec attributes are ignored" {
+    let session = Session.new_jsep(1, 1)
+    let media = Media.new_jsep("audio")
+    let lines: Vec<str> = [
+        "rtpmap:111", "rtpmap111 opus/48000", "rtpmap:xx opus/48000", "rtpmap:111 opus/notanumber", "rtpmap:111 opus/4294967296", "rtpmap:256 opus/48000",
+        "rtpmap:111 a b", "fmtp:111", "fmtp111 a=b;c=d", "fmtp:xx a=b", "rtcp-fb:97", "rtcp-fb97 nack", "rtcp-fb:xx nack", "rtcp-fb:-1 nack",
+    ]
+    for line in lines { media.add_property(line) }
+    session.media.push(move media)
+    assert session.codecs().len() == 3
+}
+
+test "a wanted codec compares only the fields it sets" {
+    let got = Codec { name: "opus", clock_rate: 48000, encoding_parameters: "2" }
+    assert Codec {}.accepts(got)
+    assert Codec { name: "OPUS", encoding_parameters: "2" }.accepts(got)
+    assert !Codec { clock_rate: 44100 }.accepts(got)
+    assert !Codec { encoding_parameters: "1" }.accepts(got)
+}

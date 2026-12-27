@@ -136,5 +136,5 @@ priv fn run_for(mut l: Link, time: u64) {
 /// text returns the bytes of a message.
 priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
-/// assert_empty checks that a side holds no channel.
-priv fn assert_empty(c: Channels) { assert c.channels.is_empty() && c.index.is_empty() }
+/// assert_empty checks that a side holds no channel and counts nothing for one.
+priv fn assert_empty(c: Channels) { assert c.channels.is_empty() && c.index.is_empty() && c.held_size == 0 }

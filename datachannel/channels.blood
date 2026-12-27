@@ -22,7 +22,7 @@ priv const ID_LIMIT: u32 = 65535
 /// HOLD_COST is what a held event counts for beyond its data.
 priv const HOLD_COST: u64 = 64
 
-/// MAX_HELD bounds what one closing channel holds for its successor.
+/// MAX_HELD bounds what all closing channels together hold for their successors.
 priv const MAX_HELD: u64 = 1048576
 
 /// Event is something that the peer did on a stream.
@@ -53,7 +53,7 @@ priv struct Channel {
     priv peer_done: bool = false
     /// held keeps what the peer sent for the next channel with the number while own_done is missing.
     priv held: Vec<Event> = []
-    /// held_size is what those events count for.
+    /// held_size is what those events count for in the total of all channels.
     priv held_size: u64 = 0
 }
 
@@ -74,6 +74,8 @@ pub struct Channels {
     priv next_id: u32
     /// free_ids holds the numbers of this side that served and are free again.
     priv free_ids: std.BTreeSet<u16>
+    /// held_size is the sum over all channels, which MAX_HELD bounds.
+    priv held_size: u64 = 0
     /// violated reports that the peer broke a rule of this layer, which the association cannot know.
     priv violated: bool = false
     /// effects queues the actions for the host.
@@ -232,6 +234,7 @@ priv fn absorb(mut c: Channels, now: u64) {
                 .Closed(reason) => {
                     c.channels.clear()
                     c.index = Map.new()
+                    c.held_size = 0
                     c.effects.push(.Closed { reason: if c.violated { .ProtocolViolation } else { reason } })
                 }
             }
@@ -268,7 +271,8 @@ priv fn hold(mut c: Channels, at: u64, move event: Event) {
     // A peer that never answers must not fill the memory.
     let size = if event is .Message { ppid: _, data } { data.len() } else { 0 }
     c.channels[at].held_size += HOLD_COST + size
-    if c.channels[at].held_size > MAX_HELD {
+    c.held_size += HOLD_COST + size
+    if c.held_size > MAX_HELD {
         c.violated = true
         c.association.abort()
         return
@@ -339,7 +343,8 @@ priv fn finish_own(mut c: Channels, id: u16, now: u64) {
 priv fn remove_channel(mut c: Channels, at: u64, now: u64) {
     // The last channel takes the place of the removed one.
     let .Ok(channel) = try c.channels.swap_remove(at) else { return }
-    let Channel { id, known, held, .. } = move channel
+    let Channel { id, known, held, held_size, .. } = move channel
+    c.held_size -= held_size
     let _ = c.index.remove(id)
     if at < c.channels.len() { c.index.insert(c.channels[at].id, at) }
 

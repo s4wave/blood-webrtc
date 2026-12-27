@@ -136,6 +136,47 @@ test "a peer that never confirms a reset cannot fill the memory" {
     assert l.a.received.is_empty() && l.a.closed == [.ProtocolViolation] && l.b.closed.len() == 1
 }
 
+/// await_reset makes the first side believe that a channel still waits for the answer to its reset.
+priv fn await_reset(mut l: Link, id: u16) {
+    let at = l.a.side.index.lookup(id) ?? 0
+    l.a.side.channels[at].closing = true
+    l.a.side.channels[at].peer_done = true
+}
+
+test "closing channels share one limit for what they hold" {
+    // Each channel holds 600 kB, which only together is too much.
+    let l = connected_link()
+    let ids: Vec<u16> = []
+    for _ in 0..2u64 { ids.push(l.b.side.open(Options {}, l.now)?) }
+    run_for(mut l, sctp.SECOND)
+    for id in ids {
+        await_reset(mut l, id)
+        for _ in 0..10u64 { l.b.side.send(id, false, Vec.filled(60000, 1u8), l.now)? }
+    }
+    run_for(mut l, 20 * sctp.SECOND)
+    assert l.a.received.is_empty() && l.a.closed == [.ProtocolViolation] && l.b.closed.len() == 1
+}
+
+test "a channel that closes gives back what it held" {
+    // One after the other, three channels hold 600 kB each.
+    let l = connected_link()
+    let ids: Vec<u16> = []
+    for _ in 0..3u64 { ids.push(l.b.side.open(Options {}, l.now)?) }
+    run_for(mut l, sctp.SECOND)
+    for id in ids {
+        await_reset(mut l, id)
+        for _ in 0..10u64 { l.b.side.send(id, false, Vec.filled(60000, 1u8), l.now)? }
+        run_for(mut l, 20 * sctp.SECOND)
+        assert l.a.closed.is_empty()
+        assert l.a.side.held_size > 600000
+        finish_own(mut l.a.side, id, l.now)
+        assert l.a.side.held_size == 0
+    }
+    run_for(mut l, sctp.SECOND)
+    assert l.a.channels_closed == ids && l.a.closed.is_empty()
+    assert_empty(l.a.side)
+}
+
 test "the end of the association ends every channel" {
     // A shutdown delivers first, and an abort does not wait.
     let l = connected_link()

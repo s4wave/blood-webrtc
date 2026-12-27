@@ -21,9 +21,9 @@ cryptography via [blood-crypto].
 
 Features:
 
-- **Full Pion WebRTC API**: `PeerConnection`, `DataChannel`, `ICETransport`,
-  `DTLSTransport`, `SCTPTransport`, `MediaEngine`, `SettingEngine`,
-  `RTPTransceiver`, `RTPSender`, `RTPReceiver`, and local/remote media tracks
+- **Peer connections**: Offers and answers, trickle ICE, ICE restarts,
+  renegotiation, rollback, data channels, audio and video tracks, simulcast,
+  graceful close, and statistics, tested against Pion WebRTC v4.2.31
 - **Layered Protocol Stack**: Dedicated packages for SDP, STUN, TURN, ICE,
   mDNS, DTLS, SRTP, SCTP, DCEP, RTP, RTCP, interceptors, and media containers
 - **Sans-I/O Protocol Cores**: Wire parsers, state machines, and congestion
@@ -58,12 +58,52 @@ Package {
 }
 ```
 
+Open an `Api`, serve it in a task of its own, and make connections with it.
+What happens on a connection comes out of `recv`:
+
+```blood
+let api = blood_webrtc.open(blood_webrtc.ApiConfig {})?
+defer blood_webrtc.close(move api)
+scope {
+    let serving = fork { blood_webrtc.serve(api) }
+    defer std.tasks.Task.join_ok(move serving)
+    defer blood_webrtc.stop(api)
+    let stun = blood_webrtc.IceServer { urls: ["stun:stun.example.org"] }
+    let pc = blood_webrtc.new_peer_connection(api, blood_webrtc.Configuration { ice_servers: [stun] })?
+    defer pc.free()
+    let chat = pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+    pc.set_local_description(pc.create_offer(peer.OfferOptions {})?)?
+    while (try pc.recv(30_000_000_000)) is .Ok(event) {
+        match move event {
+            .CandidateFound(candidate) => signal_candidate(candidate),
+            .DataChannelOpened(channel) if channel == chat => pc.send_text(chat, "hello")?,
+            .DataChannelMessage { data, .. } => show(data),
+            _ => {}
+        }
+    }
+}
+```
+
+Send `pc.local_description()` to the remote peer over your own signaling and
+pass its answer to `set_remote_description`. Data channels, tracks and
+transceivers have numbers that never change. To use a connection from several
+tasks, give each one a handle from `share` through a channel. Descriptions,
+events and codecs keep the names of their packages, such as
+`jsep.SessionDescription`, `peer.Event` and `media_engine.Codec`, so depend on
+those packages too.
+
+Some parts of Pion are missing: TLS to STUN and TURN servers, RTP and RTCP on
+separate ports, Plan B descriptions, being an ICE lite agent, a pool of
+candidates before the first offer, DNS names for local candidates, address
+rewriting, custom interceptors on a `PeerConnection`, and round trip times in
+the statistics.
+
 Use the `blood_crypto` commit that `package.lock` in this repository names. To
 depend on one protocol package, such as `stun`, set `name: "stun"` and add
 `path: "stun"` to its source. Provide `blood_crypto.Native` once at your
 program's entrypoint.
 
-A program that uses `ice_net` also provides `ice_net.Native`, and a
+A program with peer connections also provides `ice_net.Native`, and a
 `turn.PasswordHash` layer that computes MD5 for TURN accounts, because
 `blood_crypto` has no MD5. `interop/ice/peer.blood` shows a complete program.
 
@@ -93,6 +133,9 @@ cd interop/ice && go test .
 between two Blood peers and against Pion. `blood test` runs it and skips the
 Pion part when Go is missing.
 
+`interop/peer` tests whole peer connections against Pion WebRTC in the same
+way, with data, media, ICE restarts, a rollback and a TURN server.
+
 ## Architecture
 
 `blood-webrtc` separates pure protocol state machines (`caps: []`) from
@@ -113,11 +156,13 @@ composable, and sandboxed:
 - `interceptor/` — Composable RTP/RTCP interceptor pipeline (NACK, TWCC, reports, stats)
 - `media_engine/` — Codec and header extension negotiation, with the default codecs
 - `media_pipeline/` — Tracks, senders, receivers, transceivers, simulcast, and RTX over the interceptors
+- `jsep/` — Offer and answer states, and the transport attributes of descriptions
+- `peer/` — The state machine of a whole connection, without sockets and timers
+- `stats/` — The report types of the WebRTC statistics API
 - `interop/media/` — Media tests against Pion, run with `go test ./...` in `interop/media/pion`
 - `mux/` — Single-socket demultiplexing for STUN, DTLS, RTP, and RTCP packets
 - `media/` — Media container readers/writers (H.264, H.265, IVF, Ogg, RTPDump) and `SampleBuilder`
-- `.` (`blood_webrtc`) — High-level WebRTC API (`PeerConnection`, `MediaEngine`, `SettingEngine`, `Stats`, `DataChannel`, `TrackLocal`, `TrackRemote`)
-- `cmd/webrtc/` — Runnable CLI for diagnostics and peer-to-peer examples
+- `.` (`blood_webrtc`) — Peer connections over real sockets (`Api`, `Configuration`, `SettingEngine`, `PeerConnection`)
 
 ## License
 

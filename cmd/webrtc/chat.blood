@@ -1,4 +1,4 @@
-/// Interactive data-channel chat command using Pion-compatible base64 JSON SDP.
+/// Interactive data-channel chat command using base64 JSON SDP.
 namespace webrtc_cli
 
 /// LONG_WAIT_NS bounds each blocking PeerConnection wait without periodic wakeups.

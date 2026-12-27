@@ -212,7 +212,7 @@ priv fn run_ivf_roundtrip(codec: media.ivfwriter.Codec, data: Vec<u8>, expected_
 test "cli resolves all four commands and validates args and numeric bounds" {
     let app = build()
     assert blood_cli.resolve(app, ["data-channel", "--offer", "--label", "hi"], []) is .Run(_)
-    assert blood_cli.resolve(app, ["pion-to-pion", "--messages", "3"], []) is .Run(_)
+    assert blood_cli.resolve(app, ["peer-to-peer", "--messages", "3"], []) is .Run(_)
     assert blood_cli.resolve(app, ["play-from-disk", "in.ivf"], []) is .Run(_)
     assert blood_cli.resolve(app, ["save-to-disk", "--codec", "vp9", "--frames", "5", "out.ivf"], []) is .Run(_)
     provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
@@ -228,7 +228,7 @@ test "cli resolves all four commands and validates args and numeric bounds" {
         assert blood_cli.run(app, ["save-to-disk", "--fps", "0", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
         assert blood_cli.run(app, ["save-to-disk", "--fps", "5000000000", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
         assert blood_cli.run(app, ["data-channel", "extra"], []) { action, ctx => try perform(action, ctx) }.code == 2
-        assert blood_cli.run(app, ["pion-to-pion", "extra"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["peer-to-peer", "extra"], []) { action, ctx => try perform(action, ctx) }.code == 2
     }
 }
 
@@ -276,9 +276,9 @@ test "save-to-disk refuses to overwrite an existing file" {
     }
 }
 
-test "pion-to-pion echoes messages over real local PeerConnections" {
+test "peer-to-peer echoes messages over real local PeerConnections" {
     provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
-        let result = run_pion_to_pion(4, "loop", 10_000_000_000)?
+        let result = run_peer_to_peer(4, "loop", 10_000_000_000)?
         assert result == LoopbackResult { sent: 4, echoed: 4 }
     }
 }

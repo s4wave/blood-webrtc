@@ -15,8 +15,8 @@ layer AccountHash: turn.PasswordHash {
 pub enum Action {
     /// DataChannel runs interactive copy/paste SDP chat over a data channel.
     DataChannel
-    /// PionToPion connects two local peers and exchanges echo messages.
-    PionToPion
+    /// PeerToPeer connects two local peers and exchanges echo messages.
+    PeerToPeer
     /// PlayFromDisk offers an IVF video file and streams paced RTP frames.
     PlayFromDisk
     /// SaveToDisk answers an IVF video offer and writes received frames to a new file.
@@ -33,10 +33,10 @@ pub fn build() -> blood_cli.App<Action> {
     app.version = blood_webrtc.VERSION
     app.suggest = true
 
-    // Register data-channel and pion-to-pion commands.
+    // Register data-channel and peer-to-peer commands.
     app.command(blood_cli.Command {
         name: "data-channel",
-        usage: "chat interactively using Pion base64 JSON SDP",
+        usage: "chat interactively using base64 JSON SDP",
         action: .Some(.DataChannel),
         flags: [
             .{ name: "offer", value: .Bool(false), usage: "create an offer instead of answering a pasted offer" },
@@ -47,9 +47,9 @@ pub fn build() -> blood_cli.App<Action> {
         ],
     })
     app.command(blood_cli.Command {
-        name: "pion-to-pion",
+        name: "peer-to-peer",
         usage: "connect two local peers and echo messages",
-        action: .Some(.PionToPion),
+        action: .Some(.PeerToPeer),
         flags: [
             .{ name: "messages", value: .Uint64(5), usage: "number of echo messages to exchange" },
             .{ name: "label", value: .String("chat"), usage: "data channel `LABEL`" },
@@ -136,10 +136,10 @@ priv fn perform(action: Action, context: blood_cli.Context)
             }
             run_data_channel(options)?
         }
-        .PionToPion => {
+        .PeerToPeer => {
             require_no_args(context)?
             let timeout_ns = duration_to_u64(context.duration("timeout"), "timeout")?
-            let result = run_pion_to_pion(context.uint64("messages"), context.string("label"), timeout_ns)?
+            let result = run_peer_to_peer(context.uint64("messages"), context.string("label"), timeout_ns)?
             write_out_line("sent=${result.sent} echoed=${result.echoed}")?
         }
         .PlayFromDisk => {

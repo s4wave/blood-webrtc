@@ -1,7 +1,7 @@
 /// Real two-peer local loopback command using two blood_webrtc Apis over localhost UDP.
 namespace webrtc_cli
 
-/// LoopbackResult reports the outcome of a pion-to-pion loopback exchange.
+/// LoopbackResult reports the outcome of a local peer-to-peer exchange.
 @derive(Copy, Eq, Show)
 pub struct LoopbackResult {
     /// sent is the number of messages sent by the offerer.
@@ -47,8 +47,8 @@ priv fn forward_pair_events(
     sink.release()
 }
 
-/// run_pion_to_pion connects two local PeerConnections and echoes messages across a data channel.
-pub fn run_pion_to_pion(messages: u64, label: str, timeout_ns: u64) -> LoopbackResult
+/// run_peer_to_peer connects two local PeerConnections and echoes messages across a data channel.
+pub fn run_peer_to_peer(messages: u64, label: str, timeout_ns: u64) -> LoopbackResult
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
     fails { blood_cli.ExitError } {
     // Bind two separate loopback Apis so each peer owns its sockets and ICE agent.

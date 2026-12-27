@@ -1,4 +1,4 @@
-/// Pion-compatible base64 JSON SDP signaling and ICE gathering helpers.
+/// Base64 JSON SDP signaling and ICE gathering helpers.
 namespace webrtc_cli
 
 /// JSON_OPTIONS escapes JSON strings with standard settings.
@@ -30,9 +30,9 @@ pub enum SignalError {
     WebRtc { detail: str }
 }
 
-/// encode_signal encodes a SessionDescription as base64 JSON matching Pion examples.
+/// encode_signal encodes a SessionDescription as base64 JSON.
 pub fn encode_signal(d: jsep.SessionDescription) -> str {
-    // Build the JSON object expected by Pion and browser WebRTC examples.
+    // Build the JSON object expected by browser and CLI WebRTC examples.
     let json = std.bytes.Bytes.with_capacity(d.sdp.len() + 32)
     json.push_str("{\"type\":")
     std.json.push_str_with(mut json, d.kind.as_str(), JSON_OPTIONS)
@@ -49,7 +49,7 @@ pub fn decode_signal(input: str) -> jsep.SessionDescription fails { SignalError 
     if compact.is_empty() { fail .InvalidBase64 }
     let decoded = (try std.enc.base64_decode_vec_with(compact, .Standard, .Strict)).ok() ?? fail .InvalidBase64
 
-    // Read the JSON object fields expected from Pion and browser examples.
+    // Read the JSON object fields expected from browser and CLI examples.
     let cursor = std.json.Cursor.new(decoded)
     let kind_text = (try cursor.opt_str("type")).ok() ?? fail .InvalidJson
     let kind_name = kind_text ?? fail .MissingField { name: "type" }

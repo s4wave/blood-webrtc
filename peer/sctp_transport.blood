@@ -159,9 +159,9 @@ pub fn Connection.close_data_channel(mut c: Connection, channel: u64, now: u64) 
     let id = c.data.channels[at].id
     let is_started = !c.data.associations.is_empty()
     if is_started && id is .Some(known) {
-        c.data.channels[at].state = .Closing
         let result = try c.data.associations[0].close(known, now)
         if result is .Err(e) { fail from_channels(e) }
+        c.data.channels[at].state = .Closing
         pump(mut c, now)
     } else {
         note_closed(mut c, at)

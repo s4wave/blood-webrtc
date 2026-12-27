@@ -324,3 +324,25 @@ test "endless channels of a remote peer do not pile up" {
         }?
     }
 }
+
+test "a refused close leaves the channel open" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // The association does not know the wrong id.
+            let chat = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            let id = a.c.data.channels[0].id
+            a.c.data.channels[0].id = .Some(999)
+            assert (try a.c.close_data_channel(chat, now)).is_err() && a.c.data.channels[0].state == .Open
+
+            // The channel still works and can close later.
+            a.c.data.channels[0].id = id
+            a.c.send_data(chat, true, [5], now)?
+            a.c.close_data_channel(chat, now)?
+            assert a.c.data.channels[0].state == .Closing
+            run(mut a, mut b, mut now, now + SECOND)
+            assert messages(b, 0) == [[5]] && a.c.data.channels[0].state == .Closed
+        }?
+    }
+}

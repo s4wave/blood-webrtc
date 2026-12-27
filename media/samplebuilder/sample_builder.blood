@@ -1,0 +1,220 @@
+/// SampleBuilder rebuilds media frames from RTP packets that arrive late, twice or not at all.
+namespace media.samplebuilder
+
+/// NANOS_PER_SECOND converts seconds to nanoseconds.
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// Options states how long a builder waits and what it returns.
+@derive(Copy)
+pub struct Options {
+    /// max_late is the number of sequence numbers to wait for a missing packet.
+    /// A large number loses fewer packets and adds delay.
+    pub max_late: u16
+    /// sample_rate is the rate of the RTP clock in hertz, and never zero.
+    pub sample_rate: u32
+    /// max_delay_millis also limits the wait to a time between the oldest and the newest packet, in milliseconds.
+    pub max_delay_millis: Option<u32> = .None
+    /// keep_packets returns the packets of each frame with it, for their header extensions and codec descriptors.
+    pub keep_packets: bool = false
+}
+
+/// SampleBuilder owns the packets that wait for their frame to be complete.
+pub struct SampleBuilder<D: Depacketizer> {
+    /// options states the limits.
+    priv options: Options
+    /// max_ticks is the longest wait in units of the RTP clock, when time limits it.
+    priv max_ticks: Option<u64>
+    /// depacketizer rebuilds the bitstream.
+    priv depacketizer: D
+    /// packets holds the waiting packets by sequence number, all of them inside the filled span.
+    priv packets: Map<u16, rtp.Packet>
+    /// filled spans the waiting packets and the gaps between them.
+    priv filled: Span
+    /// active spans the packets that no frame has used yet.
+    priv active: Span
+    /// samples lists the frames that wait to be returned.
+    priv samples: std.VecDeque<media.Sample>
+    /// dropped_packets counts the packets that were lost or discarded since the last frame.
+    priv dropped_packets: u16
+}
+
+/// new returns a builder without packets.
+pub fn SampleBuilder.new<D: Depacketizer>(move depacketizer: D, options: Options) -> SampleBuilder<D> requires options.sample_rate > 0 {
+    let rate = options.sample_rate.to_u64()
+    SampleBuilder {
+        options,
+        max_ticks: options.max_delay_millis.map { move millis => rate * millis.to_u64() / 1000 },
+        depacketizer: move depacketizer,
+        packets: Map.new(),
+        filled: Span { head: 0, tail: 0 },
+        active: Span { head: 0, tail: 0 },
+        samples: std.VecDeque.new(),
+        dropped_packets: 0,
+    }
+}
+
+/// push adds a packet in any order.
+pub fn SampleBuilder.push<D: Depacketizer>(mut b: SampleBuilder<D>, move packet: rtp.Packet) {
+    // Widen the span to the packet.
+    let number = packet.header.sequence_number
+    b.packets.insert(number, move packet)
+    match place_in(b.filled, number) {
+        .Nowhere => b.filled = Span { head: number, tail: number.wrapping_add(1) },
+        .Before => b.filled.head = number,
+        .After => b.filled.tail = number.wrapping_add(1),
+        .Inside => {}
+    }
+
+    // Give up on what is too late.
+    purge(mut b, false)
+}
+
+/// flush stops waiting for missing packets, so that pop returns every complete frame.
+pub fn SampleBuilder.flush<D: Depacketizer>(mut b: SampleBuilder<D>) {
+    purge(mut b, true)
+}
+
+/// pop returns the next frame, or none until a frame and the packet after it are complete.
+pub fn SampleBuilder.pop<D: Depacketizer>(mut b: SampleBuilder<D>) -> Option<media.Sample> {
+    while build(mut b, false) && b.samples.is_empty() {}
+    b.samples.pop_front()
+}
+
+/// is_too_old reports whether the waiting packets span more time than the limit.
+priv fn is_too_old<D: Depacketizer>(b: SampleBuilder<D>) -> bool {
+    // Compare the first and the last packet.
+    let .Some(limit) = b.max_ticks else { return false }
+    let first = next_timestamp(b, b.filled) ?? return false
+    let last = first
+    let number = b.filled.tail
+    while number != b.filled.head {
+        number = number.wrapping_sub(1)
+        if b.packets.get_view(number) is .Some(packet) {
+            last = packet.header.timestamp
+            break
+        }
+    }
+
+    // The clock wraps, and frames may be sent out of order.
+    std.num.min(first.wrapping_sub(last), last.wrapping_sub(first)).to_u64() > limit
+}
+
+/// next_timestamp returns the timestamp of the first packet in a span.
+priv fn next_timestamp<D: Depacketizer>(b: SampleBuilder<D>, span: Span) -> Option<u32> {
+    let number = span.head
+    while number != span.tail {
+        if b.packets.get_view(number) is .Some(packet) { return .Some(packet.header.timestamp) }
+        number = number.wrapping_add(1)
+    }
+    .None
+}
+
+/// drop_head removes the first number of the filled span with its packet.
+priv fn drop_head<D: Depacketizer>(mut b: SampleBuilder<D>) {
+    let _ = b.packets.remove(b.filled.head)
+    b.filled.head = b.filled.head.wrapping_add(1)
+}
+
+/// drop_before removes the packets in front of a span, and with inclusive also the packets inside it.
+priv fn drop_before<D: Depacketizer>(mut b: SampleBuilder<D>, span: Span, inclusive: bool) {
+    while b.filled.head != b.filled.tail {
+        let place = place_in(span, b.filled.head)
+        if place != .Before && !(inclusive && place == .Inside) { return }
+        drop_head(mut b)
+    }
+}
+
+/// purge gives up on packets that are too late, or on every missing packet when flushing.
+priv fn purge<D: Depacketizer>(mut b: SampleBuilder<D>, is_flushing: bool) {
+    let active = b.active
+    drop_before(mut b, active, false)
+    while b.filled.head != b.filled.tail && (is_flushing || span_len(b.filled) > b.options.max_late || is_too_old(b)) {
+        // Use the oldest frame although packets behind it are missing, or else drop its first packet.
+        if b.active.head == b.active.tail { b.active = b.filled }
+        if b.active.head == b.filled.head {
+            if build(mut b, true) { continue }
+            b.active.head = b.active.head.wrapping_add(1)
+            b.dropped_packets = b.dropped_packets.wrapping_add(1)
+        }
+        drop_head(mut b)
+    }
+}
+
+/// build completes or discards the oldest frame, and reports whether it did either.
+/// It needs the packet after the frame, unless the builder is purging.
+priv fn build<D: Depacketizer>(mut b: SampleBuilder<D>, is_purging: bool) -> bool {
+    // Extend the active packets to the newest one.
+    if b.active.head == b.active.tail { b.active = b.filled }
+    if place_in(b.filled, b.active.tail) == .Inside { b.active.tail = b.filled.tail }
+
+    // The time until the next packet is the duration of the frame.
+    let .Some(end) = frame_end(b) else { return false }
+    if !is_purging && !b.packets.contains(end) { return false }
+    let frame = Span { head: b.active.head, tail: end }
+    b.active.head = end
+    let timestamp = next_timestamp(b, frame) ?? return false
+    let next = next_timestamp(b, b.active) ?? timestamp
+
+    // Take the packets even when the frame is unusable.
+    match move take_frame(mut b, frame) {
+        .Some(taken) => {
+            let Frame { data, packets } = move taken
+            b.samples.push_back(media.Sample {
+                data: move data,
+                duration_nanos: next.wrapping_sub(timestamp).to_u64() * NANOS_PER_SECOND / b.options.sample_rate.to_u64(),
+                packet_timestamp: timestamp,
+                dropped_packets: b.dropped_packets,
+                packets: move packets,
+            })
+            b.dropped_packets = 0
+        }
+        .None => b.dropped_packets = b.dropped_packets.wrapping_add(span_len(frame)),
+    }
+    drop_before(mut b, frame, true)
+    true
+}
+
+/// frame_end returns the number after the last packet of the oldest frame, or none while the frame has a gap.
+priv fn frame_end<D: Depacketizer>(b: SampleBuilder<D>) -> Option<u16> {
+    let number = b.active.head
+    let timestamp: Option<u32> = .None
+    while number != b.active.tail {
+        // A new timestamp starts the next frame.
+        let packet = b.packets.get_view(number)?
+        if (timestamp ?? packet.header.timestamp) != packet.header.timestamp { return .Some(number) }
+        timestamp = .Some(packet.header.timestamp)
+
+        // The codec may know the end of the frame before that.
+        number = number.wrapping_add(1)
+        if b.depacketizer.ends_partition(packet.header.marker, packet.payload) { return .Some(number) }
+    }
+    .None
+}
+
+/// Frame is the content of one frame.
+priv struct Frame {
+    /// data is the bitstream.
+    priv data: Vec<u8>
+    /// packets lists the packets, when the caller keeps them.
+    priv packets: Vec<rtp.Packet>
+}
+
+/// take_frame removes the packets of a frame and joins their data, or returns none when its start is missing or a payload is malformed.
+priv fn take_frame<D: Depacketizer>(mut b: SampleBuilder<D>, span: Span) -> Option<Frame> {
+    // The first packet must start a frame.
+    let first = b.packets.get_view(span.head)?
+    if !b.depacketizer.starts_partition(first.payload) { return .None }
+
+    // Read the payloads in order.
+    let data = std.bytes.Bytes.new()
+    let packets: Vec<rtp.Packet> = []
+    let number = span.head
+    while number != span.tail {
+        let packet = b.packets.remove(number)?
+        let part = (try b.depacketizer.depacketize(packet.payload)).ok()?
+        data.push_bytes(part)
+        if b.options.keep_packets { packets.push(move packet) }
+        number = number.wrapping_add(1)
+    }
+    .Some(Frame { data: data.into_vec(), packets: move packets })
+}

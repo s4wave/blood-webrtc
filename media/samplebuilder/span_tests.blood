@@ -1,0 +1,18 @@
+namespace media.samplebuilder
+
+test "numbers are placed by their nearer end" {
+    let s = Span { head: 32, tail: 42 }
+    let cases: Vec<(u16, Place)> = [(16, .Before), (31, .Before), (32, .Inside), (38, .Inside), (41, .Inside), (42, .After), (0x57, .After)]
+    for case in cases { assert place_in(s, case.0) == case.1 }
+    assert span_len(s) == 10
+}
+
+test "spans wrap" {
+    let s = Span { head: 0xffa0, tail: 32 }
+    let cases: Vec<(u16, Place)> = [
+        (0xff00, .Before), (0xffa0, .Inside), (0xffff, .Inside), (0, .Inside), (31, .Inside), (32, .After), (128, .After),
+    ]
+    for case in cases { assert place_in(s, case.0) == case.1 }
+    assert span_len(s) == 128
+    assert place_in(Span { head: 7, tail: 7 }, 7) == .Nowhere
+}

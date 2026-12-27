@@ -1,0 +1,247 @@
+namespace media.samplebuilder
+
+/// FakeDepacketizer returns payloads as they are, except for payloads that start with 0xee.
+priv struct FakeDepacketizer {
+    /// heads lists the first bytes that start a frame, or none when every payload does.
+    priv heads: Option<Vec<u8>>
+}
+
+impl Depacketizer for FakeDepacketizer {
+    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+        if !payload.is_empty() && payload[0] == 0xee { fail .InvalidUnit }
+        payload.to_vec()
+    }
+    fn starts_partition(d: Self, payload: [u8]) -> bool {
+        let .Some(heads) = d.heads else { return true }
+        !payload.is_empty() && heads.contains(payload[0])
+    }
+    fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
+}
+
+/// builder returns a builder with a clock of 1 Hz.
+priv fn builder(max_late: u16, heads: Option<Vec<u8>>) -> SampleBuilder<FakeDepacketizer> {
+    SampleBuilder.new(FakeDepacketizer { heads: heads.clone() }, Options { max_late, sample_rate: 1 })
+}
+
+/// packet returns a packet.
+priv fn packet(number: u16, timestamp: u32, marker: bool, payload: [u8]) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { marker, payload_type: 96, sequence_number: number, timestamp, ssrc: 3 }, payload: payload.to_vec() }
+}
+
+/// sample returns the expected frame.
+priv fn sample(data: [u8], seconds: u64, timestamp: u32, dropped: u16) -> media.Sample {
+    media.Sample { data: data.to_vec(), duration_nanos: seconds * 1_000_000_000, packet_timestamp: timestamp, dropped_packets: dropped }
+}
+
+/// pop_all returns every frame that is ready.
+priv fn pop_all<D: Depacketizer>(mut b: SampleBuilder<D>) -> Vec<media.Sample> {
+    let samples: Vec<media.Sample> = []
+    loop {
+        let .Some(next) = b.pop() else { return samples }
+        samples.push(move next)
+    }
+}
+
+/// run pushes packets of number, timestamp, marker and payload, and returns the frames.
+priv fn run(max_late: u16, heads: Option<Vec<u8>>, packets: Vec<(u16, u32, bool, Vec<u8>)>) -> Vec<media.Sample> {
+    let b = builder(max_late, heads)
+    for x in packets { b.push(packet(x.0, x.1, x.2, x.3)) }
+    pop_all(mut b)
+}
+
+test "a frame waits for the packet after it" {
+    assert run(50, .None, [(5000, 5, false, [1])]).is_empty()
+    assert run(50, .None, [(5000, 5, true, [1])]).is_empty()
+    assert run(50, .None, [(5000, 5, false, [1]), (5001, 6, false, [2]), (5002, 7, false, [3])]) == [sample([1], 1, 5, 0), sample([2], 1, 6, 0)]
+}
+
+test "packets with one timestamp are one frame" {
+    let packets: Vec<(u16, u32, bool, Vec<u8>)> = [(5000, 5, false, [1]), (5001, 6, false, [2]), (5002, 6, false, [3]), (5003, 7, false, [4])]
+    assert run(50, .None, packets) == [sample([1], 1, 5, 0), sample([2, 3], 1, 6, 0)]
+}
+
+/// sparse returns seven packets with a gap after each one, of which the first have a marker.
+priv fn sparse(markers: u64) -> Vec<(u16, u32, bool, Vec<u8>)> {
+    let packets: Vec<(u16, u32, bool, Vec<u8>)> = []
+    for i in 0..7u64 { packets.push(((5000 + i * 2).to_u16(), (5 + i * 2).to_u32(), i < markers, [i.to_u8() + 1])) }
+    packets
+}
+
+test "gaps over the limit release only frames that are known to end" {
+    assert run(5, .None, sparse(0)).is_empty()
+    assert run(5, .None, sparse(1)) == [sample([1], 2, 5, 0)]
+    assert run(5, .None, sparse(2)) == [sample([1], 2, 5, 0), sample([2], 2, 7, 1)]
+}
+
+test "a gap under the limit is waited for" {
+    let packets: Vec<(u16, u32, bool, Vec<u8>)> = [(5000, 5, false, [1]), (5007, 6, false, [2]), (5008, 7, false, [3])]
+    assert run(50, .None, packets).is_empty()
+    assert run(50, .Some([2]), packets).is_empty()
+    assert run(50, .Some([]), packets).is_empty()
+}
+
+test "a time limit drops packets that are too old" {
+    let b = SampleBuilder.new(FakeDepacketizer { heads: .Some([4]) }, Options { max_late: 50, sample_rate: 1, max_delay_millis: .Some(2_000_000) })
+    let packets: Vec<(u16, u32, u8)> = [
+        (5000, 1, 1), (5001, 2, 2), (5002, 3, 3), (5013, 4000, 4), (5014, 4000, 5), (5015, 4002, 6), (5016, 7000, 4), (5017, 7001, 5),
+    ]
+    for x in packets { b.push(packet(x.0, x.1, false, [x.2])) }
+    assert pop_all(mut b) == [sample([4, 5], 2, 4000, 13), sample([4], 1, 7000, 1)]
+}
+
+test "padding between frames counts as dropped" {
+    assert run(50, .Some([1]), [
+        (5000, 1, false, [1]), (5001, 1, false, [2]), (5002, 1, true, [3]), (5003, 1, false, []), (5004, 1, false, []), (5005, 3, false, [1]),
+        (5006, 3, true, [7]), (5007, 4, false, [1]),
+    ]) == [sample([1, 2, 3], 0, 1, 0), sample([1, 7], 1, 3, 2)]
+    assert run(50, .Some([1]), [
+        (5000, 1, false, [1]), (5001, 1, true, [2]), (5002, 1, false, []), (5003, 1, false, []), (5004, 2, true, [1]), (5005, 3, false, [1]),
+    ]) == [sample([1, 2], 0, 1, 0), sample([1], 1, 2, 2)]
+}
+
+test "frames continue after a large gap" {
+    let b = builder(50, .None)
+    for i in 0..3u64 { b.push(packet(i.to_u16(), i.to_u32() + 1, false, [1])) }
+    assert b.pop() == .Some(sample([1], 1, 1, 0))
+    for i in 0..3u64 { b.push(packet(i.to_u16() + 5000, i.to_u32() + 500, false, [2])) }
+    assert b.pop() == .Some(sample([1], 1, 2, 0))
+    assert b.pop().is_none()
+    b.push(packet(6000, 600, false, [3]))
+    assert b.pop() == .Some(sample([2], 1, 500, 4998))
+    assert b.pop() == .Some(sample([2], 1, 501, 0))
+}
+
+test "late packets leave the buffer at every sequence number" {
+    for start in [0u16, 0xfff8, 0xfffe] {
+        let b = builder(10, .None)
+        for i in 0..3u64 { b.push(packet(start.wrapping_add(i.to_u16()), 0, false, [1])) }
+        b.push(packet(start.wrapping_add(14), 120, false, [4]))
+        b.push(packet(start.wrapping_add(12), 120, false, [5]))
+        assert b.packets.len() == 2
+        assert b.packets.contains(start.wrapping_add(14)) && b.packets.contains(start.wrapping_add(12))
+    }
+}
+
+test "without patience a marked frame is returned at once" {
+    let b = builder(0, .Some([1]))
+    b.push(packet(0, 0, true, [1]))
+    assert b.pop() == .Some(sample([1], 0, 0, 0))
+}
+
+test "a long stream loses nothing across the wrap" {
+    let b = builder(10, .None)
+    let count: u64 = 0
+    for i in 0..0x11000u64 {
+        b.push(packet((i & 0xffff).to_u16(), i.to_u32() + 42, false, [(i & 127).to_u8()]))
+        while b.pop() is .Some(next) {
+            assert next.packet_timestamp == count.to_u32() + 42 && next.data == [(count & 127).to_u8()] && next.dropped_packets == 0
+            count += 1
+        }
+        assert b.packets.len() == 1
+    }
+    assert count == 0x10fff
+}
+
+test "a flush returns every complete frame" {
+    let b = builder(50, .Some([1]))
+    b.push(packet(999, 0, false, [0]))
+    b.push(packet(1001, 1, true, [1, 0x11]))
+    b.push(packet(1011, 10, true, [1, 0x12]))
+    assert b.pop().is_none()
+    b.flush()
+    assert pop_all(mut b) == [sample([1, 0x11], 9, 1, 2), sample([1, 0x12], 0, 10, 9)]
+    assert b.packets.is_empty()
+}
+
+test "a malformed payload drops its frame alone" {
+    for bad in 0..2u64 {
+        for is_flushing in [false, true] {
+            let b = builder(50, .None)
+            for i in 0..4u64 { b.push(packet(1000 + i.to_u16(), [1u32, 1, 2, 3][i], i == 1 || i == 2, [if i == bad { 0xee } else { 1 }])) }
+            if is_flushing { b.flush() }
+            assert b.pop() == .Some(sample([1], 1, 2, 2))
+            assert b.pop().is_none()
+            b.flush()
+            assert b.packets.is_empty()
+        }
+    }
+}
+
+test "durations use the clock and survive both wraps" {
+    for number in [1u16, 65533, 65534, 65535] {
+        for timestamp in [1000u32, 0xffff_fe1f] {
+            let b = SampleBuilder.new(FakeDepacketizer { heads: .None }, Options { max_late: 50, sample_rate: 48000 })
+            b.push(packet(number, timestamp, false, [1]))
+            b.push(packet(number.wrapping_add(1), timestamp, true, [2]))
+            b.push(packet(number.wrapping_add(2), timestamp.wrapping_add(960), false, [3]))
+            assert b.pop() == .Some(media.Sample { data: [1, 2], duration_nanos: 20_000_000, packet_timestamp: timestamp })
+        }
+    }
+}
+
+test "lost and reordered packets cost only their own frames" {
+    // Every seventh frame loses its middle packet.
+    let packets: Vec<rtp.Packet> = []
+    let expected: Vec<u32> = []
+    for i in 0..60u64 {
+        let frame = i / 3
+        if frame % 7 == 3 && i % 3 == 1 { continue }
+        if frame % 7 != 3 && i % 3 == 0 { expected.push((frame * 960).to_u32()) }
+        packets.push(packet(65530u16.wrapping_add(i.to_u16()), (frame * 960).to_u32(), i % 3 == 2, [(i % 3).to_u8() + 1, 9]))
+    }
+
+    // Swap neighbors, also across frames and the wrap.
+    let options = Options { max_late: 12, sample_rate: 48000, keep_packets: true }
+    let b = SampleBuilder.new(FakeDepacketizer { heads: .Some([1]) }, options)
+    for i in 0..packets.len() {
+        let j = i ^ 1
+        b.push(packets[if j < packets.len() { j } else { i }].clone())
+    }
+    b.flush()
+
+    // Each frame comes with its packets.
+    let samples = pop_all(mut b)
+    assert samples.map { x => x.packet_timestamp } == expected
+    for x in samples {
+        assert x.data == [1, 9, 2, 9, 3, 9] && x.packets.len() == 3
+        for p in x.packets { assert p.header.timestamp == x.packet_timestamp }
+    }
+    assert b.packets.is_empty()
+}
+
+test "a duplicate of a used packet is dropped" {
+    let b = builder(50, .None)
+    for i in 0..3u64 { b.push(packet(i.to_u16(), i.to_u32(), false, [i.to_u8()])) }
+    assert pop_all(mut b).len() == 2
+    b.push(packet(0, 0, false, [0]))
+    b.push(packet(3, 3, false, [3]))
+    assert pop_all(mut b) == [sample([2], 1, 2, 0)]
+}
+
+/// rebuild sends the payloads of one frame through a builder and returns its data.
+priv fn rebuild<D: Depacketizer>(move depacketizer: D, payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let b = SampleBuilder.new(move depacketizer, Options { max_late: 50, sample_rate: 90000 })
+    let p = rtp.Packetizer.new(96, 1, 65534, 7)
+    for x in p.packetize(payloads.clone(), 3000) { b.push(x.clone()) }
+    b.flush()
+    pop_all(mut b).map { x => x.data.clone() }
+}
+
+test "every codec returns its frame" {
+    // The H.264 and H.265 frames have two units with start codes.
+    let h264: Vec<u8> = [0, 0, 0, 1, 0x65, 1, 2, 3, 4, 0, 0, 0, 1, 0x65, 5, 6, 7, 8]
+    let h265: Vec<u8> = [0, 0, 0, 1, 0x02, 1, 2, 3, 4, 0, 0, 0, 1, 0x02, 1, 6, 7, 8]
+    let vp8: Vec<u8> = [0x9c, 1, 2, 3, 4, 5, 6, 7]
+    let av1: Vec<u8> = [0x32, 8, 1, 2, 3, 4, 5, 6, 7, 8]
+    for max_size in [6u64, 1200] {
+        let h264_payloader = rtp.codecs.H264Payloader.new()
+        assert rebuild(rtp.codecs.H264Depacketizer.new(.AnnexB), h264_payloader.split(h264, max_size)) == [h264.clone()]
+        let h265_payloader = rtp.codecs.H265Payloader.new()
+        assert rebuild(rtp.codecs.H265Depacketizer.new(.AnnexB), h265_payloader.split(h265, max_size)) == [h265.clone()]
+        let vp8_payloader = rtp.codecs.Vp8Payloader.new(.Some(5))
+        assert rebuild(Vp8Depacketizer {}, vp8_payloader.split(vp8, max_size)) == [vp8.clone()]
+        assert rebuild(rtp.codecs.Av1Depacketizer.new(), rtp.codecs.split_av1(av1, max_size)?) == [av1.clone()]
+    }
+    assert rebuild(Vp9Depacketizer {}, [[0x08, 1, 2], [0x04, 3]]) == [[1, 2, 3]]
+    assert rebuild(OpusDepacketizer {}, [[0x98, 1], [0x98, 2]]) == [[0x98, 1], [0x98, 2]]
+}

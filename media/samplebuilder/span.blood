@@ -1,0 +1,36 @@
+/// Span is a range of sequence numbers, which wrap.
+namespace media.samplebuilder
+
+/// Span holds the numbers from its head up to its tail.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    /// head is the first number.
+    priv head: u16
+    /// tail is the number after the last one, and equals the head of an empty span.
+    priv tail: u16
+}
+
+/// Place is the position of a number relative to a span.
+@derive(Copy, Eq, Show)
+priv enum Place {
+    /// Nowhere is the place of every number when the span is empty.
+    Nowhere
+    /// Before is nearer to the head than to the tail.
+    Before
+    /// Inside is part of the span.
+    Inside
+    /// After is nearer to the tail than to the head.
+    After
+}
+
+/// span_len returns the number of sequence numbers in the span.
+priv fn span_len(s: Span) -> u16 {
+    s.tail.wrapping_sub(s.head)
+}
+
+/// place_in returns the position of a number.
+priv fn place_in(s: Span, number: u16) -> Place {
+    if s.head == s.tail { return .Nowhere }
+    if number.wrapping_sub(s.head) < span_len(s) { return .Inside }
+    if s.head.wrapping_sub(number) <= number.wrapping_sub(s.tail) { .Before } else { .After }
+}

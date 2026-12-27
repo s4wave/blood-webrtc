@@ -1,0 +1,34 @@
+/// Writer turns the RTP packets of an H.264 stream into a byte stream with start codes.
+namespace media.h264writer
+
+/// AGGREGATE_KIND is the type of a payload that holds several units.
+priv const AGGREGATE_KIND: u8 = 24
+
+/// Writer drops packets until the first sequence parameter set and joins fragments after it.
+pub struct Writer {
+    /// depacketizer rebuilds the units.
+    priv depacketizer: rtp.codecs.H264Depacketizer
+    /// has_key_frame reports that the output has started.
+    priv has_key_frame: bool
+}
+
+/// new returns a writer that waits for a sequence parameter set.
+pub fn Writer.new() -> Writer {
+    Writer { depacketizer: rtp.codecs.H264Depacketizer.new(.AnnexB), has_key_frame: false }
+}
+
+/// push reads the next packet in sequence order and returns the bytes to append to the output, which may be none.
+/// After a failure, such as a lost fragment, the writer accepts the next packet.
+pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
+    if packet.payload.is_empty() { return [] }
+    w.has_key_frame = w.has_key_frame || starts_key_frame(packet.payload)
+    if !w.has_key_frame { return [] }
+    w.depacketizer.push(packet.payload)?
+}
+
+/// starts_key_frame reports whether a payload starts with a sequence parameter set, alone or as the first unit of an aggregate.
+priv fn starts_key_frame(payload: [u8]) -> bool {
+    if payload.len() < 4 { return false }
+    let kind = payload[0] & 31
+    kind == media.h264reader.KIND_SPS || (kind == AGGREGATE_KIND && payload[3] & 31 == media.h264reader.KIND_SPS)
+}

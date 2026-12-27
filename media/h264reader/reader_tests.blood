@@ -1,0 +1,34 @@
+namespace media.h264reader
+
+/// read_kinds returns the unit types of a whole stream.
+priv fn read_kinds(stream: [u8], options: Options) -> Vec<u8> fails { media.Error } {
+    let r = Reader.new(options)
+    r.push(stream)
+    r.finish()
+    let kinds: Vec<u8> = []
+    while r.next()? is .Some(unit) { kinds.push(unit.kind) }
+    kinds
+}
+
+test "the first byte of a unit holds its fields" {
+    let r = Reader.new(Options {})
+    r.push([0, 0, 1, 0xab])
+    assert r.next()?.is_none()
+    r.finish()
+    assert r.next()? == .Some(Unit { is_corrupt: true, importance: 1, kind: KIND_END_OF_STREAM, data: [0xab] })
+    assert r.next()?.is_none()
+}
+
+test "supplemental information is left out unless it is asked for" {
+    let stream: Vec<u8> = [0, 0, 0, 1, 0xaa, 0, 0, 0, 1, 0x06, 0, 0, 0, 1, 0xab, 0, 0, 1, 0x06, 1]
+    assert read_kinds(stream, Options {})? == [10, 11]
+    assert read_kinds(stream, Options { include_sei: true })? == [10, KIND_SEI, 11, KIND_SEI]
+}
+
+test "a stream of another format is refused" {
+    assert (try read_kinds([0, 0, 0, 2], Options {})).err() == .Some(.InvalidSignature)
+}
+
+test "unit types have names" {
+    assert kind_name(KIND_SPS) == "SPS(7)" && kind_name(KIND_AUXILIARY_SLICE) == "CodedSliceAux(19)" && kind_name(14) == "Unknown(14)"
+}

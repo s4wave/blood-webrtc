@@ -1,0 +1,86 @@
+/// Units are the packets of the H.264 bitstream.
+namespace media.h264reader
+
+/// KIND_SLICE is the type of a slice of a picture that depends on others.
+pub const KIND_SLICE: u8 = 1
+
+/// KIND_SLICE_A is the type of the first partition of a slice.
+pub const KIND_SLICE_A: u8 = 2
+
+/// KIND_SLICE_B is the type of the second partition of a slice.
+pub const KIND_SLICE_B: u8 = 3
+
+/// KIND_SLICE_C is the type of the third partition of a slice.
+pub const KIND_SLICE_C: u8 = 4
+
+/// KIND_IDR_SLICE is the type of a slice of a picture where decoding can start.
+pub const KIND_IDR_SLICE: u8 = 5
+
+/// KIND_SEI is the type of supplemental enhancement information.
+pub const KIND_SEI: u8 = 6
+
+/// KIND_SPS is the type of a sequence parameter set.
+pub const KIND_SPS: u8 = 7
+
+/// KIND_PPS is the type of a picture parameter set.
+pub const KIND_PPS: u8 = 8
+
+/// KIND_ACCESS_DELIMITER is the type of a unit that only separates pictures.
+pub const KIND_ACCESS_DELIMITER: u8 = 9
+
+/// KIND_END_OF_SEQUENCE is the type of a unit that ends a coded sequence.
+pub const KIND_END_OF_SEQUENCE: u8 = 10
+
+/// KIND_END_OF_STREAM is the type of a unit that ends the stream.
+pub const KIND_END_OF_STREAM: u8 = 11
+
+/// KIND_FILLER is the type of a unit that only fills space.
+pub const KIND_FILLER: u8 = 12
+
+/// KIND_SPS_EXTENSION is the type of an extension of a sequence parameter set.
+pub const KIND_SPS_EXTENSION: u8 = 13
+
+/// KIND_AUXILIARY_SLICE is the type of a slice of an auxiliary picture.
+pub const KIND_AUXILIARY_SLICE: u8 = 19
+
+/// Unit is one unit with the fields of its first byte.
+@derive(Eq, Show)
+pub struct Unit {
+    /// is_corrupt reports that a transport marked the unit as damaged.
+    pub is_corrupt: bool
+    /// importance is zero when no other picture refers to the unit, and at most 3.
+    pub importance: u8
+    /// kind is the type of the unit.
+    pub kind: u8
+    /// data is the whole unit without a start code.
+    pub data: Vec<u8>
+}
+
+/// unit_from_data reads the first byte of a unit, which must not be empty.
+priv fn unit_from_data(move data: Vec<u8>) -> Unit {
+    let first = data[0]
+    Unit { is_corrupt: first & 0x80 != 0, importance: (first >> 5) & 3, kind: first & 31, data: move data }
+}
+
+/// kind_name returns the name of a unit type with its number.
+pub fn kind_name(kind: u8) -> str {
+    let name: view str = match kind {
+        0 => "Unspecified",
+        KIND_SLICE => "CodedSliceNonIdr",
+        KIND_SLICE_A => "CodedSliceDataPartitionA",
+        KIND_SLICE_B => "CodedSliceDataPartitionB",
+        KIND_SLICE_C => "CodedSliceDataPartitionC",
+        KIND_IDR_SLICE => "CodedSliceIdr",
+        KIND_SEI => "SEI",
+        KIND_SPS => "SPS",
+        KIND_PPS => "PPS",
+        KIND_ACCESS_DELIMITER => "AUD",
+        KIND_END_OF_SEQUENCE => "EndOfSequence",
+        KIND_END_OF_STREAM => "EndOfStream",
+        KIND_FILLER => "Filler",
+        KIND_SPS_EXTENSION => "SpsExt",
+        KIND_AUXILIARY_SLICE => "CodedSliceAux",
+        _ => "Unknown",
+    }
+    "$name($kind)"
+}

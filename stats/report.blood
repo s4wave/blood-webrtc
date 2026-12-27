@@ -1,0 +1,84 @@
+/// StatsReport is a snapshot of everything that a connection counts.
+namespace stats
+
+/// Stats is one object of a report.
+@derive(Show)
+pub enum Stats {
+    /// PeerConnection counts the data channels of the connection.
+    PeerConnection(PeerConnectionStats)
+    /// Transport counts the datagrams of the one transport.
+    Transport(TransportStats)
+    /// CandidatePair is the pair that carries the datagrams.
+    CandidatePair(CandidatePairStats)
+    /// LocalCandidate is an address of this peer.
+    LocalCandidate(CandidateStats)
+    /// RemoteCandidate is an address of the remote peer.
+    RemoteCandidate(CandidateStats)
+    /// Certificate is the certificate of either peer.
+    Certificate(CertificateStats)
+    /// SctpTransport describes the association of the data channels.
+    SctpTransport(SctpTransportStats)
+    /// DataChannel counts the messages of a channel.
+    DataChannel(DataChannelStats)
+    /// Codec is a codec that the peers agreed on.
+    Codec(CodecStats)
+    /// InboundRtp counts a stream that this peer receives.
+    InboundRtp(InboundRtpStats)
+    /// OutboundRtp counts a stream that this peer sends.
+    OutboundRtp(OutboundRtpStats)
+    /// RemoteInboundRtp is what the remote peer reports about a stream that this peer sends.
+    RemoteInboundRtp(RemoteInboundRtpStats)
+    /// RemoteOutboundRtp is what the remote peer reports about a stream that this peer receives.
+    RemoteOutboundRtp(RemoteOutboundRtpStats)
+}
+
+/// Entry is an object with its name in the report.
+@derive(Show)
+pub struct Entry {
+    /// id names the object. It stays the same in every report of a connection.
+    pub id: str
+    /// stats holds the values.
+    pub stats: Stats
+}
+
+/// StatsReport lists the objects in a fixed order.
+@derive(Show)
+pub struct StatsReport {
+    /// at is the time of the snapshot in nanoseconds since the Unix epoch.
+    pub at: u64
+    /// entries holds the objects.
+    pub entries: Vec<Entry> = []
+}
+
+/// kind returns the type of the object in the statistics API.
+pub fn Stats.kind(s: Stats) -> str {
+    match s {
+        .PeerConnection(_) => "peer-connection",
+        .Transport(_) => "transport",
+        .CandidatePair(_) => "candidate-pair",
+        .LocalCandidate(_) => "local-candidate",
+        .RemoteCandidate(_) => "remote-candidate",
+        .Certificate(_) => "certificate",
+        .SctpTransport(_) => "sctp-transport",
+        .DataChannel(_) => "data-channel",
+        .Codec(_) => "codec",
+        .InboundRtp(_) => "inbound-rtp",
+        .OutboundRtp(_) => "outbound-rtp",
+        .RemoteInboundRtp(_) => "remote-inbound-rtp",
+        .RemoteOutboundRtp(_) => "remote-outbound-rtp",
+    }
+}
+
+/// add appends an object.
+pub fn StatsReport.add(mut r: StatsReport, id: str, move stats: Stats) {
+    r.entries.push(Entry { id: id.clone(), stats: move stats })
+}
+
+/// find returns the object with a name.
+pub fn StatsReport.find(r: StatsReport, id: str) -> Option<Stats> {
+    for e in r.entries { if e.id == id { return .Some(e.stats.clone()) } }
+    .None
+}
+
+/// of_kind returns the names of all objects of a type.
+pub fn StatsReport.of_kind(r: StatsReport, kind: str) -> Vec<str> { [e.id.clone() for e in r.entries if e.stats.kind() == kind] }

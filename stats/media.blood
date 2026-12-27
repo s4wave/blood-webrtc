@@ -1,0 +1,72 @@
+/// The types in this file describe the media streams.
+namespace stats
+
+/// CodecStats is a codec that the peers agreed on.
+@derive(Eq, Show)
+pub struct CodecStats {
+    /// payload_type names the codec in packets.
+    pub payload_type: u8
+    /// mime_type is the media type.
+    pub mime_type: str
+    /// clock_rate is the rate of the RTP timestamps in hertz.
+    pub clock_rate: u32
+    /// channels is the number of audio channels, or zero.
+    pub channels: u16
+    /// fmtp holds the format parameters.
+    pub fmtp: str
+}
+
+/// StreamInfo names a media stream.
+@derive(Eq, Show)
+pub struct StreamInfo {
+    /// ssrc identifies the packets.
+    pub ssrc: u32
+    /// kind is audio or video.
+    pub kind: str
+    /// mid names the media section.
+    pub mid: str = ""
+    /// rid names the simulcast layer, or is empty.
+    pub rid: str = ""
+    /// codec_id names the codec in the same report.
+    pub codec_id: str
+}
+
+/// InboundRtpStats counts a stream that this peer receives.
+@derive(Show)
+pub struct InboundRtpStats {
+    /// stream names the stream.
+    pub stream: StreamInfo
+    /// counters holds the counts.
+    pub counters: interceptor.stats.Inbound
+}
+
+/// OutboundRtpStats counts a stream that this peer sends.
+@derive(Show)
+pub struct OutboundRtpStats {
+    /// stream names the stream.
+    pub stream: StreamInfo
+    /// counters holds the counts.
+    pub counters: interceptor.stats.Outbound
+}
+
+/// RemoteInboundRtpStats is what the remote peer reports about a stream that this peer sends.
+@derive(Show)
+pub struct RemoteInboundRtpStats {
+    /// stream names the stream.
+    pub stream: StreamInfo
+    /// local_id names the outbound stream in the same report.
+    pub local_id: str
+    /// counters holds the reported counts.
+    pub counters: interceptor.stats.RemoteInbound
+}
+
+/// RemoteOutboundRtpStats is what the remote peer reports about a stream that this peer receives.
+@derive(Show)
+pub struct RemoteOutboundRtpStats {
+    /// stream names the stream.
+    pub stream: StreamInfo
+    /// local_id names the inbound stream in the same report.
+    pub local_id: str
+    /// counters holds the reported counts.
+    pub counters: interceptor.stats.RemoteOutbound
+}

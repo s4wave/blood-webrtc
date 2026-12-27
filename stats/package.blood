@@ -1,0 +1,8 @@
+/// stats holds the statistics of a connection under the names of the WebRTC statistics API.
+Package {
+    name: "stats"
+    deps: [
+        Dep { name: "interceptor.stats", source: .Path { path: "../interceptor/stats" } }
+    ]
+    caps: []
+}

@@ -1,0 +1,118 @@
+/// The types in this file describe the connection, its transport and its data channels.
+namespace stats
+
+/// PeerConnectionStats counts the data channels of the connection.
+@derive(Copy, Eq, Show)
+pub struct PeerConnectionStats {
+    /// data_channels_opened is the number of channels that were ever open.
+    pub data_channels_opened: u64 = 0
+    /// data_channels_closed is the number of channels that were open and are not any more.
+    pub data_channels_closed: u64 = 0
+    /// data_channels_requested is the number of channels that this peer made.
+    pub data_channels_requested: u64 = 0
+    /// data_channels_accepted is the number of channels that the remote peer made.
+    pub data_channels_accepted: u64 = 0
+}
+
+/// Traffic counts datagrams.
+@derive(Copy, Eq, Show)
+pub struct Traffic {
+    /// packets_sent is the number of datagrams for the remote peer.
+    pub packets_sent: u64 = 0
+    /// packets_received is the number of datagrams of the remote peer.
+    pub packets_received: u64 = 0
+    /// packets_discarded is the number of received datagrams that were forged, malformed or unexpected.
+    pub packets_discarded: u64 = 0
+    /// bytes_sent is the size of the sent datagrams.
+    pub bytes_sent: u64 = 0
+    /// bytes_received is the size of the received datagrams.
+    pub bytes_received: u64 = 0
+}
+
+/// TransportStats describes the one transport of the connection.
+@derive(Eq, Show)
+pub struct TransportStats {
+    /// traffic counts its datagrams.
+    pub traffic: Traffic
+    /// ice_role is controlling, controlled or unknown.
+    pub ice_role: str
+    /// ice_state is the state of ICE.
+    pub ice_state: str
+    /// dtls_state is the state of DTLS.
+    pub dtls_state: str
+    /// srtp_cipher names the protection of the media once it is known.
+    pub srtp_cipher: Option<str> = .None
+    /// selected_pair_id names the pair that carries the datagrams.
+    pub selected_pair_id: Option<str> = .None
+    /// local_certificate_id names the certificate of this peer.
+    pub local_certificate_id: str
+    /// remote_certificate_id names the certificate of the remote peer after the handshake.
+    pub remote_certificate_id: Option<str> = .None
+}
+
+/// CandidatePairStats is the pair that carries the datagrams.
+@derive(Eq, Show)
+pub struct CandidatePairStats {
+    /// local_candidate_id names the address of this peer.
+    pub local_candidate_id: str
+    /// remote_candidate_id names the address of the remote peer.
+    pub remote_candidate_id: str
+    /// traffic counts the datagrams of the transport since it began.
+    pub traffic: Traffic
+}
+
+/// CandidateStats is one address.
+@derive(Eq, Show)
+pub struct CandidateStats {
+    /// address is the IP address or the local name.
+    pub address: str
+    /// port is the port.
+    pub port: u16
+    /// protocol is udp or tcp.
+    pub protocol: str
+    /// candidate_type is host, srflx, prflx or relay.
+    pub candidate_type: str
+    /// priority orders the candidates.
+    pub priority: u32
+}
+
+/// CertificateStats is the certificate of either peer.
+@derive(Eq, Show)
+pub struct CertificateStats {
+    /// fingerprint is the digest in hexadecimal pairs with colons.
+    pub fingerprint: str
+    /// fingerprint_algorithm names the hash.
+    pub fingerprint_algorithm: str
+}
+
+/// SctpTransportStats describes the association of the data channels.
+@derive(Eq, Show)
+pub struct SctpTransportStats {
+    /// state is the state of the association.
+    pub state: str
+    /// max_message_size is the largest message that the remote peer accepts.
+    pub max_message_size: u64
+    /// buffered_amount is the number of bytes that the remote peer has not acknowledged.
+    pub buffered_amount: u64
+}
+
+/// DataChannelStats counts the messages of a channel.
+@derive(Eq, Show)
+pub struct DataChannelStats {
+    /// label is the name that the application gave.
+    pub label: str
+    /// protocol names the format of the messages.
+    pub protocol: str
+    /// data_channel_identifier is the number on the wire once it is known.
+    pub data_channel_identifier: Option<u16>
+    /// state is the state of the channel.
+    pub state: str
+    /// messages_sent is the number of sent messages.
+    pub messages_sent: u64
+    /// bytes_sent is the size of the sent messages.
+    pub bytes_sent: u64
+    /// messages_received is the number of received messages.
+    pub messages_received: u64
+    /// bytes_received is the size of the received messages.
+    pub bytes_received: u64
+}

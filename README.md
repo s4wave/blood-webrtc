@@ -125,8 +125,15 @@ program's entrypoint.
 
 Programs that open peer connections must also provide `ice_net.Native` and a
 `turn.PasswordHash` layer that computes MD5 for TURN accounts, because
-`blood_crypto` does not implement MD5. See `interop/ice/peer.blood` for a
-complete example.
+`blood_crypto` does not implement MD5.
+
+[`examples/hello`](examples/hello/hello.blood) is a complete program. It connects
+two peers in one process, and each one greets the other:
+
+```bash
+blood build examples/hello -o hello
+./hello
+```
 
 Some Pion WebRTC features are not implemented: TLS to STUN and TURN servers,
 RTP and RTCP on separate ports, Plan B descriptions, ICE lite agent mode, a

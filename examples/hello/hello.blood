@@ -1,0 +1,130 @@
+/// hello connects two peers over real sockets, and each one greets the other.
+namespace hello
+
+/// WAIT bounds each wait for an event, in nanoseconds.
+priv const WAIT: u64 = 10_000_000_000
+
+/// NoAccounts stands in for the TURN account hash, which this program does not use.
+layer NoAccounts: turn.PasswordHash {
+    /// md5 returns nothing.
+    fn md5(_text: [u8]) -> Vec<u8> { [] }
+}
+
+/// Remote is the other peer. In an application, signaling carries these calls to another machine.
+priv linear struct Remote {
+    /// pc is the connection of the other peer.
+    priv pc: blood_webrtc.PeerConnection
+    /// answered passes a handle to the task of the other peer once it has answered.
+    priv answered: std.sync.Sink<blood_webrtc.PeerConnection>
+}
+
+/// answer takes an offer and returns the answer with every candidate of the remote peer.
+priv fn Remote.answer(remote: Remote, offer: jsep.SessionDescription) -> jsep.SessionDescription
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    // Accept the offer, and wait until the answer is complete.
+    remote.pc.set_remote_description(offer)?
+    remote.pc.set_local_description(remote.pc.create_answer()?)?
+    while remote.pc.ice_gatherer().state != .Complete {
+        if (try remote.pc.recv(WAIT)).is_err() { fail .Operation("the remote peer found no candidates") }
+    }
+    hand_over(remote.answered, remote.pc.share())
+    remote.pc.local_description() ?? fail .Operation("the remote peer has no answer")
+}
+
+/// add passes a candidate to the remote peer.
+priv fn Remote.add(remote: Remote, candidate: webrtc_peer.IceCandidate) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    remote.pc.add_ice_candidate(candidate)?
+}
+
+/// hand_over sends a handle, or frees it if nobody takes it.
+priv fn hand_over(answered: std.sync.Sink<blood_webrtc.PeerConnection>, move pc: blood_webrtc.PeerConnection)
+    needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    match move answered.try_send(move pc) {
+        .Ok(_) => {}
+        .Err(.Full(left)) | .Err(.Closed(left)) => left.free(),
+    }
+}
+
+/// greet_back runs the remote peer: it answers the first message and closes the connection.
+priv fn greet_back(answered: std.sync.Channel<blood_webrtc.PeerConnection>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blood_crypto.Native } {
+    if move (try answered.recv()) is .Ok(pc) {
+        while (try pc.recv(WAIT)) is .Ok(event) {
+            if event is .DataChannelMessage { channel, data, .. } {
+                show(data)
+                if (try pc.send_text(channel, "Hello, Bob.")).is_err() { std.sys.Stdio.eprintln("cannot reply") }
+                let _ = pc.graceful_close()
+            }
+        }
+        pc.free()
+    }
+}
+
+/// show prints a message.
+priv fn show(data: [u8]) needs { std.sys.Stdio } {
+    let line = std.text.from_utf8_lossy(data)
+    if (try std.sys.Stdio.write_out("${line}\n")).is_err() { std.sys.Stdio.eprintln("cannot write to standard output") }
+}
+
+/// call opens a connection to Alice, greets her and shows the reply.
+priv fn call(api: std.sync.Mutex<blood_webrtc.Api>, alice: Remote)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native } fails { rtcerr.Error } {
+    // card:start
+    let pc = blood_webrtc.new_peer_connection(api, .{})?
+    defer pc.free()
+    pc.create_data_channel(.{ label: "chat" }, .None)?
+    let offer = pc.create_offer(.{})?
+    pc.set_local_description(offer)?
+    pc.set_remote_description(alice.answer(offer)?)?
+
+    // Greet Alice once the channel opens.
+    while (try pc.recv(WAIT)) is .Ok(event) {
+        match move event {
+            .CandidateFound { candidate: c } => alice.add(c)?,
+            .DataChannelOpened { channel } => {
+                pc.send_text(channel, "Hello, Alice.")?
+            }
+            .DataChannelMessage { data, .. } => show(data),
+            _ => {}
+        }
+    }
+    // card:end
+}
+
+/// open_api opens an Api on this machine only.
+priv fn open_api() -> std.sync.Mutex<blood_webrtc.Api> needs { std.sys.Net } fails { std.sys.IoError } {
+    let settings = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    blood_webrtc.open(blood_webrtc.ApiConfig { settings: move settings })?
+}
+
+/// main runs both peers, each with its own sockets.
+pub fn main() fails { rtcerr.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, NoAccounts } {
+        let bob = open_api()?
+        defer blood_webrtc.close(move bob)
+        let alice = open_api()?
+        defer blood_webrtc.close(move alice)
+        scope {
+            // Serve the sockets of both peers.
+            let serve_bob = fork { blood_webrtc.serve(bob) }
+            let serve_alice = fork { blood_webrtc.serve(alice) }
+            defer std.tasks.Task.join_ok(move serve_bob)
+            defer std.tasks.Task.join_ok(move serve_alice)
+            defer blood_webrtc.stop(bob)
+            defer blood_webrtc.stop(alice)
+
+            // Alice waits for the call of Bob in a task of her own.
+            let waiting = blood_webrtc.new_peer_connection(alice, blood_webrtc.Configuration {})?
+            let answered: std.sync.Channel<blood_webrtc.PeerConnection> = std.sync.Channel.unbounded()
+            let remote = Remote { pc: move waiting, answered: answered.sink() }
+            let greeting = fork { greet_back(answered) }
+            let outcome = try call(bob, remote)
+            let Remote { pc, answered: shared } = move remote
+            shared.release()
+            answered.close()
+            std.tasks.Task.join_ok(move greeting)
+            pc.free()
+            answered.close_drain { move pc => pc.free() }
+            outcome?
+        }
+    }
+}

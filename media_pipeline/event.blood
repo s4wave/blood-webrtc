@@ -1,0 +1,36 @@
+/// Events and datagrams are what the pipeline hands to its host.
+namespace media_pipeline
+
+/// Datagram is one plain packet for the encrypted transport. Its buffer has room for the tag that SRTP appends.
+@derive(Eq, Show)
+pub enum Datagram {
+    /// Rtp is a media packet.
+    Rtp(Vec<u8>)
+    /// Rtcp is a control datagram.
+    Rtcp(Vec<u8>)
+}
+
+/// Event is something that arrived.
+@derive(Eq, Show)
+pub enum Event {
+    /// TrackStarted announces the first packet of a track, whose codec is now known.
+    TrackStarted {
+        /// transceiver is the number of the transceiver.
+        transceiver: u64
+        /// track is the place of the track in its receiver.
+        track: u64
+    }
+    /// Media is a packet of a track. Retransmissions may bring one that already arrived.
+    Media {
+        /// transceiver is the number of the transceiver.
+        transceiver: u64
+        /// track is the place of the track in its receiver.
+        track: u64
+        /// packet is the packet under its original number and payload type.
+        packet: rtp.Packet
+        /// is_repaired reports that a retransmission brought it.
+        is_repaired: bool
+    }
+    /// Control is a datagram of control packets after the interceptors have read it.
+    Control(Vec<rtcp.Packet>)
+}

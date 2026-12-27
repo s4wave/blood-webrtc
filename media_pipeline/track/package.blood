@@ -1,0 +1,10 @@
+/// media_pipeline.track turns the media of an application into the RTP packets of every connection that sends it.
+Package {
+    name: "media_pipeline.track"
+    deps: [
+        Dep { name: "fmtp", source: .Path { path: "../../fmtp" } }
+        Dep { name: "media_engine", source: .Path { path: "../../media_engine" } }
+        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
+    ]
+    caps: []
+}

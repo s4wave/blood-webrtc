@@ -1,0 +1,112 @@
+/// The loopback tests stream media between two pipelines over a link that loses and reorders packets.
+namespace media_pipeline
+
+/// frame returns the encoded bytes of a numbered video frame.
+priv fn frame(number: u64) -> Vec<u8> {
+    [((number * 31 + i) & 0xff).to_u8() for i in 0..2500 + number % 700]
+}
+
+/// frames_in joins the payloads of VP8 packets into frames.
+priv fn frames_in(packets: [rtp.Packet]) -> Vec<Vec<u8>> fails { rtp.Error } {
+    let frames: Vec<Vec<u8>> = []
+    let current: Vec<u8> = []
+    for p in packets {
+        let descriptor = rtp.codecs.parse_vp8(p.payload)?
+        current.push_bytes(p.payload[descriptor.size..])
+        if p.header.marker { frames.push(std.mem.take(mut current)) }
+    }
+    frames
+}
+
+test "audio and video survive a lossy link" {
+    // Alice sends both, and the video numbers wrap on the way.
+    let w = new_world()
+    let voice = w.alice.add_transceiver(.Audio, .SendRecv)
+    let camera = w.alice.add_transceiver(.Video, .SendRecv)
+    w.alice.add_layer(voice, audio_info(), StreamNumbers { ssrc: 100 })?
+    w.alice.add_layer(camera, video_info(""), StreamNumbers { ssrc: 200, repair_ssrc: .Some(201), repair_sequence: 7 })?
+    let numbers = negotiate(mut w)?
+    assert numbers == [.Some(0), .Some(1)]
+    let sound = media_pipeline.track.StaticSample.new(audio_info(), media_pipeline.track.Start { sequence: 10, timestamp: 5 })?
+    let picture = media_pipeline.track.StaticSample.new(video_info(""), media_pipeline.track.Start { sequence: 65000, timestamp: 0xffff_0000 })?
+    w.alice.bind_track(voice, 0, mut sound)?
+    w.alice.bind_track(camera, 0, mut picture)?
+
+    // Ten seconds pass, with one datagram in twenty lost each way.
+    w.loss = 50
+    for n in 0..300u64 {
+        let duration: u64 = 1_000_000_000 / 30
+        picture.write_sample(media_pipeline.track.Sample { data: frame(n), duration }, mut w.alice, w.now)?
+        sound.write_sample(media_pipeline.track.Sample { data: [n.to_u8() & 0x7f, 1, 2], duration }, mut w.alice, w.now)?
+        if n == 150 { w.bob.request_key_frame(1, 0, w.now)? }
+        run(mut w, w.now + duration)?
+    }
+
+    // The end of the stream arrives without losses.
+    w.loss = 0
+    picture.write_sample(media_pipeline.track.Sample { data: [1], duration: MS }, mut w.alice, w.now)?
+    run(mut w, w.now + 3000 * MS)?
+    assert w.lost > 50
+
+    // Every frame arrives whole, and only because of retransmissions.
+    let video = media_of(w.at_bob, 1, 0)
+    let frames = frames_in(video)?
+    assert frames.len() == 301
+    for n in 0..300u64 { assert frames[n] == frame(n) }
+    assert repaired_count(w.at_bob, 0) > 20
+    assert video.all({ p => p.header.ssrc == 200 && p.header.payload_type == 96 })
+
+    // Audio has no retransmissions, so some of it is missing.
+    let heard = media_of(w.at_bob, 0, 0)
+    assert heard.len() < 300 && heard.len() > 250 && heard[0].header.payload_type == 111
+
+    // Each side knows what the other saw.
+    let out = w.alice.interceptor().stats(200) ?? fail std.NotFound {}
+    assert out.outbound.nack_count > 0 && out.remote_inbound.packets_lost > 0 && out.remote_inbound.round_trip_count > 5
+    let round_trip = out.remote_inbound.round_trip ?? 0
+    assert round_trip >= 40 * MS && round_trip <= 47 * MS
+    let incoming = w.bob.interceptor().stats(200) ?? fail std.NotFound {}
+    assert incoming.remote_outbound.report_count > 5 && incoming.inbound.nack_count > 0 && incoming.inbound.pli_count == 1
+}
+
+test "every simulcast layer reaches its track" {
+    // The description names the layers but no stream numbers.
+    let w = new_world()
+    let camera = w.alice.add_transceiver(.Video, .SendOnly)
+    let names = ["low", "middle", "high"]
+    for i in 0..3u32 {
+        let numbers = StreamNumbers { ssrc: 1000 + i, repair_ssrc: .Some(2000 + i), repair_sequence: 0 }
+        w.alice.add_layer(camera, video_info(names[i.to_u64()]), numbers)?
+    }
+    let _ = negotiate(mut w)?
+    assert [t.rid.clone() for t in w.bob.transceivers()[0].receiver().tracks()] == names
+    assert w.bob.transceivers()[0].receiver().tracks().all({ t => t.ssrc.is_none() && t.id == "camera" })
+
+    // Each layer is a track of its own, with frames of its own.
+    let tracks: Vec<media_pipeline.track.StaticSample> = []
+    for i in 0..3u64 {
+        let one = media_pipeline.track.StaticSample.new(video_info(names[i]), media_pipeline.track.Start { sequence: 1, timestamp: 0 })?
+        w.alice.bind_track(camera, i, mut one)?
+        tracks.push(move one)
+    }
+
+    // The link loses one datagram in ten.
+    w.loss = 100
+    for n in 0..150u64 {
+        for i in 0..3u64 { tracks[i].write_sample(media_pipeline.track.Sample { data: frame(n * 3 + i), duration: 33 * MS }, mut w.alice, w.now)? }
+        run(mut w, w.now + 33 * MS)?
+    }
+    w.loss = 0
+    for i in 0..3u64 { tracks[i].write_sample(media_pipeline.track.Sample { data: [1], duration: MS }, mut w.alice, w.now)? }
+    run(mut w, w.now + 3000 * MS)?
+
+    // No layer mixes with another, and the first packets may be lost for good before the receiver knows the stream.
+    for i in 0..3u64 {
+        let packets = media_of(w.at_bob, 0, i)
+        assert packets.all({ p => p.header.ssrc.to_u64() == 1000 + i }) && repaired_count(w.at_bob, i) > 10
+        let frames = frames_in(packets)?
+        assert frames.len() >= 150
+        for n in 1..150u64 { assert frames.contains(frame(n * 3 + i)) }
+        assert w.bob.transceivers()[0].receiver().tracks()[i].repair_ssrc == .Some(2000 + i.to_u32())
+    }
+}

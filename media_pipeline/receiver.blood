@@ -1,0 +1,87 @@
+/// Receiver holds the incoming tracks of a transceiver.
+namespace media_pipeline
+
+/// TrackRemote is one incoming layer. Without simulcast a receiver has a single one.
+@derive(Eq, Show)
+pub struct TrackRemote {
+    /// id names the track within its stream, as the remote peer chose.
+    pub id: str = ""
+    /// stream_id groups the tracks that play together.
+    pub stream_id: str = ""
+    /// rid names the simulcast layer, or is empty.
+    pub rid: str = ""
+    /// ssrc identifies the packets once it is known.
+    pub ssrc: Option<u32> = .None
+    /// repair_ssrc identifies the retransmissions once it is known.
+    pub repair_ssrc: Option<u32> = .None
+    /// format is the codec of the latest packet, or none before the first.
+    pub format: Option<media_engine.Format> = .None
+    /// restored tells how to undo the latest retransmission, or none before the first.
+    priv restored: Option<Restored> = .None
+}
+
+/// Restored maps the payload type of retransmissions to that of the original.
+@derive(Copy, Eq, Show)
+priv struct Restored {
+    /// payload_type is the payload type of the retransmissions.
+    priv payload_type: u8
+    /// original is the payload type of the packets inside.
+    priv original: u8
+}
+
+/// Receiver owns the incoming tracks.
+@derive(Eq, Show)
+pub struct Receiver {
+    /// tracks lists the layers in the order of the remote section.
+    priv tracks: Vec<TrackRemote> = []
+    /// is_active reports that packets may arrive.
+    priv is_active: bool = false
+}
+
+/// tracks returns the incoming layers in the order of the remote section.
+pub fn Receiver.tracks(r: Receiver) -> [TrackRemote] {
+    r.tracks.view_of()
+}
+
+/// track_named returns the place of a layer by its name, which matters only if the remote section names its layers.
+priv fn track_named(r: Receiver, rid: str) -> Option<u64> {
+    if r.tracks.len() == 1 && r.tracks[0].rid.is_empty() { return .Some(0) }
+    for i in 0..r.tracks.len() { if r.tracks[i].rid == rid { return .Some(i) } }
+    .None
+}
+
+/// read_tracks returns the tracks that a remote section announces.
+priv fn read_tracks(media: sdp.Media) -> Vec<TrackRemote> {
+    // Both names stand in one attribute.
+    let names = media.attribute(sdp.ATTR_MSID) ?? ""
+    let parts = names.split(" ")
+    let base = TrackRemote { stream_id: parts[0].clone() }
+    if parts.len() > 1 { base.id = parts[1].clone() }
+
+    // Simulcast layers announce no stream numbers.
+    let layers = media_engine.read_layers(media)
+    if !layers.is_empty() { return [TrackRemote { rid: l.rid.clone(), ..base.clone() } for l in layers] }
+
+    // The first group of a stream with its retransmissions names both.
+    for a in media.attributes {
+        if a.key != sdp.ATTR_SSRC_GROUP { continue }
+        let words = a.value.split(" ")
+        if words.len() != 3 || words[0] != sdp.SEMANTIC_FLOW_ID { continue }
+        base.ssrc = parse_ssrc(words[1])
+        base.repair_ssrc = parse_ssrc(words[2])
+        return [move base]
+    }
+
+    // Otherwise the first source is the stream.
+    let source = media.attribute(sdp.ATTR_SSRC) ?? ""
+    base.ssrc = parse_ssrc(source.split(" ")[0])
+    [move base]
+}
+
+/// parse_ssrc reads a stream number.
+priv fn parse_ssrc(text: str) -> Option<u32> {
+    let number: Option<u64> = try std.num.parse_u64(text)
+    let value = number ?? return .None
+    if value > 0xffff_ffff { return .None }
+    .Some(value.to_u32())
+}

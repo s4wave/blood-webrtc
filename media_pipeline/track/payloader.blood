@@ -1,0 +1,71 @@
+/// Payloader splits the frames of any supported codec.
+namespace media_pipeline.track
+
+/// Payloader is the splitter of one codec with its state.
+pub enum Payloader {
+    /// Vp8 splits VP8 frames.
+    Vp8(rtp.codecs.Vp8Payloader)
+    /// Vp9 splits VP9 frames.
+    Vp9(rtp.codecs.Vp9Payloader)
+    /// H264 splits H.264 access units.
+    H264(rtp.codecs.H264Payloader)
+    /// H265 splits H.265 access units.
+    H265(rtp.codecs.H265Payloader)
+    /// Av1 splits AV1 temporal units.
+    Av1
+    /// Opus wraps Opus packets.
+    Opus
+    /// Samples cuts audio at any byte.
+    Samples
+}
+
+/// for_codec returns the payloader of a codec.
+pub fn Payloader.for_codec(codec: media_engine.Codec, picture_id: u16) -> Payloader fails { Error } {
+    // Video codecs keep state between frames.
+    if codec.is(media_engine.MIME_VP8) { return .Vp8(rtp.codecs.Vp8Payloader.new(.Some(picture_id & 0x7fff))) }
+    if codec.is(media_engine.MIME_VP9) { return .Vp9(rtp.codecs.Vp9Payloader.new(.NonFlexible, picture_id)) }
+    if codec.is(media_engine.MIME_H264) { return .H264(rtp.codecs.H264Payloader.new()) }
+    if codec.is(media_engine.MIME_H265) { return .H265(rtp.codecs.H265Payloader.new()) }
+
+    // The others do not.
+    if codec.is(media_engine.MIME_AV1) { return .Av1 }
+    if codec.is(media_engine.MIME_OPUS) { return .Opus }
+    if codec.is(media_engine.MIME_G722) || codec.is(media_engine.MIME_PCMU) || codec.is(media_engine.MIME_PCMA) { return .Samples }
+    fail .NoPayloader
+}
+
+/// split cuts a frame into payloads of at most the given size.
+pub fn Payloader.split(mut p: Payloader, frame: [u8], max_size: u64) -> Vec<Vec<u8>> fails { rtp.Error } {
+    // The state moves out while its codec changes it.
+    match std.mem.replace(mut p, .Opus) {
+        .Vp8(inner) => {
+            let payloads = inner.split(frame, max_size)
+            p = .Vp8(move inner)
+            payloads
+        },
+        .Vp9(inner) => {
+            let payloads = try inner.split(frame, max_size)
+            p = .Vp9(move inner)
+            payloads?
+        },
+        .H264(inner) => {
+            let payloads = inner.split(frame, max_size)
+            p = .H264(move inner)
+            payloads
+        },
+        .H265(inner) => {
+            let payloads = inner.split(frame, max_size)
+            p = .H265(move inner)
+            payloads
+        },
+        .Av1 => {
+            p = .Av1
+            rtp.codecs.split_av1(frame, max_size)?
+        },
+        .Opus => rtp.codecs.opus_payload(frame),
+        .Samples => {
+            p = .Samples
+            rtp.codecs.split_samples(frame, max_size)
+        },
+    }
+}

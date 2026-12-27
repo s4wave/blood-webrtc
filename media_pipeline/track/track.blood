@@ -1,0 +1,53 @@
+/// Tracks belong to the application, which may bind one track to several connections.
+namespace media_pipeline.track
+
+/// Error is a failure to bind or write a track.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// NoPayloader reports a codec whose frames this package cannot split.
+    NoPayloader
+    /// UnsupportedCodec reports a binding whose codec is not the codec of the track.
+    UnsupportedCodec
+    /// NotBound reports a packet for a connection or stream that does not send.
+    NotBound
+}
+
+/// TrackInfo names a track and its codec.
+@derive(Eq, Show)
+pub struct TrackInfo {
+    /// id names the track within its stream.
+    pub id: str
+    /// stream_id groups the tracks that play together.
+    pub stream_id: str
+    /// rid names the simulcast layer, or is empty.
+    pub rid: str = ""
+    /// codec is the encoding of the media.
+    pub codec: media_engine.Codec
+}
+
+/// Binding lets a track send one stream of a connection.
+@derive(Eq, Show)
+pub struct Binding {
+    /// connection is the number that the host gave to the connection.
+    pub connection: u64
+    /// ssrc identifies the stream.
+    pub ssrc: u32
+    /// format is the codec under the payload type that the peers agreed on.
+    pub format: media_engine.Format
+}
+
+/// TrackWriter takes the packets of bound tracks.
+pub trait TrackWriter {
+    /// write_rtp sends a packet over a connection.
+    fn write_rtp(mut x: Self, connection: u64, move packet: rtp.Packet, now: u64) fails { Error, rtp.Error }
+}
+
+/// TrackLocal is a source of media that connections can bind.
+pub trait TrackLocal {
+    /// info names the track.
+    fn info(x: Self) -> view TrackInfo
+    /// bind adds a stream to send.
+    fn bind(mut x: Self, binding: Binding) fails { Error }
+    /// unbind removes a stream and reports whether it was bound.
+    fn unbind(mut x: Self, connection: u64, ssrc: u32) -> bool
+}

@@ -1,1 +1,1 @@
-Workspace { members: [".", "fmtp", "ice", "ice_net", "interceptor", "interceptor/*", "interop/ice", "mdns", "media", "media_engine", "mux", "rtcerr", "rtcp", "rtp", "sdp", "stun", "turn"] }
+Workspace { members: [".", "fmtp", "ice", "ice_net", "interceptor", "interceptor/*", "interop/ice", "mdns", "media", "media_engine", "media_pipeline", "media_pipeline/*", "mux", "rtcerr", "rtcp", "rtp", "sdp", "stun", "turn"] }

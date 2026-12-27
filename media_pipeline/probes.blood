@@ -1,0 +1,81 @@
+/// Probes hold the first packets of streams that no description announced.
+namespace media_pipeline
+
+/// MAX_PROBES is the largest number of undeclared streams that wait at once.
+pub const MAX_PROBES: u64 = 25
+
+/// MAX_PROBE_PACKETS is the number of packets that wait for each of them.
+pub const MAX_PROBE_PACKETS: u64 = 10
+
+/// Arrival is a packet with the time at which it arrived.
+priv struct Arrival {
+    /// packet is the packet.
+    priv packet: rtp.Packet
+    /// at is the arrival time.
+    priv at: u64
+}
+
+/// Probe is a stream whose track is unknown.
+priv struct Probe {
+    /// ssrc identifies the stream.
+    priv ssrc: u32
+    /// names collects what the packets say about the track.
+    priv names: StreamNames
+    /// arrivals holds the packets.
+    priv arrivals: Vec<Arrival>
+}
+
+/// StreamNames are the names that header extensions give to a stream, or empty.
+@derive(Eq, Show)
+pub struct StreamNames {
+    /// mid names the media section.
+    pub mid: str = ""
+    /// rid names the simulcast layer.
+    pub rid: str = ""
+    /// repaired_rid names the layer that the stream retransmits.
+    pub repaired_rid: str = ""
+}
+
+/// Probes lists the waiting streams from the oldest to the newest.
+pub struct Probes {
+    /// list holds the streams.
+    priv list: Vec<Probe>
+}
+
+/// new returns an empty list.
+pub fn Probes.new() -> Probes { Probes { list: [] } }
+
+/// note merges the names of another packet into those of its stream and returns them all.
+pub fn Probes.note(mut p: Probes, ssrc: u32, move names: StreamNames) -> StreamNames {
+    // A stream may spread its names over several packets.
+    if p.list.find_index({ x => x.ssrc == ssrc }) is .Some(at) {
+        if !names.mid.is_empty() { p.list[at].names.mid = names.mid.clone() }
+        if !names.rid.is_empty() { p.list[at].names.rid = names.rid.clone() }
+        if !names.repaired_rid.is_empty() { p.list[at].names.repaired_rid = names.repaired_rid.clone() }
+        return p.list[at].names.clone()
+    }
+
+    // The oldest stream makes room.
+    if p.list.len() >= MAX_PROBES {
+        let oldest = p.list[0].ssrc
+        p.list.retain { x => x.ssrc != oldest }
+    }
+    p.list.push(Probe { ssrc, names: names.clone(), arrivals: [] })
+    names
+}
+
+/// keep stores a packet of a noted stream and reports whether there was room.
+pub fn Probes.keep(mut p: Probes, move packet: rtp.Packet, now: u64) -> bool {
+    let .Some(at) = p.list.find_index({ x => x.ssrc == packet.header.ssrc }) else { return false }
+    if p.list[at].arrivals.len() >= MAX_PROBE_PACKETS { return false }
+    p.list[at].arrivals.push(Arrival { packet: move packet, at: now })
+    true
+}
+
+/// take_arrivals removes a stream and returns its packets.
+priv fn take_arrivals(mut p: Probes, ssrc: u32) -> Vec<Arrival> {
+    let .Some(at) = p.list.find_index({ x => x.ssrc == ssrc }) else { return [] }
+    let arrivals = std.mem.take(mut p.list[at].arrivals)
+    p.list.retain { x => x.ssrc != ssrc }
+    arrivals
+}

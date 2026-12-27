@@ -1,0 +1,120 @@
+/// Pipeline carries the media of one connection between tracks and the encrypted transport.
+///
+/// It does no input or output. The host encrypts and sends what take_datagrams returns, decrypts what arrives and
+/// passes it to handle_rtp and handle_rtcp, and calls on_deadline when next_deadline comes. Every time is in
+/// nanoseconds since the Unix epoch.
+namespace media_pipeline
+
+/// Config identifies the connection.
+@derive(Copy)
+pub struct Config {
+    /// connection is the number of the connection in the bindings of its tracks.
+    pub connection: u64 = 0
+    /// ssrc identifies this participant in feedback, and the caller picks it at random.
+    pub ssrc: u32
+}
+
+/// Pipeline owns the transceivers, the routes of all streams, and the interceptors.
+pub struct Pipeline<I> {
+    /// config identifies the connection.
+    priv config: Config
+    /// engine holds the codecs and extensions.
+    priv engine: media_engine.MediaEngine
+    /// interceptor watches every packet.
+    priv interceptor: I
+    /// transceivers holds the transceivers by their numbers.
+    priv transceivers: Vec<Transceiver>
+    /// outgoing finds the layer of an outgoing stream.
+    priv outgoing: Map<u32, Outgoing>
+    /// incoming finds the track of an incoming stream.
+    priv incoming: Map<u32, Incoming>
+    /// probes holds the streams without a track.
+    priv probes: Probes
+    /// outbox collects what the interceptors send.
+    priv outbox: interceptor.Outbox
+    /// datagrams waits for the transport.
+    priv datagrams: Vec<Datagram>
+    /// events waits for the host.
+    priv events: Vec<Event>
+}
+
+/// Outgoing is the place of an outgoing stream.
+@derive(Copy)
+priv struct Outgoing {
+    /// transceiver is the number of the transceiver.
+    priv transceiver: u64
+    /// layer is the place of the encoding.
+    priv layer: u64
+    /// is_repair reports that the stream carries retransmissions.
+    priv is_repair: bool
+    /// is_known reports that the peer has reported on the stream, so its packets need no names any more.
+    priv is_known: bool = false
+}
+
+/// Incoming is the place of an incoming stream.
+@derive(Copy)
+priv struct Incoming {
+    /// transceiver is the number of the transceiver.
+    priv transceiver: u64
+    /// track is the place of the track.
+    priv track: u64
+    /// is_repair reports that the stream carries retransmissions.
+    priv is_repair: bool
+}
+
+/// new returns a pipeline without transceivers. The engine must not have agreed with another peer.
+pub fn Pipeline.new<I: interceptor.Interceptor>(config: Config, move engine: media_engine.MediaEngine, move interceptor: I) -> Pipeline<I> {
+    Pipeline {
+        config, engine: move engine, interceptor: move interceptor, transceivers: [], outgoing: Map.new(), incoming: Map.new(), probes: Probes.new(),
+        outbox: interceptor.Outbox {}, datagrams: [], events: [],
+    }
+}
+
+/// engine returns the codecs and extensions.
+pub fn Pipeline.engine<I>(p: Pipeline<I>) -> view media_engine.MediaEngine { p.engine }
+
+/// interceptor returns the interceptors, for example to read their statistics.
+pub fn Pipeline.interceptor<I>(p: Pipeline<I>) -> view I { p.interceptor }
+
+/// transceivers returns the transceivers by their numbers.
+pub fn Pipeline.transceivers<I>(p: Pipeline<I>) -> [Transceiver] { p.transceivers.view_of() }
+
+/// add_transceiver adds a transceiver and returns its number.
+pub fn Pipeline.add_transceiver<I>(mut p: Pipeline<I>, kind: media_engine.MediaKind, direction: sdp.Direction) -> u64 {
+    p.transceivers.push(Transceiver { kind, direction })
+    p.transceivers.len() - 1
+}
+
+/// set_direction changes what this peer wants from the next description on.
+pub fn Pipeline.set_direction<I>(mut p: Pipeline<I>, index: u64, direction: sdp.Direction) fails { Error } {
+    check_live(p, index)?
+    p.transceivers[index].direction = direction
+}
+
+/// set_preferences orders and limits the codecs of a transceiver, and an empty list allows all of them.
+pub fn Pipeline.set_preferences<I>(mut p: Pipeline<I>, index: u64, move codecs: Vec<media_engine.Codec>) fails { Error } {
+    // Refuse codecs that the engine does not know.
+    check_live(p, index)?
+    let known = p.engine.formats(p.transceivers[index].kind)
+    for c in codecs { if known.find(c).is_none() { fail .UnsupportedCodec } }
+    p.transceivers[index].preferences = move codecs
+}
+
+/// set_mid names the media section of a transceiver, which can happen once.
+pub fn Pipeline.set_mid<I>(mut p: Pipeline<I>, index: u64, mid: str) fails { Error } {
+    check_live(p, index)?
+    if p.transceivers[index].mid is .Some(old) { if old != mid { fail .MidIsSet } }
+    p.transceivers[index].mid = .Some(mid.clone())
+}
+
+/// check_live fails unless a number names a live transceiver.
+priv fn check_live<I>(p: Pipeline<I>, index: u64) fails { Error } {
+    if index >= p.transceivers.len() { fail .NoTransceiver }
+    if p.transceivers[index].is_stopped { fail .Stopped }
+}
+
+/// take_datagrams returns the packets for the transport in order.
+pub fn Pipeline.take_datagrams<I>(mut p: Pipeline<I>) -> Vec<Datagram> { std.mem.take(mut p.datagrams) }
+
+/// take_events returns what arrived in order.
+pub fn Pipeline.take_events<I>(mut p: Pipeline<I>) -> Vec<Event> { std.mem.take(mut p.events) }

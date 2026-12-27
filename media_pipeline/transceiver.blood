@@ -1,0 +1,118 @@
+/// Transceiver sends and receives the media of one section of a session description.
+namespace media_pipeline
+
+/// Transceiver pairs a sender with a receiver. Its number in the pipeline never changes.
+pub struct Transceiver {
+    /// kind is the media of both.
+    priv kind: media_engine.MediaKind
+    /// mid names the media section once a description has one.
+    priv mid: Option<str> = .None
+    /// direction is what this peer wants.
+    priv direction: sdp.Direction
+    /// remote_direction is what the remote peer wants, or none before its description.
+    priv remote_direction: Option<sdp.Direction> = .None
+    /// current is what the peers agreed on, or none before that.
+    priv current: Option<sdp.Direction> = .None
+    /// preferences orders and limits the codecs, unless it is empty.
+    priv preferences: Vec<media_engine.Codec> = []
+    /// accepted lists the payload types of the remote section, or none before its description.
+    priv accepted: Option<Vec<u8>> = .None
+    /// is_stopped reports that the transceiver ended for good.
+    priv is_stopped: bool = false
+    /// sender holds the outgoing layers.
+    priv sender: Sender = Sender {}
+    /// receiver holds the incoming tracks.
+    priv receiver: Receiver = Receiver {}
+}
+
+/// kind returns the kind of media.
+pub fn Transceiver.kind(t: Transceiver) -> media_engine.MediaKind { t.kind }
+
+/// mid returns the name of the media section.
+pub fn Transceiver.mid(t: Transceiver) -> Option<str> { t.mid.clone() }
+
+/// direction returns what this peer wants.
+pub fn Transceiver.direction(t: Transceiver) -> sdp.Direction { t.direction }
+
+/// current_direction returns what the peers agreed on, or none before that.
+pub fn Transceiver.current_direction(t: Transceiver) -> Option<sdp.Direction> { t.current }
+
+/// is_stopped reports that the transceiver ended for good.
+pub fn Transceiver.is_stopped(t: Transceiver) -> bool { t.is_stopped }
+
+/// sender returns the outgoing layers.
+pub fn Transceiver.sender(t: Transceiver) -> view Sender { t.sender }
+
+/// receiver returns the incoming tracks.
+pub fn Transceiver.receiver(t: Transceiver) -> view Receiver { t.receiver }
+
+/// is_send_allowed reports whether the peers agreed that this peer sends.
+pub fn Transceiver.is_send_allowed(t: Transceiver) -> bool {
+    !t.is_stopped && t.current is .Some(d) && sends(d)
+}
+
+/// is_receive_allowed reports whether the peers agreed that this peer receives.
+pub fn Transceiver.is_receive_allowed(t: Transceiver) -> bool {
+    !t.is_stopped && t.current is .Some(d) && receives(d)
+}
+
+/// answer_direction returns what remains of the wanted direction after the remote one.
+pub fn Transceiver.answer_direction(t: Transceiver) -> sdp.Direction {
+    let remote = t.remote_direction ?? .SendRecv
+    if t.is_stopped { return .Inactive }
+    direction_of(sends(t.direction) && receives(remote), receives(t.direction) && sends(remote))
+}
+
+/// formats returns the codecs that the section may use, in order of preference.
+///
+/// It keeps the payload types of the engine. A retransmission format follows its original and goes with it.
+pub fn Transceiver.formats(t: Transceiver, engine: media_engine.MediaEngine) -> media_engine.FormatList {
+    // Leave out what the remote section does not list.
+    let known = engine.formats(t.kind)
+    let usable = media_engine.FormatList.new()
+    for f in known.formats() {
+        if t.accepted is .Some(list) { if !list.contains(f.payload_type) { continue } }
+        let _ = usable.add(f)
+    }
+    if t.preferences.is_empty() { return usable.without_orphans() }
+
+    // Follow the preferences, whose retransmission entries only allow what the originals bring along.
+    let chosen = media_engine.FormatList.new()
+    for codec in t.preferences {
+        if codec.is(media_engine.MIME_RTX) { continue }
+        let .Some(found) = usable.find(codec) else { continue }
+        let format = usable.formats()[found.index].clone()
+        let _ = chosen.add(format)
+        let .Some(repair) = usable.repair_of(format.payload_type) else { continue }
+        if usable.index_of(repair) is .Some(at) { let _ = chosen.add(usable.formats()[at]) }
+    }
+    chosen
+}
+
+/// fits_section reports whether a new remote section of a direction can use this transceiver.
+priv fn fits_section(t: Transceiver, kind: media_engine.MediaKind, remote: sdp.Direction) -> bool {
+    // A section needs a transceiver that no other section has.
+    if t.is_stopped || t.mid.is_some() || t.kind != kind { return false }
+    match remote {
+        .SendRecv => receives(t.direction) || sends(t.direction),
+        .SendOnly => receives(t.direction),
+        .RecvOnly => sends(t.direction),
+        .Inactive => t.direction == .Inactive,
+    }
+}
+
+/// sends reports whether a direction includes sending.
+priv fn sends(d: sdp.Direction) -> bool { d == .SendRecv || d == .SendOnly }
+
+/// receives reports whether a direction includes receiving.
+priv fn receives(d: sdp.Direction) -> bool { d == .SendRecv || d == .RecvOnly }
+
+/// direction_of joins the two halves of a direction.
+priv fn direction_of(is_sending: bool, is_receiving: bool) -> sdp.Direction {
+    match (is_sending, is_receiving) {
+        (true, true) => .SendRecv,
+        (true, false) => .SendOnly,
+        (false, true) => .RecvOnly,
+        (false, false) => .Inactive,
+    }
+}

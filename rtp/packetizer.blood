@@ -48,6 +48,11 @@ pub fn Packetizer.skip_samples(mut p: Packetizer, samples: u32) {
     p.timestamp = p.timestamp.wrapping_add(samples)
 }
 
+/// skip_packets leaves out sequence numbers, so that receivers see packets that never reached this peer as lost.
+pub fn Packetizer.skip_packets(mut p: Packetizer, count: u64) {
+    p.next_sequence += count
+}
+
 /// rollover_count returns how often the sequence number has wrapped before the next packet.
 pub fn Packetizer.rollover_count(p: Packetizer) -> u64 {
     p.next_sequence >> 16

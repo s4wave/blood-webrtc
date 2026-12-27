@@ -1,0 +1,260 @@
+/// Tests check negotiation, routing and the limits of the pipeline.
+namespace media_pipeline
+
+/// packet returns a plain video packet.
+priv fn packet(ssrc: u32, sequence: u16, payload_type: u8) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { payload_type, sequence_number: sequence, timestamp: 1, ssrc }, payload: [9, sequence.to_u8()] }
+}
+
+/// send_named hands bob a packet that names its section and layer.
+priv fn send_named(mut p: Pipeline<interceptor.standard.Standard>, move sent: rtp.Packet, mid: str, uri: str, rid: str) fails { Error, rtp.Error } {
+    let mid_id = p.engine().extension_id(sdp.URI_SDES_MID, .Video) ?? 0
+    sent.header.extensions.set(mid_id, std.bytes.of_str(mid))?
+    if !rid.is_empty() { sent.header.extensions.set(p.engine().extension_id(uri, .Video) ?? 0, std.bytes.of_str(rid))? }
+    p.handle_rtp(sent.marshal()?, START)?
+}
+
+/// one_camera returns two peers that agreed on one video stream from alice to bob.
+priv fn one_camera() -> World fails { Error, sdp.Error, media_engine.Error } {
+    let w = new_world()
+    let _ = w.alice.add_transceiver(.Video, .SendOnly)
+    w.alice.add_layer(0, video_info(""), StreamNumbers { ssrc: 200, repair_ssrc: .Some(201) })?
+    let _ = negotiate(mut w)?
+    w
+}
+
+/// mid_of returns the section name in the oldest waiting datagram, or nothing.
+priv fn mid_of(mut p: Pipeline<interceptor.standard.Standard>) -> Option<Vec<u8>> fails { rtp.Error } {
+    for d in p.take_datagrams() {
+        let .Rtp(bytes) = d else { continue }
+        let id = p.engine().extension_id(sdp.URI_SDES_MID, .Video) ?? 0
+        return rtp.Packet.unmarshal(bytes)?.header.extensions.get(id)
+    }
+    .None
+}
+
+/// refusal_of hands a peer a packet and returns the reason if it was refused.
+priv fn refusal_of(mut p: Pipeline<interceptor.standard.Standard>, sent: rtp.Packet) -> Option<Error> fails { Error, rtp.Error } {
+    try {
+        p.handle_rtp(sent.marshal()?, START)?
+        .None
+    } catch {
+        Error.UnknownStream { ssrc } => .Some(.UnknownStream { ssrc }),
+        Error.UnknownPayloadType { payload_type } => .Some(.UnknownPayloadType { payload_type }),
+        e => fail e,
+    }
+}
+
+test "preferences order and limit the codecs of both peers" {
+    // Alice prefers VP9 over VP8 and wants nothing else.
+    let w = new_world()
+    let camera = w.alice.add_transceiver(.Video, .SendRecv)
+    let vp9 = media_engine.Codec { mime_type: media_engine.MIME_VP9, clock_rate: 90000, fmtp: "profile-id=0" }
+    let vp8 = media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 }
+    w.alice.set_preferences(camera, [vp9, vp8])?
+    let _ = negotiate(mut w)?
+    assert [f.payload_type for f in w.bob.transceivers()[0].formats(w.bob.engine()).formats()] == [98, 99, 96, 97]
+    assert [f.payload_type for f in w.alice.transceivers()[0].formats(w.alice.engine()).formats()] == [98, 99, 96, 97]
+
+    // A codec that the engine lacks is refused.
+    let odd = media_engine.Codec { mime_type: "video/odd", clock_rate: 90000 }
+    assert (try w.alice.set_preferences(camera, [odd])) == .Err(Error.UnsupportedCodec)
+}
+
+test "a layer without a common codec stays silent" {
+    // Bob only knows VP9, and Alice only has VP8.
+    let w = new_world()
+    let engine = media_engine.MediaEngine.new()
+    let vp9 = media_engine.Codec { mime_type: media_engine.MIME_VP9, clock_rate: 90000, fmtp: "profile-id=0" }
+    engine.register_codec(media_engine.Format { payload_type: 50, codec: move vp9 }, .Video)?
+    let chain = interceptor.standard.Standard.new(interceptor.standard.Config { ssrc: 2 })
+    w.bob = Pipeline.new(Config { ssrc: 2 }, move engine, move chain)
+    let camera = w.alice.add_transceiver(.Video, .SendRecv)
+    w.alice.add_layer(camera, video_info(""), StreamNumbers { ssrc: 200 })?
+    let _ = negotiate(mut w)?
+
+    // The track finds nothing to bind, and stray packets go nowhere.
+    let source = media_pipeline.track.StaticRtp.new(video_info(""))
+    let bound: Option<()> = try w.alice.bind_track(camera, 0, mut source)
+    assert bound.is_none() && source.bindings().is_empty()
+    let written: Option<()> = try w.alice.write_rtp(packet(200, 1, 96), START)
+    assert written.is_none() && w.alice.take_datagrams().is_empty()
+}
+
+test "directions start and stop the media" {
+    // Alice sends, so bob only receives.
+    let w = one_camera()?
+    assert w.bob.transceivers()[0].current_direction() == .Some(.RecvOnly) && w.alice.transceivers()[0].is_send_allowed()
+    let source = media_pipeline.track.StaticRtp.new(video_info(""))
+    w.alice.bind_track(0, 0, mut source)?
+    source.write_rtp(packet(0, 1, 0), mut w.alice, START)?
+    run(mut w, START + 30 * MS)?
+    assert media_of(w.at_bob, 0, 0).len() == 1
+
+    // Alice pauses, and her track is no longer bound.
+    assert w.alice.unbind_track(0, 0, mut source) && !w.alice.unbind_track(0, 0, mut source)
+    w.alice.set_direction(0, .Inactive)?
+    let _ = negotiate(mut w)?
+    assert w.bob.transceivers()[0].current_direction() == .Some(.Inactive)
+    let bound: Option<()> = try w.alice.bind_track(0, 0, mut source)
+    assert bound.is_none() && source.bindings().is_empty()
+
+    // She resumes with the same numbers.
+    w.alice.set_direction(0, .SendOnly)?
+    let _ = negotiate(mut w)?
+    w.alice.bind_track(0, 0, mut source)?
+    source.write_rtp(packet(0, 2, 0), mut w.alice, w.now)?
+    run(mut w, w.now + 30 * MS)?
+    assert media_of(w.at_bob, 0, 0).len() == 2
+
+    // A stopped transceiver never comes back.
+    w.alice.stop(0)?
+    assert w.alice.transceivers()[0].is_stopped() && (try w.alice.stop(0)) == .Err(Error.Stopped)
+}
+
+test "packets name their section until the peer reports on them" {
+    // The first packets carry the name.
+    let w = one_camera()?
+    w.alice.write_rtp(packet(200, 1, 96), START)?
+    assert mid_of(mut w.alice)? == .Some(std.bytes.of_str("m0"))
+
+    // A report on another stream changes nothing, and one on this stream ends it.
+    for ssrc in [77u32, 200] {
+        let report = rtcp.ReceiverReport { ssrc: 2, reports: [rtcp.ReceptionReport { ssrc }] }
+        w.alice.handle_rtcp(rtcp.marshal([.ReceiverReport(move report)])?, START)?
+        w.alice.write_rtp(packet(200, 2, 96), START)?
+        assert mid_of(mut w.alice)?.is_some() == (ssrc != 200)
+    }
+}
+
+test "an unannounced stream waits for its name" {
+    // Two sections could take the stream.
+    let w = new_world()
+    for _ in 0..2u8 { let _ = w.alice.add_transceiver(.Video, .SendOnly) }
+    let _ = negotiate(mut w)?
+    for n in 1..=3u16 { w.bob.handle_rtp(packet(500, n, 96).marshal()?, START)? }
+    assert w.bob.take_events().is_empty()
+
+    // The fourth packet names the second one, and all four arrive in order.
+    send_named(mut w.bob, packet(500, 4, 96), "m1", "", "")?
+    let events = w.bob.take_events()
+    assert events[0] == .TrackStarted { transceiver: 1, track: 0 }
+    assert [p.header.sequence_number for p in media_of(events, 1, 0)] == [1, 2, 3, 4]
+
+    // A stream that takes over the section replaces the old one.
+    send_named(mut w.bob, packet(501, 1, 96), "m1", "", "")?
+    assert w.bob.transceivers()[1].receiver().tracks()[0].ssrc == .Some(501)
+}
+
+test "streams that never name themselves use bounded memory" {
+    // Ten packets wait and the next one fails.
+    let w = new_world()
+    for _ in 0..2u8 { let _ = w.alice.add_transceiver(.Video, .SendOnly) }
+    let _ = negotiate(mut w)?
+    for n in 0..10u16 { w.bob.handle_rtp(packet(500, n, 96).marshal()?, START)? }
+    assert refusal_of(mut w.bob, packet(500, 10, 96))? == .Some(.UnknownStream { ssrc: 500 })
+
+    // Padding does not count, and more streams push out the oldest.
+    let padding = rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: 1, timestamp: 1, ssrc: 500 }, padding: 5 }
+    w.bob.handle_rtp(padding.marshal()?, START)?
+    for s in 0..MAX_PROBES.to_u32() { w.bob.handle_rtp(packet(600 + s, 1, 96).marshal()?, START)? }
+    send_named(mut w.bob, packet(500, 11, 96), "m0", "", "")?
+    assert media_of(w.bob.take_events(), 0, 0).len() == 1
+}
+
+test "a lone receiver adopts a stream without a name" {
+    // The offer announces no numbers.
+    let w = new_world()
+    let _ = w.alice.add_transceiver(.Video, .SendOnly)
+    let _ = negotiate(mut w)?
+    w.bob.handle_rtp(packet(500, 1, 96).marshal()?, START)?
+    assert media_of(w.bob.take_events(), 0, 0).len() == 1
+
+    // Another one must not displace it, but its retransmissions may join.
+    w.bob.handle_rtp(packet(501, 1, 96).marshal()?, START)?
+    assert w.bob.take_events().is_empty()
+    let repair = packet(700, 9, 97)
+    repair.payload = [0, 2, 42]
+    w.bob.handle_rtp(repair.marshal()?, START)?
+    let events = w.bob.take_events()
+    let original = rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: 2, timestamp: 1, ssrc: 500 }, payload: [42] }
+    assert events == [.Media { transceiver: 0, track: 0, packet: move original, is_repaired: true }]
+
+    // A retransmission without an original only probes bandwidth.
+    repair.payload = [7]
+    w.bob.handle_rtp(repair.marshal()?, START)?
+    assert w.bob.take_events().is_empty()
+}
+
+test "a track follows the payload type of its packets" {
+    // The section allows VP8 and H.264 but not 50.
+    let w = one_camera()?
+    w.bob.handle_rtp(packet(200, 1, 96).marshal()?, START)?
+    w.bob.handle_rtp(packet(200, 2, 102).marshal()?, START)?
+    let format = w.bob.transceivers()[0].receiver().tracks()[0].format.clone() ?? fail std.NotFound {}
+    assert format.codec.is(media_engine.MIME_H264)
+    assert refusal_of(mut w.bob, packet(200, 3, 50))? == .Some(.UnknownPayloadType { payload_type: 50 })
+    assert refusal_of(mut w.bob, packet(200, 3, 97))? == .Some(.UnknownPayloadType { payload_type: 97 })
+
+    // Only the first codec announces the track.
+    let events = w.bob.take_events()
+    assert events.len() == 3 && events[0] == .TrackStarted { transceiver: 0, track: 0 }
+}
+
+test "steady media allocates only its buffers" {
+    // Warm up with a report, so that packets carry no names, and with a full history.
+    let w = one_camera()?
+    w.alice.handle_rtcp(rtcp.marshal([.ReceiverReport(rtcp.ReceiverReport { ssrc: 2, reports: [rtcp.ReceptionReport { ssrc: 200 }] })])?, START)?
+    for n in 0..1100u16 {
+        w.alice.write_rtp(packet(200, n, 96), START)?
+        for d in w.alice.take_datagrams() { if d is .Rtp(bytes) { w.bob.handle_rtp(bytes, START)? } }
+        let _ = w.bob.take_events()
+    }
+
+    // Sending takes the extension block with the transport wide number, the datagram and the queue.
+    let sent = packet(200, 1100, 96)
+    let before = std.perf.heap_allocs()
+    w.alice.write_rtp(move sent, START)?
+    let after_send = std.perf.heap_allocs()
+    let datagrams = w.alice.take_datagrams()
+    let .Rtp(bytes) = datagrams[0] else { fail std.NotFound {} }
+
+    // Receiving takes the payload, the extension block and the queue, and never copies the codec.
+    let before_receive = std.perf.heap_allocs()
+    w.bob.handle_rtp(bytes, START)?
+    let after_receive = std.perf.heap_allocs()
+    assert after_send - before <= 4 && after_receive - before_receive <= 4
+}
+
+test "layers of a sender must belong together" {
+    // Every layer needs a name of its own.
+    let p = new_peer(1)
+    let camera = p.add_transceiver(.Video, .SendRecv)
+    assert (try p.add_layer(camera, audio_info(), StreamNumbers { ssrc: 1 })) == .Err(Error.KindMismatch)
+    assert (try p.add_layer(9, video_info(""), StreamNumbers { ssrc: 1 })) == .Err(Error.NoTransceiver)
+    p.add_layer(camera, video_info("a"), StreamNumbers { ssrc: 1, repair_ssrc: .Some(2) })?
+    assert (try p.add_layer(camera, video_info(""), StreamNumbers { ssrc: 3 })) == .Err(Error.MissingRid)
+    assert (try p.add_layer(camera, video_info("a"), StreamNumbers { ssrc: 3 })) == .Err(Error.DuplicateRid)
+    assert (try p.add_layer(camera, video_info("b"), StreamNumbers { ssrc: 2 })) == .Err(Error.DuplicateSsrc)
+
+    // They also share one track.
+    let other = video_info("b")
+    other.id = "screen"
+    assert (try p.add_layer(camera, move other, StreamNumbers { ssrc: 3 })) == .Err(Error.LayerMismatch)
+    p.set_mid(camera, "x")?
+    p.set_mid(camera, "x")?
+    assert (try p.set_mid(camera, "y")) == .Err(Error.MidIsSet)
+    let asked: Option<()> = try p.request_key_frame(camera, 0, START)
+    assert asked.is_none() && p.take_datagrams().is_empty()
+}
+
+test "other sections and rejected ones carry no media" {
+    // The second section is rejected, and the third is a data channel.
+    let text = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+    let video = "UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=sendonly\r\n"
+    let session = sdp.Session.unmarshal("${text}m=video 9 ${video}m=video 0 ${video}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")?
+    let p = new_peer(1)
+    assert p.apply_remote(session)? == [.Some(0), .Some(1), .None]
+    p.settle(START)
+    assert p.transceivers()[0].current_direction() == .Some(.RecvOnly) && p.transceivers()[1].current_direction() == .Some(.Inactive)
+}

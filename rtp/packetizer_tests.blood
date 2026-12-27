@@ -8,7 +8,9 @@ test "packets of a frame share a timestamp and the last is marked" {
     for x in packets { assert x.header.timestamp == 0xffff_ffff && x.header.ssrc == 0x1234 && x.header.payload_type == 96 }
     assert p.rollover_count() == 1
     p.skip_samples(5)
-    assert p.packetize([[4]], 0)[0].header.timestamp == 14
+    p.skip_packets(2)
+    let next = p.packetize([[4]], 0)
+    assert next[0].header.timestamp == 14 && next[0].header.sequence_number == 3
 }
 
 test "an empty frame only advances the clock" {

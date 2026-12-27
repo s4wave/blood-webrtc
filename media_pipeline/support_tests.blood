@@ -1,0 +1,227 @@
+/// The test support joins two pipelines through session descriptions and a link that loses packets.
+namespace media_pipeline
+
+/// MS is one millisecond.
+priv const MS: u64 = 1_000_000
+
+/// START is a time in 2023.
+priv const START: u64 = 1_700_000_000_000_000_000
+
+/// SEAL_SIZE is the number of bytes that the stand-in for SRTP appends.
+priv const SEAL_SIZE: u64 = 10
+
+/// Flight is a sealed datagram on its way.
+priv struct Flight {
+    /// at is the arrival time.
+    priv at: u64
+    /// is_to_bob tells the receiving end.
+    priv is_to_bob: bool
+    /// datagram is the sealed packet.
+    priv datagram: Datagram
+}
+
+/// World holds two peers and the link between them.
+priv struct World {
+    /// alice makes the offer.
+    priv alice: Pipeline<interceptor.standard.Standard>
+    /// bob answers.
+    priv bob: Pipeline<interceptor.standard.Standard>
+    /// now is the time.
+    priv now: u64 = START
+    /// random is the state of the generator.
+    priv random: u64 = 88172645463325252
+    /// loss is the number of datagrams in a thousand that disappear.
+    priv loss: u64 = 0
+    /// lost counts them.
+    priv lost: u64 = 0
+    /// delay is the shortest time to the other end.
+    priv delay: u64 = 20_000_000
+    /// flights holds the datagrams on their way.
+    priv flights: Vec<Flight> = []
+    /// at_alice holds what alice received.
+    priv at_alice: Vec<Event> = []
+    /// at_bob holds what bob received.
+    priv at_bob: Vec<Event> = []
+}
+
+/// new_peer returns a pipeline with the default codecs and interceptors.
+priv fn new_peer(ssrc: u32) -> Pipeline<interceptor.standard.Standard> {
+    let chain = interceptor.standard.Standard.new(interceptor.standard.Config { ssrc })
+    Pipeline.new(Config { connection: ssrc.to_u64(), ssrc }, media_engine.MediaEngine.with_defaults(), move chain)
+}
+
+/// new_world returns two peers that know nothing about each other.
+priv fn new_world() -> World { World { alice: new_peer(1), bob: new_peer(2) } }
+
+/// video_info names a VP8 track.
+priv fn video_info(rid: str) -> media_pipeline.track.TrackInfo {
+    let codec = media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 }
+    media_pipeline.track.TrackInfo { id: "camera", stream_id: "alice", rid: rid.clone(), codec: move codec }
+}
+
+/// audio_info names an Opus track.
+priv fn audio_info() -> media_pipeline.track.TrackInfo {
+    let codec = media_engine.Codec { mime_type: media_engine.MIME_OPUS, clock_rate: 48000, channels: 2 }
+    media_pipeline.track.TrackInfo { id: "microphone", stream_id: "alice", codec: move codec }
+}
+
+/// describe writes the description of some transceivers as text and reads it back.
+priv fn describe<I>(mut p: Pipeline<I>, role: Role, numbers: [Option<u64>]) -> sdp.Session fails { Error, sdp.Error } {
+    let session = sdp.Session.new_jsep(1, 1)
+    for n in numbers {
+        // Every section has a name.
+        let index = n ?? 0
+        if p.transceivers()[index].mid().is_none() { p.set_mid(index, "m$index")? }
+        let media = sdp.Media.new_jsep(p.transceivers()[index].kind().as_str())
+        p.write_section(index, role, mut media)?
+        session.media.push(move media)
+    }
+    sdp.Session.unmarshal(session.marshal())?
+}
+
+/// negotiate exchanges an offer of alice and an answer of bob.
+priv fn negotiate(mut w: World) -> Vec<Option<u64>> fails { Error, sdp.Error, media_engine.Error } {
+    // Bob adds what he lacks.
+    let offered: Vec<Option<u64>> = [.Some(i) for i in 0..w.alice.transceivers().len()]
+    let numbers = w.bob.apply_remote(describe(mut w.alice, .Offer, offered)?)?
+    let _ = w.alice.apply_remote(describe(mut w.bob, .Answer, numbers)?)?
+
+    // Both know everything now.
+    w.alice.settle(w.now)
+    w.bob.settle(w.now)
+    numbers
+}
+
+/// next_random returns a number below a limit.
+priv fn next_random(mut w: World, limit: u64) -> u64 {
+    w.random = w.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (w.random >> 33) % limit
+}
+
+/// seal stands in for the encryption of SRTP: it changes every byte and appends a checksum.
+priv fn seal(mut bytes: Vec<u8>) {
+    let sum: u8 = 0
+    for i in 0..bytes.len() {
+        sum = sum.wrapping_add(bytes[i])
+        bytes[i] = bytes[i] ^ 0x5a
+    }
+    for _ in 0..SEAL_SIZE { bytes.push(sum) }
+}
+
+/// unseal undoes seal and checks it.
+priv fn unseal(bytes: [u8]) -> Vec<u8> {
+    let body = bytes.len() - SEAL_SIZE
+    let plain: Vec<u8> = [b ^ 0x5a for b in bytes[..body]]
+    let sum: u8 = 0
+    for b in plain { sum = sum.wrapping_add(b) }
+    assert bytes[body..].all({ b => b == sum })
+    plain
+}
+
+/// launch puts the datagrams of both peers on the link.
+priv fn launch(mut w: World) {
+    for datagram in move w.bob.take_datagrams() { launch_one(mut w, move datagram, false) }
+    for datagram in move w.alice.take_datagrams() { launch_one(mut w, move datagram, true) }
+}
+
+/// launch_one seals a datagram and may lose it. Up to three milliseconds of extra delay change the order.
+priv fn launch_one(mut w: World, move datagram: Datagram, is_to_bob: bool) {
+    // Encryption works in place.
+    let sealed: Datagram = match move datagram {
+        .Rtp(bytes) => {
+            seal(mut bytes)
+            .Rtp(move bytes)
+        },
+        .Rtcp(bytes) => {
+            seal(mut bytes)
+            .Rtcp(move bytes)
+        },
+    }
+
+    // Both directions are equally bad.
+    if next_random(mut w, 1000) < w.loss {
+        w.lost += 1
+        return
+    }
+    let at = w.now + w.delay + next_random(mut w, 4) * MS
+    w.flights.push(Flight { at, is_to_bob, datagram: move sealed })
+}
+
+/// next_time returns the earliest arrival or deadline.
+priv fn next_time(w: World) -> Option<u64> {
+    let next = interceptor.earliest(w.alice.next_deadline(), w.bob.next_deadline())
+    for f in w.flights { next = interceptor.earliest(next, .Some(f.at)) }
+    next
+}
+
+/// run lets time pass until all work up to a time is done.
+priv fn run(mut w: World, until: u64) fails { Error, rtp.Error, rtcp.Error } {
+    launch(mut w)
+    while true {
+        // The clock jumps from one event to the next.
+        let time = next_time(w) ?? until + 1
+        if time > until { break }
+        w.now = std.num.max(w.now, time)
+
+        // Deliver what has arrived.
+        let waiting: Vec<Flight> = []
+        for f in move std.mem.take(mut w.flights) {
+            if f.at > w.now {
+                waiting.push(move f)
+                continue
+            }
+            if f.is_to_bob { deliver(mut w.bob, f.datagram, w.now)? } else { deliver(mut w.alice, f.datagram, w.now)? }
+        }
+        w.flights = move waiting
+
+        // Do what is due.
+        w.alice.on_deadline(w.now)?
+        w.bob.on_deadline(w.now)?
+        launch(mut w)
+    }
+
+    // Collect what the hosts would see.
+    w.now = until
+    w.at_alice.append_move(w.alice.take_events())
+    w.at_bob.append_move(w.bob.take_events())
+}
+
+/// deliver opens a datagram and hands it to a peer.
+priv fn deliver(mut p: Pipeline<interceptor.standard.Standard>, datagram: Datagram, now: u64) fails { Error, rtp.Error, rtcp.Error } {
+    match datagram {
+        .Rtp(bytes) => p.handle_rtp(unseal(bytes), now)?,
+        .Rtcp(bytes) => p.handle_rtcp(unseal(bytes), now)?,
+    }
+}
+
+/// media_of returns the packets of a track, each once and in the order of their extended numbers.
+priv fn media_of(events: [Event], transceiver: u64, track: u64) -> Vec<rtp.Packet> {
+    // Extend the numbers over the wrap.
+    let unwrapper = interceptor.SequenceUnwrapper.new()
+    let found: Vec<Numbered> = []
+    for e in events {
+        let .Media { transceiver: t, track: k, packet, .. } = e else { continue }
+        if t != transceiver || k != track { continue }
+        let number = unwrapper.unwrap(packet.header.sequence_number)
+        if !found.any({ n => n.number == number }) { found.push(Numbered { number, packet: packet.clone() }) }
+    }
+
+    // Sort them.
+    found.sort_by { a, b => a.number.cmp(b.number) }
+    [n.packet.clone() for n in found]
+}
+
+/// Numbered is a packet with its extended number.
+priv struct Numbered {
+    /// number is the extended sequence number.
+    priv number: i64
+    /// packet is the packet.
+    priv packet: rtp.Packet
+}
+
+/// repaired_count counts the packets of a track that retransmissions brought.
+priv fn repaired_count(events: [Event], track: u64) -> u64 {
+    let count: u64 = 0
+    for e in events { if e is .Media { track: k, is_repaired, .. } { if k == track && is_repaired { count += 1 } } }
+    count
+}

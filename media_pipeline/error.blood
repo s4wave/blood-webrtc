@@ -1,0 +1,33 @@
+/// Error reports why the pipeline refused an operation or a packet.
+namespace media_pipeline
+
+/// Error is a failure to configure the pipeline or to route a packet.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// NoTransceiver reports a number that names no transceiver.
+    NoTransceiver
+    /// Stopped reports a transceiver that ended for good.
+    Stopped
+    /// NoTrack reports a layer or track that does not exist or has no stream yet.
+    NoTrack
+    /// NotSending reports a layer that the peers have not settled, or that has no common codec.
+    NotSending
+    /// KindMismatch reports a track of the other kind of media.
+    KindMismatch
+    /// UnsupportedCodec reports a preference that the engine does not support.
+    UnsupportedCodec
+    /// MissingRid reports a simulcast layer without a name.
+    MissingRid
+    /// DuplicateRid reports a simulcast layer whose name is taken.
+    DuplicateRid
+    /// LayerMismatch reports simulcast layers of different tracks.
+    LayerMismatch
+    /// DuplicateSsrc reports a stream number that another layer uses.
+    DuplicateSsrc
+    /// MidIsSet reports a transceiver that already has another media identifier.
+    MidIsSet
+    /// UnknownStream reports packets that no receiver expects, with their stream.
+    UnknownStream { ssrc: u32 }
+    /// UnknownPayloadType reports a packet of a codec that the peers did not agree on.
+    UnknownPayloadType { payload_type: u8 }
+}

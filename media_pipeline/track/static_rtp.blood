@@ -1,0 +1,83 @@
+/// StaticRtp is a track whose application already has RTP packets.
+namespace media_pipeline.track
+
+/// StaticRtp sends each packet to every binding under its own stream and payload type.
+pub struct StaticRtp {
+    /// info names the track.
+    priv info: TrackInfo
+    /// bindings lists the streams.
+    priv bindings: Vec<Binding>
+}
+
+/// new returns a track without bindings.
+pub fn StaticRtp.new(move info: TrackInfo) -> StaticRtp {
+    StaticRtp { info: move info, bindings: [] }
+}
+
+/// bindings returns the streams that the track sends.
+pub fn StaticRtp.bindings(t: StaticRtp) -> [Binding] {
+    t.bindings.view_of()
+}
+
+/// write_rtp sends a packet to every binding, even after one of them failed, and then reports the first failure.
+///
+/// The last binding takes the packet itself, so a track with one binding copies nothing.
+pub fn StaticRtp.write_rtp<W: TrackWriter>(t: StaticRtp, move packet: rtp.Packet, mut writer: W, now: u64) fails { Error, rtp.Error } {
+    // Copy the packet for all bindings but the last.
+    let count = t.bindings.len()
+    if count == 0 { return }
+    let failure: Option<Failure> = .None
+    for i in 0..count - 1 {
+        let reason = send(packet.clone(), t.bindings[i], mut writer, now)
+        if failure.is_none() { failure = reason }
+    }
+
+    // Every connection gets its packet before a failure is reported.
+    let last = send(move packet, t.bindings[count - 1], mut writer, now)
+    if failure.is_none() { failure = last }
+    match failure {
+        .None => {},
+        .Some(.Track(e)) => { fail e },
+        .Some(.Rtp(e)) => { fail e },
+    }
+}
+
+/// Failure is either kind of write failure.
+@derive(Copy)
+priv enum Failure {
+    /// Track is a failure of the binding.
+    Track(Error)
+    /// Rtp is a failure of the packet.
+    Rtp(rtp.Error)
+}
+
+/// send readdresses a packet and returns the reason if the connection refused it.
+priv fn send<W: TrackWriter>(move packet: rtp.Packet, binding: Binding, mut writer: W, now: u64) -> Option<Failure> {
+    packet.header.ssrc = binding.ssrc
+    packet.header.payload_type = binding.format.payload_type
+    try {
+        writer.write_rtp(binding.connection, move packet, now)?
+        .None
+    } catch {
+        Error.NoPayloader => .Some(.Track(.NoPayloader)),
+        Error.UnsupportedCodec => .Some(.Track(.UnsupportedCodec)),
+        Error.NotBound => .Some(.Track(.NotBound)),
+        e => .Some(.Rtp(e)),
+    }
+}
+
+impl TrackLocal for StaticRtp {
+    /// info names the track.
+    fn info(x: Self) -> view TrackInfo { x.info }
+    /// bind adds a stream to send.
+    fn bind(mut x: Self, binding: Binding) fails { Error } {
+        if !media_engine.same_encoding(x.info.codec, binding.format.codec) { fail .UnsupportedCodec }
+        x.bindings.push(binding.clone())
+    }
+    /// unbind removes a stream and reports whether it was bound.
+    fn unbind(mut x: Self, connection: u64, ssrc: u32) -> bool {
+        let before = x.bindings.len()
+        x.bindings.retain { b => b.connection != connection || b.ssrc != ssrc }
+        x.bindings.len() < before
+    }
+}

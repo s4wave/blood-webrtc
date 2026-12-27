@@ -1,0 +1,46 @@
+/// Control packets and timers drive the interceptors.
+namespace media_pipeline
+
+/// handle_rtcp takes a decrypted control datagram.
+pub fn Pipeline.handle_rtcp<I: interceptor.Interceptor>(mut p: Pipeline<I>, datagram: [u8], now: u64) fails { rtp.Error, rtcp.Error } {
+    // A peer that reports on a stream has found its track.
+    let packets = rtcp.unmarshal(datagram)?
+    for packet in packets {
+        match packet {
+            .SenderReport(r) => p.note_reports(r.reports),
+            .ReceiverReport(r) => p.note_reports(r.reports),
+            _ => {},
+        }
+    }
+
+    // The answers of the interceptors go out before the host sees the packets.
+    p.interceptor.read_rtcp(packets, now, mut p.outbox)
+    p.events.push(.Control(move packets))
+    flush_outbox(mut p)?
+}
+
+/// note_reports stops naming the streams that the peer reports on.
+priv fn Pipeline.note_reports<I>(mut p: Pipeline<I>, reports: [rtcp.ReceptionReport]) {
+    for r in reports {
+        let .Some(route) = p.outgoing.get_cloned(r.ssrc) else { continue }
+        if !route.is_known { p.outgoing.insert(r.ssrc, Outgoing { is_known: true, ..route }) }
+    }
+}
+
+/// request_key_frame asks the remote peer for a picture that does not depend on lost ones.
+pub fn Pipeline.request_key_frame<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, track: u64, now: u64) fails { Error, rtcp.Error } {
+    // The track must have a stream.
+    check_live(p, index)?
+    if track >= p.transceivers[index].receiver.tracks.len() { fail Error.NoTrack }
+    let .Some(media_ssrc) = p.transceivers[index].receiver.tracks[track].ssrc else { fail Error.NoTrack }
+    p.write_rtcp([.PictureLoss(rtcp.PictureLoss { sender_ssrc: p.config.ssrc, media_ssrc })], now)?
+}
+
+/// next_deadline returns the time at which on_deadline has work, or none.
+pub fn Pipeline.next_deadline<I: interceptor.Interceptor>(p: Pipeline<I>) -> Option<u64> { p.interceptor.next_deadline() }
+
+/// on_deadline sends the reports and requests that are due.
+pub fn Pipeline.on_deadline<I: interceptor.Interceptor>(mut p: Pipeline<I>, now: u64) fails { rtp.Error, rtcp.Error } {
+    p.interceptor.on_deadline(now, mut p.outbox)
+    flush_outbox(mut p)?
+}

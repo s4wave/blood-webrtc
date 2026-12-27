@@ -1,0 +1,47 @@
+/// Sender holds the outgoing encodings of a transceiver.
+namespace media_pipeline
+
+/// StreamNumbers identify the packets of an outgoing layer, and the caller picks them at random.
+@derive(Copy, Eq, Show)
+pub struct StreamNumbers {
+    /// ssrc identifies the stream.
+    pub ssrc: u32
+    /// repair_ssrc identifies the retransmissions, which need it to use a stream of their own.
+    pub repair_ssrc: Option<u32> = .None
+    /// repair_sequence is the first sequence number of the retransmissions.
+    pub repair_sequence: u16 = 0
+}
+
+/// Encoding is one outgoing layer. Without simulcast a sender has a single one.
+@derive(Eq, Show)
+pub struct Encoding {
+    /// info names the track and its codec.
+    pub info: media_pipeline.track.TrackInfo
+    /// numbers identify the packets.
+    pub numbers: StreamNumbers
+    /// format is the agreed codec while the layer sends, or none.
+    pub format: Option<media_engine.Format> = .None
+}
+
+/// Sender owns the outgoing layers.
+@derive(Eq, Show)
+pub struct Sender {
+    /// encodings lists the layers in order of preference.
+    priv encodings: Vec<Encoding> = []
+}
+
+/// encodings returns the outgoing layers in order of preference.
+pub fn Sender.encodings(s: Sender) -> [Encoding] {
+    s.encodings.view_of()
+}
+
+/// add_encoding appends a layer. Several layers need names and the same track.
+priv fn add_encoding(mut s: Sender, move info: media_pipeline.track.TrackInfo, numbers: StreamNumbers) fails { Error } {
+    // The first layer decides whether there can be more.
+    for e in s.encodings {
+        if e.info.rid.is_empty() || info.rid.is_empty() { fail .MissingRid }
+        if e.info.rid == info.rid { fail .DuplicateRid }
+        if e.info.id != info.id || e.info.stream_id != info.stream_id || !media_engine.same_encoding(e.info.codec, info.codec) { fail .LayerMismatch }
+    }
+    s.encodings.push(Encoding { info: move info, numbers })
+}

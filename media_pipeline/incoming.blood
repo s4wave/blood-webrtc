@@ -1,0 +1,180 @@
+/// Incoming media passes the interceptors and reaches the track of its stream.
+namespace media_pipeline
+
+/// handle_rtp takes a decrypted media packet.
+///
+/// A packet of an unannounced stream waits until the stream names its track, and the call fails once too many wait.
+pub fn Pipeline.handle_rtp<I: interceptor.Interceptor>(mut p: Pipeline<I>, datagram: [u8], now: u64) fails { Error, rtp.Error } {
+    // Most packets belong to a known stream.
+    let packet = rtp.Packet.unmarshal(datagram)?
+    let ssrc = packet.header.ssrc
+    if p.incoming.get_cloned(ssrc) is .Some(route) { return p.receive(route, move packet, now)? }
+
+    // Otherwise its extensions or its payload type may tell the track.
+    let names = p.probes.note(ssrc, p.read_names(packet))
+    if p.resolve(packet.header.payload_type, names) is .Some(route) {
+        adopt(mut p, route, ssrc)
+        for arrival in move take_arrivals(mut p.probes, ssrc) {
+            let Arrival { packet: earlier, at } = move arrival
+            p.receive(route, move earlier, at)?
+        }
+        return p.receive(route, move packet, now)?
+    }
+
+    // Packets that only probe bandwidth need not wait.
+    if packet.payload.is_empty() { return }
+    if !p.probes.keep(move packet, now) { fail Error.UnknownStream { ssrc } }
+}
+
+/// read_names returns what the header extensions of a packet say about its track.
+priv fn Pipeline.read_names<I>(p: Pipeline<I>, packet: rtp.Packet) -> StreamNames {
+    StreamNames {
+        mid: p.read_name(packet, sdp.URI_SDES_MID),
+        rid: p.read_name(packet, sdp.URI_SDES_RTP_STREAM_ID),
+        repaired_rid: p.read_name(packet, sdp.URI_SDES_REPAIRED_RTP_STREAM_ID),
+    }
+}
+
+/// read_name returns the text of one header extension, or an empty one.
+priv fn Pipeline.read_name<I>(p: Pipeline<I>, packet: rtp.Packet, uri: str) -> str {
+    let id = p.engine.extension_id(uri, .Video) ?? p.engine.extension_id(uri, .Audio) ?? return ""
+    let value = packet.header.extensions.get_view(id) ?? return ""
+    std.text.from_utf8_slice(value) ?? ""
+}
+
+/// resolve finds the track of a stream by its names, or by its payload type if only one track can have it.
+priv fn Pipeline.resolve<I>(p: Pipeline<I>, payload_type: u8, names: StreamNames) -> Option<Incoming> {
+    // Collect the receivers that take the payload type and have the name of the section.
+    let candidate: Option<u64> = .None
+    let is_repair = false
+    for i in 0..p.transceivers.len() {
+        let t: view Transceiver = p.transceivers[i]
+        if !t.receiver.is_active || (!names.mid.is_empty() && t.mid != .Some(names.mid.clone())) { continue }
+        let formats = t.formats(p.engine)
+        let .Some(at) = formats.index_of(payload_type) else { continue }
+        if candidate.is_some() { return .None }
+        candidate = .Some(i)
+        is_repair = formats.apt_at(at).is_some()
+    }
+
+    // Simulcast needs the name of the layer. A stream without the name of its section must not displace another.
+    let transceiver = candidate ?? return .None
+    let rid = if is_repair && !names.repaired_rid.is_empty() { names.repaired_rid.clone() } else { names.rid.clone() }
+    let receiver: view Receiver = p.transceivers[transceiver].receiver
+    let track = track_named(receiver, rid) ?? return .None
+    let is_taken = if is_repair { receiver.tracks[track].repair_ssrc.is_some() } else { receiver.tracks[track].ssrc.is_some() }
+    if names.mid.is_empty() && is_taken { return .None }
+    .Some(Incoming { transceiver, track, is_repair })
+}
+
+/// adopt gives a stream to a track, which leaves its former stream.
+priv fn adopt<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, ssrc: u32) {
+    // A track has one stream of each sort.
+    if route.is_repair {
+        p.release_repair(route.transceiver, route.track)
+        p.transceivers[route.transceiver].receiver.tracks[route.track].repair_ssrc = .Some(ssrc)
+    } else {
+        p.release_media(route.transceiver, route.track)
+        p.transceivers[route.transceiver].receiver.tracks[route.track].ssrc = .Some(ssrc)
+    }
+    p.incoming.insert(ssrc, route)
+}
+
+/// release_media forgets the stream of a track.
+priv fn Pipeline.release_media<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, track: u64) {
+    // Only a stream with a codec has reached the interceptors.
+    let old = p.transceivers[index].receiver.tracks[track].ssrc ?? return
+    if p.transceivers[index].receiver.tracks[track].format.is_some() { p.interceptor.unbind_remote(old) }
+    let _ = p.incoming.remove(old)
+    p.transceivers[index].receiver.tracks[track].ssrc = .None
+    p.transceivers[index].receiver.tracks[track].format = .None
+}
+
+/// release_repair forgets the retransmissions of a track.
+priv fn Pipeline.release_repair<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, track: u64) {
+    // Only a stream whose original is known has reached the interceptors.
+    let old = p.transceivers[index].receiver.tracks[track].repair_ssrc ?? return
+    if p.transceivers[index].receiver.tracks[track].restored.is_some() { p.interceptor.unbind_remote(old) }
+    let _ = p.incoming.remove(old)
+    p.transceivers[index].receiver.tracks[track].repair_ssrc = .None
+    p.transceivers[index].receiver.tracks[track].restored = .None
+}
+
+/// stop_receiving forgets the streams of all tracks and keeps the tracks for a later start.
+priv fn stop_receiving<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64) {
+    p.transceivers[index].receiver.is_active = false
+    for track in 0..p.transceivers[index].receiver.tracks.len() {
+        p.release_media(index, track)
+        p.release_repair(index, track)
+    }
+}
+
+/// receive passes a packet of a known stream to the interceptors and the host.
+priv fn Pipeline.receive<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, move packet: rtp.Packet, now: u64) fails { Error } {
+    // Another payload type changes the codec.
+    if route.is_repair { return p.receive_repair(route, move packet, now)? }
+    p.note_format(route, packet, now)?
+    p.interceptor.read_rtp(packet, now)
+    p.events.push(.Media { transceiver: route.transceiver, track: route.track, packet: move packet, is_repaired: false })
+}
+
+/// note_format updates the codec of a track and announces the first one.
+priv fn Pipeline.note_format<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, packet: rtp.Packet, now: u64) fails { Error } {
+    // Almost every packet has the codec of the one before.
+    let payload_type = packet.header.payload_type
+    if p.transceivers[route.transceiver].receiver.tracks[route.track].format is .Some(f) { if f.payload_type == payload_type { return } }
+    let old = p.transceivers[route.transceiver].receiver.tracks[route.track].format.clone()
+
+    // The new codec must be one that the section allows.
+    let formats = p.transceivers[route.transceiver].formats(p.engine)
+    let .Some(at) = formats.index_of(payload_type) else { fail .UnknownPayloadType { payload_type } }
+    if formats.formats()[at].codec.is(media_engine.MIME_RTX) { fail .UnknownPayloadType { payload_type } }
+    let format = formats.formats()[at].clone()
+
+    // The interceptors keep their state unless the clock or the feedback changes.
+    let is_same = false
+    if old is .Some(f) { is_same = f.codec.clock_rate == format.codec.clock_rate && f.codec.feedback == format.codec.feedback }
+    if !is_same {
+        if old.is_some() { p.interceptor.unbind_remote(packet.header.ssrc) }
+        p.interceptor.bind_remote(describe_stream(p, route.transceiver, packet.header.ssrc, format, .RecvOnly), now)
+    }
+    p.transceivers[route.transceiver].receiver.tracks[route.track].format = .Some(move format)
+    if old.is_none() { p.events.push(.TrackStarted { transceiver: route.transceiver, track: route.track }) }
+}
+
+/// original_of returns the payload type of the packet inside a retransmission, and announces the first one.
+priv fn Pipeline.original_of<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, packet: rtp.Packet, now: u64) -> u8 fails { Error } {
+    // Almost every retransmission has the payload type of the one before.
+    let payload_type = packet.header.payload_type
+    let old = p.transceivers[route.transceiver].receiver.tracks[route.track].restored
+    if old is .Some(r) { if r.payload_type == payload_type { return r.original } }
+
+    // The section names the original.
+    let formats = p.transceivers[route.transceiver].formats(p.engine)
+    let .Some(at) = formats.index_of(payload_type) else { fail .UnknownPayloadType { payload_type } }
+    let .Some(original) = formats.apt_at(at) else { fail .UnknownPayloadType { payload_type } }
+    if old.is_none() { p.interceptor.bind_remote(describe_stream(p, route.transceiver, packet.header.ssrc, formats.formats()[at], .RecvOnly), now) }
+    p.transceivers[route.transceiver].receiver.tracks[route.track].restored = .Some(Restored { payload_type, original })
+    original
+}
+
+/// receive_repair restores the packet inside a retransmission, as RFC 4588 describes.
+priv fn Pipeline.receive_repair<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, move packet: rtp.Packet, now: u64) fails { Error } {
+    // Retransmissions count as a stream of their own.
+    let original = p.original_of(route, packet, now)?
+    p.interceptor.read_rtp(packet, now)
+
+    // Without two bytes of payload the packet only probes bandwidth, and without a stream there is nothing to repair.
+    if packet.payload.len() < 2 { return }
+    let ssrc = p.transceivers[route.transceiver].receiver.tracks[route.track].ssrc ?? return
+    packet.header.sequence_number = std.bytes.load_u16_be(packet.payload, 0)
+    packet.header.payload_type = original
+    packet.header.ssrc = ssrc
+    packet.payload = packet.payload[2..].to_vec()
+    packet.padding = 0
+
+    // The restored packet fills its gap.
+    p.note_format(route, packet, now)?
+    p.interceptor.recover_rtp(packet, now)
+    p.events.push(.Media { transceiver: route.transceiver, track: route.track, packet: move packet, is_repaired: true })
+}

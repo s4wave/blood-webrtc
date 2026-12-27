@@ -1,0 +1,145 @@
+/// Negotiation connects the transceivers with the media sections of session descriptions.
+namespace media_pipeline
+
+/// Role tells which half of an exchange a description is.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Offer states what this peer wants.
+    Offer
+    /// Answer states what remains of it after the offer of the remote peer.
+    Answer
+}
+
+/// apply_remote reads a remote description and returns the transceiver of each media section, or none for other media.
+///
+/// A section without a transceiver gets a new one. Media flows after settle.
+pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, session: sdp.Session) -> Vec<Option<u64>> fails { media_engine.Error } {
+    p.engine.apply_remote(session)?
+    let numbers: Vec<Option<u64>> = []
+    for media in session.media {
+        // Data channels have no transceiver.
+        let .Some(kind) = media_engine.MediaKind.parse(media.kind) else {
+            numbers.push(.None)
+            continue
+        }
+        let index = p.transceiver_for(media, kind, numbers)
+        numbers.push(.Some(index))
+        if p.transceivers[index].is_stopped { continue }
+
+        // The section limits the codecs and announces the tracks.
+        p.transceivers[index].remote_direction = .Some(if media.port == 0 { .Inactive } else { direction_in(media) })
+        p.transceivers[index].accepted = .Some([f.payload_type for f in media_engine.read_formats(media)?])
+        p.expect_tracks(index, read_tracks(media))
+    }
+    numbers
+}
+
+/// transceiver_for finds the transceiver of a section by its name, then an unused one, and otherwise adds one.
+///
+/// Transceivers that earlier sections of the description have are taken.
+priv fn Pipeline.transceiver_for<I>(mut p: Pipeline<I>, media: sdp.Media, kind: media_engine.MediaKind, taken: [Option<u64>]) -> u64 {
+    // The name is certain.
+    let mid = media.attribute(sdp.ATTR_MID)
+    if mid.is_some() {
+        for i in 0..p.transceivers.len() { if p.transceivers[i].mid == mid && p.transceivers[i].kind == kind { return i } }
+    }
+
+    // A new transceiver only takes what the peer offers.
+    let remote = direction_in(media)
+    let found: Option<u64> = .None
+    for i in 0..p.transceivers.len() {
+        if found.is_none() && fits_section(p.transceivers[i], kind, remote) && !taken.any({ n => n == .Some(i) }) { found = .Some(i) }
+    }
+    let index = found ?? p.add_transceiver(kind, direction_of(remote == .RecvOnly, sends(remote)))
+    p.transceivers[index].mid = move mid
+    index
+}
+
+/// expect_tracks prepares the receiver for the announced tracks and keeps the streams that continue.
+priv fn Pipeline.expect_tracks<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, move tracks: Vec<TrackRemote>) {
+    // Other layers replace the old ones altogether.
+    let is_same = tracks.len() == p.transceivers[index].receiver.tracks.len()
+    if is_same { for i in 0..tracks.len() { if tracks[i].rid != p.transceivers[index].receiver.tracks[i].rid { is_same = false } } }
+    if !is_same {
+        stop_receiving(mut p, index)
+        p.transceivers[index].receiver.tracks = [TrackRemote { ssrc: .None, repair_ssrc: .None, ..t.clone() } for t in tracks]
+    }
+
+    // Announced streams get their routes at once.
+    for t in tracks {
+        let .Some(track) = track_named(p.transceivers[index].receiver, t.rid) else { continue }
+        p.transceivers[index].receiver.tracks[track].id = t.id.clone()
+        p.transceivers[index].receiver.tracks[track].stream_id = t.stream_id.clone()
+        if t.ssrc is .Some(ssrc) { p.expect_stream(Incoming { transceiver: index, track, is_repair: false }, ssrc) }
+        if t.repair_ssrc is .Some(ssrc) { p.expect_stream(Incoming { transceiver: index, track, is_repair: true }, ssrc) }
+    }
+}
+
+/// expect_stream routes an announced stream unless it has a route already.
+priv fn Pipeline.expect_stream<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, ssrc: u32) {
+    if p.incoming.get_cloned(ssrc).is_some() { return }
+    adopt(mut p, route, ssrc)
+}
+
+/// write_section appends the codecs, extensions, direction, names and streams of a transceiver to a media section.
+pub fn Pipeline.write_section<I>(p: Pipeline<I>, index: u64, role: Role, mut media: sdp.Media) fails { Error } {
+    // State what this peer can do.
+    check_live(p, index)?
+    let t: view Transceiver = p.transceivers[index]
+    let direction = if role == .Offer { t.direction } else { t.answer_direction() }
+    let parameters = p.engine.parameters(t.kind, direction)
+    parameters.formats = t.formats(p.engine).formats().to_vec()
+    if t.mid() is .Some(mid) { media.add_value(sdp.ATTR_MID, mid) }
+    parameters.write_to(mut media)
+    media.add_property(direction.as_str())
+
+    // Accept the layers of the remote peer.
+    if receives(direction) {
+        let layers = [media_engine.Layer { rid: r.rid.clone() } for r in t.receiver.tracks if !r.rid.is_empty()]
+        media_engine.write_layers(layers, .Receive, mut media)
+    }
+    if !sends(direction) || t.sender.encodings.is_empty() { return }
+
+    // Layers have names, and a single stream announces its numbers.
+    let first: view Encoding = t.sender.encodings[0]
+    media.add_value(sdp.ATTR_MSID, "${first.info.stream_id} ${first.info.id}")
+    if !first.info.rid.is_empty() {
+        media_engine.write_layers([media_engine.Layer { rid: e.info.rid.clone() } for e in t.sender.encodings], .Send, mut media)
+        return
+    }
+    if first.numbers.repair_ssrc is .Some(repair) {
+        media.add_value(sdp.ATTR_SSRC_GROUP, "${sdp.SEMANTIC_FLOW_ID} ${first.numbers.ssrc} $repair")
+        media.add_source(repair, first.info.stream_id, first.info.stream_id, first.info.id)
+    }
+    media.add_source(first.numbers.ssrc, first.info.stream_id, first.info.stream_id, first.info.id)
+}
+
+/// settle starts and stops the media of every transceiver after both peers have described it.
+pub fn Pipeline.settle<I: interceptor.Interceptor>(mut p: Pipeline<I>, now: u64) {
+    for i in 0..p.transceivers.len() {
+        // The directions of both peers decide.
+        if p.transceivers[i].is_stopped || p.transceivers[i].remote_direction.is_none() { continue }
+        p.transceivers[i].current = .Some(p.transceivers[i].answer_direction())
+        if p.transceivers[i].is_send_allowed() { start_sending(mut p, i, now) } else { stop_sending(mut p, i) }
+        if p.transceivers[i].is_receive_allowed() { p.transceivers[i].receiver.is_active = true } else { stop_receiving(mut p, i) }
+    }
+}
+
+/// stop ends a transceiver for good.
+pub fn Pipeline.stop<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64) fails { Error } {
+    // Its number stays taken.
+    check_live(p, index)?
+    stop_sending(mut p, index)
+    stop_receiving(mut p, index)
+    p.transceivers[index].is_stopped = true
+    p.transceivers[index].current = .Some(.Inactive)
+}
+
+/// direction_in returns the direction of a section, where silence means both ways.
+priv fn direction_in(media: sdp.Media) -> sdp.Direction {
+    for a in media.attributes {
+        let parsed = try sdp.Direction.parse(a.key)
+        if parsed is .Ok(direction) { return direction }
+    }
+    .SendRecv
+}

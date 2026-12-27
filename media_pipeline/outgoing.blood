@@ -1,0 +1,163 @@
+/// Outgoing media passes the interceptors and waits for the transport.
+namespace media_pipeline
+
+/// TAG_ROOM is the spare room behind each datagram, which holds the longest SRTP tag and the SRTCP index.
+priv const TAG_ROOM: u64 = 32
+
+/// add_layer adds an outgoing track, or another simulcast layer of it. It sends after the next settle.
+pub fn Pipeline.add_layer<I>(mut p: Pipeline<I>, index: u64, move info: media_pipeline.track.TrackInfo, numbers: StreamNumbers) fails { Error } {
+    // The codec decides the kind, and every stream needs its own number.
+    check_live(p, index)?
+    if info.codec.kind() != .Some(p.transceivers[index].kind) { fail .KindMismatch }
+    for t in p.transceivers {
+        for e in t.sender.encodings { if shares_number(e.numbers, numbers) { fail .DuplicateSsrc } }
+    }
+    if numbers.repair_ssrc == .Some(numbers.ssrc) { fail .DuplicateSsrc }
+    add_encoding(mut p.transceivers[index].sender, move info, numbers)?
+}
+
+/// shares_number reports whether two layers use a stream number twice.
+priv fn shares_number(a: StreamNumbers, b: StreamNumbers) -> bool {
+    a.ssrc == b.ssrc || a.repair_ssrc == .Some(b.ssrc) || b.repair_ssrc == .Some(a.ssrc) || (a.repair_ssrc.is_some() && a.repair_ssrc == b.repair_ssrc)
+}
+
+/// remove_layers stops sending and forgets the tracks of a sender. Unbind them first.
+pub fn Pipeline.remove_layers<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64) fails { Error } {
+    check_live(p, index)?
+    stop_sending(mut p, index)
+    p.transceivers[index].sender.encodings.clear()
+}
+
+/// bind_track lets a track send a layer that the peers have settled.
+pub fn Pipeline.bind_track<I, T: media_pipeline.track.TrackLocal>(
+    p: Pipeline<I>, index: u64, layer: u64, mut source: T,
+) fails { Error, media_pipeline.track.Error } {
+    // The layer must exist and send.
+    check_live(p, index)?
+    if layer >= p.transceivers[index].sender.encodings.len() { fail Error.NoTrack }
+    let encoding: view Encoding = p.transceivers[index].sender.encodings[layer]
+    let .Some(format) = encoding.format else { fail Error.NotSending }
+    source.bind(media_pipeline.track.Binding { connection: p.config.connection, ssrc: encoding.numbers.ssrc, format: format.clone() })?
+}
+
+/// unbind_track ends what bind_track began and reports whether the track was bound.
+pub fn Pipeline.unbind_track<I, T: media_pipeline.track.TrackLocal>(p: Pipeline<I>, index: u64, layer: u64, mut source: T) -> bool {
+    if index >= p.transceivers.len() || layer >= p.transceivers[index].sender.encodings.len() { return false }
+    source.unbind(p.config.connection, p.transceivers[index].sender.encodings[layer].numbers.ssrc)
+}
+
+/// start_sending picks the codec of each layer and tells the interceptors. A layer without a common codec stays silent.
+priv fn start_sending<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, now: u64) {
+    let formats = p.transceivers[index].formats(p.engine)
+    for layer in 0..p.transceivers[index].sender.encodings.len() {
+        // A layer that sends already keeps its codec.
+        let encoding: view Encoding = p.transceivers[index].sender.encodings[layer]
+        if encoding.format.is_some() { continue }
+        let .Some(found) = formats.find(encoding.info.codec) else { continue }
+        let format = formats.formats()[found.index].clone()
+        let numbers = encoding.numbers
+
+        // Retransmissions use a stream of their own if both sides can.
+        let repair: Option<interceptor.Repair> = .None
+        if numbers.repair_ssrc is .Some(ssrc) {
+            if formats.repair_of(format.payload_type) is .Some(payload_type) {
+                repair = .Some(interceptor.Repair { ssrc, payload_type, first_sequence: numbers.repair_sequence })
+                p.outgoing.insert(ssrc, Outgoing { transceiver: index, layer, is_repair: true })
+            }
+        }
+        p.outgoing.insert(numbers.ssrc, Outgoing { transceiver: index, layer, is_repair: false })
+
+        // From here on packets pass.
+        let stream = describe_stream(p, index, numbers.ssrc, format, .SendOnly)
+        stream.repair = repair
+        p.interceptor.bind_local(stream, now)
+        p.transceivers[index].sender.encodings[layer].format = .Some(move format)
+    }
+}
+
+/// stop_sending silences all layers and keeps them for a later start.
+priv fn stop_sending<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64) {
+    for layer in 0..p.transceivers[index].sender.encodings.len() {
+        // Skip layers that do not send.
+        if p.transceivers[index].sender.encodings[layer].format.is_none() { continue }
+        let numbers = p.transceivers[index].sender.encodings[layer].numbers
+        p.transceivers[index].sender.encodings[layer].format = .None
+
+        // Forget both streams.
+        p.interceptor.unbind_local(numbers.ssrc)
+        let _ = p.outgoing.remove(numbers.ssrc)
+        if numbers.repair_ssrc is .Some(ssrc) { let _ = p.outgoing.remove(ssrc) }
+    }
+}
+
+/// describe_stream tells the interceptors what the peers agreed on.
+priv fn describe_stream<I>(p: Pipeline<I>, index: u64, ssrc: u32, format: media_engine.Format, direction: sdp.Direction) -> interceptor.Stream {
+    let parameters = p.engine.parameters(p.transceivers[index].kind, direction)
+    interceptor.Stream {
+        ssrc, payload_type: format.payload_type, mime_type: format.codec.mime_type.clone(), clock_rate: format.codec.clock_rate,
+        extensions: parameters.extensions.clone(), feedback: format.codec.feedback.clone(),
+    }
+}
+
+/// write_rtp sends a packet of a settled layer.
+pub fn Pipeline.write_rtp<I: interceptor.Interceptor>(mut p: Pipeline<I>, move packet: rtp.Packet, now: u64) fails { media_pipeline.track.Error, rtp.Error } {
+    let .Some(route) = p.outgoing.get_cloned(packet.header.ssrc) else { fail media_pipeline.track.Error.NotBound }
+    if route.is_repair { fail media_pipeline.track.Error.NotBound }
+    p.interceptor.write_rtp(mut packet, now)?
+    p.queue_rtp(move packet)?
+}
+
+/// queue_rtp names a packet if the peer may not know its stream, and hands it to the transport.
+///
+/// It takes one buffer and one map lookup per packet, whatever the number of streams.
+priv fn Pipeline.queue_rtp<I>(mut p: Pipeline<I>, move packet: rtp.Packet) fails { rtp.Error } {
+    if p.outgoing.get_cloned(packet.header.ssrc) is .Some(route) { if !route.is_known { p.add_names(route, mut packet)? } }
+    let out = std.bytes.Bytes.with_capacity(packet.header.size() + packet.payload.len() + packet.padding.to_u64() + TAG_ROOM)
+    packet.marshal_into(mut out)?
+    p.datagrams.push(.Rtp(out.into_vec()))
+}
+
+/// add_names puts the names of the section and the layer into the extensions that the peers agreed on.
+priv fn Pipeline.add_names<I>(p: Pipeline<I>, route: Outgoing, mut packet: rtp.Packet) fails { rtp.Error } {
+    // An application that writes its own extension block keeps it.
+    if packet.header.extensions.form() is .Raw { .. } { return }
+    let t: view Transceiver = p.transceivers[route.transceiver]
+    if t.mid is .Some(mid) {
+        if p.engine.extension_id(sdp.URI_SDES_MID, t.kind) is .Some(id) { packet.header.extensions.set(id, std.bytes.of_str(mid))? }
+    }
+
+    // Retransmissions name the layer that they repair.
+    let rid = t.sender.encodings[route.layer].info.rid.clone()
+    if rid.is_empty() { return }
+    let uri = if route.is_repair { sdp.URI_SDES_REPAIRED_RTP_STREAM_ID } else { sdp.URI_SDES_RTP_STREAM_ID }
+    if p.engine.extension_id(uri, t.kind) is .Some(id) { packet.header.extensions.set(id, std.bytes.of_str(rid))? }
+}
+
+/// write_rtcp sends control packets in one datagram.
+pub fn Pipeline.write_rtcp<I: interceptor.Interceptor>(mut p: Pipeline<I>, packets: [rtcp.Packet], now: u64) fails { rtcp.Error } {
+    p.interceptor.write_rtcp(packets, now)
+    p.queue_rtcp(packets)?
+}
+
+/// queue_rtcp hands control packets to the transport.
+priv fn Pipeline.queue_rtcp<I>(mut p: Pipeline<I>, packets: [rtcp.Packet]) fails { rtcp.Error } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for packet in packets { packet.marshal_into(mut out)? }
+    p.datagrams.push(.Rtcp(out.into_vec()))
+}
+
+/// flush_outbox hands over what the interceptors sent.
+priv fn flush_outbox<I>(mut p: Pipeline<I>) fails { rtp.Error, rtcp.Error } {
+    if p.outbox.rtp.is_empty() && p.outbox.rtcp.is_empty() { return }
+    let interceptor.Outbox { rtp: media, rtcp: control } = std.mem.replace(mut p.outbox, interceptor.Outbox {})
+    for packet in move media { p.queue_rtp(move packet)? }
+    for packets in control { p.queue_rtcp(packets)? }
+}
+
+impl<I: interceptor.Interceptor> media_pipeline.track.TrackWriter for Pipeline<I> {
+    /// write_rtp sends a packet of a track that is bound to this connection.
+    fn write_rtp(mut x: Self, connection: u64, move packet: rtp.Packet, now: u64) fails { media_pipeline.track.Error, rtp.Error } {
+        if connection != x.config.connection { fail media_pipeline.track.Error.NotBound }
+        Pipeline.write_rtp(mut x, move packet, now)?
+    }
+}

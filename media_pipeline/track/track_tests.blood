@@ -1,0 +1,98 @@
+/// Tests check that tracks send the right packets to every binding.
+namespace media_pipeline.track
+
+/// Recorder keeps what a track writes and refuses one connection.
+priv struct Recorder {
+    /// packets holds the packets.
+    priv packets: Vec<rtp.Packet> = []
+    /// refused is the connection that fails.
+    priv refused: u64 = 99
+}
+
+impl TrackWriter for Recorder {
+    /// write_rtp keeps a packet.
+    fn write_rtp(mut x: Self, connection: u64, move packet: rtp.Packet, now: u64) fails { Error, rtp.Error } {
+        if connection == x.refused { fail Error.NotBound }
+        x.packets.push(move packet)
+    }
+}
+
+/// info names a track of a codec.
+priv fn info(mime_type: str, clock_rate: u32) -> TrackInfo {
+    TrackInfo { id: "a", stream_id: "b", codec: media_engine.Codec { mime_type: mime_type.clone(), clock_rate } }
+}
+
+/// binding returns a stream of a connection.
+priv fn binding(connection: u64, payload_type: u8, codec: media_engine.Codec) -> Binding {
+    Binding { connection, ssrc: connection.to_u32() * 10, format: media_engine.Format { payload_type, codec: codec.clone() } }
+}
+
+test "a packet reaches every binding under its own numbers" {
+    // The first of three connections fails.
+    let named = info("video/VP8", 90000)
+    let codec = named.codec.clone()
+    let source = StaticRtp.new(move named)
+    for c in 1..=3u64 { source.bind(binding(c, 95 + c.to_u8(), codec))? }
+    let sent = rtp.Packet { header: rtp.Header { payload_type: 1, sequence_number: 5, timestamp: 6, ssrc: 7 }, payload: [8] }
+    let out = Recorder { refused: 1 }
+    let written: Option<()> = try source.write_rtp(sent.clone(), mut out, 0)
+    assert written.is_none()
+    assert [p.header.ssrc for p in out.packets] == [20, 30] && [p.header.payload_type for p in out.packets] == [97, 98]
+    assert out.packets.all({ p => p.header.sequence_number == 5 && p.payload == [8] })
+
+    // Without bindings nothing happens.
+    for c in 1..=3u64 { assert source.unbind(c, c.to_u32() * 10) }
+    assert !source.unbind(1, 10)
+    source.write_rtp(move sent, mut out, 0)?
+    assert out.packets.len() == 2
+}
+
+test "a track refuses a stream of another codec" {
+    let source = StaticRtp.new(info("video/VP8", 90000))
+    assert (try source.bind(binding(1, 96, info("video/VP9", 90000).codec))) == .Err(Error.UnsupportedCodec)
+    assert (try StaticSample.new(info("video/odd", 90000), Start { sequence: 1, timestamp: 1 })).is_err()
+}
+
+test "rounded durations never drift" {
+    // A third of a second does not fill a whole number of clock units.
+    let named = info("audio/PCMU", 8000)
+    let codec = named.codec.clone()
+    let source = StaticSample.new(move named, Start { sequence: 1, timestamp: 0 })?
+    source.bind(binding(1, 0, codec))?
+    let out = Recorder {}
+    for _ in 0..=3000u32 { source.write_sample(Sample { data: [1], duration: 333_333_333 }, mut out, 0)? }
+    let last = out.packets[3000].header.clone()
+    assert out.packets[1].header.timestamp == 2666 && last.timestamp == 7_999_999 && last.sequence_number == 3001
+}
+
+test "lost samples leave a gap" {
+    // Two packets of 20 ms never reached this peer.
+    let named = info("audio/opus", 48000)
+    let codec = named.codec.clone()
+    let source = StaticSample.new(move named, Start { sequence: 1, timestamp: 0 })?
+    let out = Recorder {}
+    source.write_sample(Sample { data: [1], duration: 20_000_000 }, mut out, 0)?
+    assert out.packets.is_empty()
+    source.bind(binding(1, 111, codec))?
+    source.write_sample(Sample { data: [1], duration: 20_000_000 }, mut out, 0)?
+    source.write_sample(Sample { data: [2], duration: 20_000_000, dropped_before: 2 }, mut out, 0)?
+    assert [p.header.sequence_number for p in out.packets] == [1, 4] && [p.header.timestamp for p in out.packets] == [0, 2880]
+
+    // Padding uses numbers but no time.
+    source.write_padding(2, mut out, 0)?
+    assert out.packets[3].header.sequence_number == 6 && out.packets[3].padding == 255 && out.packets[3].header.timestamp == 3840
+}
+
+test "every default codec has a payloader" {
+    // Split a frame larger than a packet.
+    let frame: Vec<u8> = Vec.filled(3000, 0x41)
+    for mime_type in ["video/VP8", "video/H264", "audio/PCMA", "audio/G722"] {
+        let named = info(mime_type, 8000)
+        let payloader = Payloader.for_codec(named.codec, 1)?
+        let payloads = payloader.split(frame, MAX_PAYLOAD_SIZE)?
+        assert payloads.len() == 3 && payloads.all({ p => p.len() <= MAX_PAYLOAD_SIZE })
+    }
+
+    // The others need well formed frames or never split.
+    for mime_type in ["video/VP9", "video/H265", "video/AV1", "audio/opus"] { let _ = Payloader.for_codec(info(mime_type, 0).codec, 1)? }
+}

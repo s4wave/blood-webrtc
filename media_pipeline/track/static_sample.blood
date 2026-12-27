@@ -1,0 +1,97 @@
+/// StaticSample is a track whose application has encoded frames.
+namespace media_pipeline.track
+
+/// MAX_PAYLOAD_SIZE is the largest payload, which leaves room for the RTP header in a packet of 1200 bytes.
+pub const MAX_PAYLOAD_SIZE: u64 = 1188
+
+/// NANOS_PER_SECOND converts seconds to nanoseconds.
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// Sample is one encoded video frame or audio packet.
+pub struct Sample {
+    /// data is the encoded media.
+    pub data: Vec<u8>
+    /// duration is the playing time in nanoseconds.
+    pub duration: u64
+    /// dropped_before is the number of packets that were lost before this peer got the sample.
+    pub dropped_before: u16 = 0
+}
+
+/// Start holds the first numbers of a track, which the caller picks at random.
+@derive(Copy)
+pub struct Start {
+    /// sequence is the first sequence number.
+    pub sequence: u16
+    /// timestamp is the first RTP timestamp.
+    pub timestamp: u32
+    /// picture_id is the first picture identifier of VP8 and VP9.
+    pub picture_id: u16 = 0
+}
+
+/// StaticSample splits samples into packets for every binding.
+pub struct StaticSample {
+    /// packets sends the packets.
+    priv packets: StaticRtp
+    /// payloader splits samples.
+    priv payloader: Payloader
+    /// packetizer numbers and times the packets.
+    priv packetizer: rtp.Packetizer
+    /// remainder is the time that did not fill an RTP clock unit, in units of 1/clock_rate nanoseconds.
+    priv remainder: u64
+}
+
+/// new returns a track without bindings.
+pub fn StaticSample.new(move info: TrackInfo, start: Start) -> StaticSample fails { Error } {
+    let payloader = Payloader.for_codec(info.codec, start.picture_id)?
+    let packetizer = rtp.Packetizer.new(0, 0, start.sequence, start.timestamp)
+    StaticSample { packets: StaticRtp.new(move info), payloader: move payloader, packetizer: move packetizer, remainder: 0 }
+}
+
+/// write_sample sends a sample to every binding. Without a binding it does nothing, and the clock stands still.
+pub fn StaticSample.write_sample<W: TrackWriter>(mut t: StaticSample, sample: Sample, mut writer: W, now: u64) fails { Error, rtp.Error } {
+    // Leave out the numbers and the time of packets that never arrived here.
+    if t.packets.bindings.is_empty() { return }
+    if sample.dropped_before > 0 {
+        t.packetizer.skip_packets(sample.dropped_before.to_u64())
+        t.packetizer.skip_samples(t.take_units(sample.duration, sample.dropped_before.to_u64()))
+    }
+
+    // Split the sample and time its packets.
+    let payloads = t.payloader.split(sample.data, MAX_PAYLOAD_SIZE)?
+    let units = t.take_units(sample.duration, 1)
+    for packet in move t.packetizer.packetize(move payloads, units) { t.packets.write_rtp(move packet, mut writer, now)? }
+}
+
+/// write_padding sends packets that carry only padding.
+pub fn StaticSample.write_padding<W: TrackWriter>(mut t: StaticSample, count: u64, mut writer: W, now: u64) fails { Error, rtp.Error } {
+    if t.packets.bindings.is_empty() { return }
+    for packet in move t.packetizer.pad(count) { t.packets.write_rtp(move packet, mut writer, now)? }
+}
+
+/// take_units converts a repeated duration to RTP clock units and keeps the rest, so that rounding never adds up.
+priv fn StaticSample.take_units(mut t: StaticSample, duration: u64, count: u64) -> u32 {
+    // Whole seconds convert without a rest.
+    let rate = effective_clock_rate(t.packets.info.codec)
+    let units = (duration / NANOS_PER_SECOND).wrapping_mul(rate).wrapping_mul(count)
+
+    // The part of a second stays below 2^64 for any count of dropped packets and clock rate of a codec.
+    let part = duration % NANOS_PER_SECOND * rate
+    let total = part % NANOS_PER_SECOND * count + t.remainder
+    t.remainder = total % NANOS_PER_SECOND
+    (units.wrapping_add(part / NANOS_PER_SECOND * count).wrapping_add(total / NANOS_PER_SECOND) & 0xffff_ffff).to_u32()
+}
+
+/// effective_clock_rate returns the clock rate of a codec or its default.
+priv fn effective_clock_rate(codec: media_engine.Codec) -> u64 {
+    if codec.clock_rate == 0 { return fmtp.default_clock_rate(codec.mime_type).to_u64() }
+    codec.clock_rate.to_u64()
+}
+
+impl TrackLocal for StaticSample {
+    /// info names the track.
+    fn info(x: Self) -> view TrackInfo { x.packets.info }
+    /// bind adds a stream to send.
+    fn bind(mut x: Self, binding: Binding) fails { Error } { x.packets.bind(binding)? }
+    /// unbind removes a stream and reports whether it was bound.
+    fn unbind(mut x: Self, connection: u64, ssrc: u32) -> bool { x.packets.unbind(connection, ssrc) }
+}

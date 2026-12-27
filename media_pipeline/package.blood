@@ -1,0 +1,16 @@
+/// media_pipeline carries media between tracks and the encrypted transport of a connection.
+Package {
+    name: "media_pipeline"
+    deps: [
+        Dep { name: "interceptor", source: .Path { path: "../interceptor" } }
+        Dep { name: "media_engine", source: .Path { path: "../media_engine" } }
+        Dep { name: "media_pipeline.track", source: .Path { path: "track" } }
+        Dep { name: "rtp", source: .Path { path: "../rtp" } }
+        Dep { name: "rtcp", source: .Path { path: "../rtcp" } }
+        Dep { name: "sdp", source: .Path { path: "../sdp" } }
+    ]
+    test_deps: [
+        Dep { name: "interceptor.standard", source: .Path { path: "../interceptor/standard" } }
+    ]
+    caps: []
+}

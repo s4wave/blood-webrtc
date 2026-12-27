@@ -7,6 +7,9 @@ priv const JSON_OPTIONS: std.json.PutStrOptions = std.json.PutStrOptions { escap
 /// STDIN_FD is the descriptor of standard input.
 priv const STDIN_FD: i32 = 0
 
+/// STDOUT_FD is the descriptor of standard output.
+priv const STDOUT_FD: i32 = 1
+
 /// SignalError reports why a signaling line or gathering wait failed.
 @derive(Eq, Show)
 pub enum SignalError {

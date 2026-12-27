@@ -1,0 +1,21 @@
+/// Terminal state that outlives the frames a signal skips.
+namespace webrtc_cli
+
+/// arm_terminal_restore arms a restore of the terminal mode for the signals that end the process, so a paste prompt killed in raw mode leaves a usable terminal.
+///
+/// It answers whether it armed anything: piped input needs nothing, because nothing changes the terminal then.
+pub fn arm_terminal_restore() -> bool needs { std.os.ExitCleanup, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(STDIN_FD) { return false }
+    // The cleanup remembers the mode of this moment, which is the mode to hand back.
+    try {
+        std.os.ExitCleanup.register(STDOUT_FD, [], STDIN_FD, 1i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// disarm_terminal_restore drops the arm, because the command restored the terminal itself.
+pub fn disarm_terminal_restore() needs { std.os.ExitCleanup } {
+    let _ = std.os.ExitCleanup.clear()
+}

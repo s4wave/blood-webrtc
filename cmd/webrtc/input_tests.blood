@@ -307,6 +307,25 @@ test "raw tty reader handles line endings, backspace, ctrl-c, ctrl-d, and timeou
     }
 }
 
+test "piped input leaves the terminal restore unarmed" {
+    // A pipe never changes the terminal, so nothing is armed to hand back.
+    provide { std.sys.Stdio.Capture, std.os.ExitCleanup } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !arm_terminal_restore()
+        disarm_terminal_restore()
+    }
+
+    // A terminal attempts the arm, and disarming it twice is safe whether it held one or not.
+    provide { std.sys.Stdio.Capture, std.os.ExitCleanup } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let armed = arm_terminal_restore()
+        disarm_terminal_restore()
+        disarm_terminal_restore()
+        assert arm_terminal_restore() == armed
+        disarm_terminal_restore()
+    }
+}
+
 test "connection state Failed terminates the chat loop with an error while stdin is open" {
     provide { QuietHost } {
         let api = make_api(true)?

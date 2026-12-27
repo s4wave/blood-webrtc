@@ -168,8 +168,11 @@ priv fn perform(action: Action, context: blood_cli.Context)
 
 /// main parses arguments, runs the selected command, flushes output, and returns the exit code.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash, std.os.ExitCleanup } {
+        // A signal that ends a paste in raw mode still leaves a usable terminal behind.
+        let armed = arm_terminal_restore()
         let report = blood_cli.run(build(), std.os.args(), std.sys.Env.vars()) { action, context => try perform(action, context) }
+        if armed { disarm_terminal_restore() }
         if !report.stderr.is_empty() { std.sys.Stdio.eprintln(report.stderr.trim_end()) }
         if (try std.sys.Stdio.write_out(report.stdout)).is_err() { return 1 }
         report.code

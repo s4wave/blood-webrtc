@@ -2,6 +2,7 @@
 Package {
     name: "webrtc_cli"
     entry: "webrtc_cli.main"
+    ffi: Ffi {}
     deps: [
         Dep {
             name: "blood_cli",

@@ -33,7 +33,8 @@ test "an IPv4 address mapped into IPv6 travels as IPv4" {
 
 test "an address must have the size of its family" {
     let bad: Error = .InvalidAttribute { kind: ATTR_MAPPED_ADDRESS }
-    for length in 0..24u64 {
+    let bad_xor: Error = .InvalidAttribute { kind: ATTR_XOR_MAPPED_ADDRESS }
+    for length in 0..25u64 {
         for family in 0..4u64 {
             // Only 8 bytes of IPv4 and 20 bytes of IPv6 are addresses.
             let value: Vec<u8> = Vec.filled(length, 9)
@@ -44,6 +45,12 @@ test "an address must have the size of its family" {
             let read = try m.address(ATTR_MAPPED_ADDRESS)
             assert read.is_ok() == valid
             if !valid { assert read.err() == .Some(bad) }
+
+            // The masked form has the same sizes, and its mask leaves the family alone.
+            m.add(ATTR_XOR_MAPPED_ADDRESS, m.get(ATTR_MAPPED_ADDRESS)?.to_vec())?
+            let unmasked = try m.xor_address(ATTR_XOR_MAPPED_ADDRESS)
+            assert unmasked.is_ok() == valid
+            if !valid { assert unmasked.err() == .Some(bad_xor) }
         }
     }
 }

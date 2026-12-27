@@ -31,9 +31,14 @@ pub fn H264Depacketizer.push(mut d: H264Depacketizer, payload: [u8]) -> Vec<u8> 
     if kind == H264_STAP_A { return split_aggregate(d.framing, payload)? }
     if kind != H264_FU_A { fail .UnsupportedUnit { kind } }
 
+    // No fragment is empty, nor both the first and the last, because the unit would have fit.
+    if payload.len() < 3 { fail .UnexpectedEnd }
+    let starts = payload[1] & 0x80 != 0
+    let ends = payload[1] & 0x40 != 0
+    if starts && ends { fail .InvalidUnit }
+
     // The first fragment restores the unit's first byte.
-    if payload.len() < 2 { fail .UnexpectedEnd }
-    if payload[1] & 0x80 != 0 {
+    if starts {
         partial.clear()
         partial.push_byte((payload[0] & H264_IMPORTANCE_MASK) | (payload[1] & H264_TYPE_MASK))
     }
@@ -42,7 +47,7 @@ pub fn H264Depacketizer.push(mut d: H264Depacketizer, payload: [u8]) -> Vec<u8> 
     partial.push_bytes(payload[2..])
 
     // The last fragment completes the unit.
-    if payload[1] & 0x40 != 0 { push_unit(mut out, d.framing, partial.view_of()) } else { d.partial = move partial }
+    if ends { push_unit(mut out, d.framing, partial.view_of()) } else { d.partial = move partial }
     out.into_vec()
 }
 
@@ -54,13 +59,16 @@ pub fn starts_h264_unit(payload: [u8]) -> bool {
     !is_fragment || payload[1] & 0x80 != 0
 }
 
-/// split_aggregate returns the units of a payload that holds several.
+/// split_aggregate returns the units of a payload that holds at least one.
 priv fn split_aggregate(framing: UnitFraming, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+    // Each unit follows its length and has at least its first byte.
+    if payload.len() < 2 { fail .UnexpectedEnd }
     let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
     let at: u64 = 1
-    while at + 2 <= payload.len() {
+    while at < payload.len() {
+        if at + 2 > payload.len() { fail .UnexpectedEnd }
         let end = at + 2 + std.bytes.load_u16_be(payload, at).to_u64()
-        if end > payload.len() { fail .UnexpectedEnd }
+        if end > payload.len() || end == at + 2 { fail .UnexpectedEnd }
         push_unit(mut out, framing, payload[at + 2..end])
         at = end
     }

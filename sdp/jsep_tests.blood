@@ -80,7 +80,8 @@ test "extension maps keep their direction and parameters" {
         "1 http://example.com/082005/ext.htm#ttime",
         "2/sendrecv http://example.com/082005/ext.htm#xmeta short",
         "5 urn:ietf:params:rtp-hdrext:ssrc-audio-level vad=on",
-        "246/inactive urn:x",
+        "247 urn:x",
+        "255/inactive urn:x",
     ]
     for value in values {
         assert ExtMap.parse(value)?.to_attribute() == Attribute { key: "extmap", value: value.clone() }
@@ -90,7 +91,7 @@ test "extension maps keep their direction and parameters" {
 
 test "malformed extension maps are rejected" {
     let bad: Vec<str> = [
-        "", "1", "0 urn:x", "247 urn:x", "257/sendrecv http://example.com/082005/ext.htm#xmeta short", "x urn:x", "-1 urn:x",
+        "", "1", "0 urn:x", "256 urn:x", "257/sendrecv http://example.com/082005/ext.htm#xmeta short", "x urn:x", "-1 urn:x",
         "2/blorg http://example.com", "2/sendrecv/recvonly urn:x", "1 http://example.com/%zz", "1 http://example.com/%2",
     ]
     for value in bad {

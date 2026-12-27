@@ -1,8 +1,8 @@
 /// ExtMap activates one RTP header extension, as RFC 8285 describes.
 namespace sdp
 
-/// MAX_EXT_MAP_ID is the largest identifier that a header extension may use.
-pub const MAX_EXT_MAP_ID: u64 = 246
+/// MAX_EXT_MAP_ID is the largest identifier of the two byte form in RFC 8285 section 4.3.
+pub const MAX_EXT_MAP_ID: u64 = 255
 
 /// URI_ABS_SEND_TIME names the absolute send time extension.
 pub const URI_ABS_SEND_TIME: str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"

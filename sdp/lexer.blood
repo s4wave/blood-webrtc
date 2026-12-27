@@ -16,6 +16,9 @@ priv fn new_lexer(text: str) -> Lexer {
 
 /// read_type returns the letter of the next line and skips its equals sign, or returns none at the end.
 priv fn read_type(mut l: Lexer) -> Option<u8> fails { Error } {
+    // The line before must have ended, or two lines could share one.
+    if l.at > 0 && l.at < l.text.len() && !is_newline(l.text.byte(l.at)) && !is_newline(l.text.byte(l.at - 1)) { fail .Syntax { at: l.at } }
+
     // Other parsers accept empty lines, so skip them.
     skip_newlines(mut l)
     if l.at + 1 >= l.text.len() { return .None }

@@ -43,8 +43,8 @@ pub fn Av1Depacketizer.push(mut d: Av1Depacketizer, payload: [u8]) -> Vec<u8> fa
 
         // Join the unit with its earlier fragments, or drop it when they are missing.
         let is_lost = count == 1 && continues && unit.is_empty()
+        if size > MAX_AV1_UNIT_BYTES - unit.len() { fail .TooLong }
         if !is_lost { unit.push_bytes(payload[at..at + size]) }
-        if unit.len() > MAX_AV1_UNIT_BYTES { fail .TooLong }
         at += size
 
         // Hold a unit that continues in the next payload.

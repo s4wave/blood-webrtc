@@ -78,9 +78,31 @@ test "H.264 refuses lost starts and unknown units" {
     assert d.push([0x1c, 0x45, 3])? == [0, 0, 0, 1, 5, 2, 3]
 }
 
+test "H.264 refuses malformed aggregates" {
+    let cases: Vec<Vec<u8>> = [
+        [0x18], [0x18, 0], [0x18, 0, 0], [0x18, 0, 2, 0x67], [0x18, 0, 1, 0x67, 0], [0x18, 0, 1, 0x67, 0, 0], [0x18, 0, 0, 0, 1, 0x67],
+    ]
+    for case in cases { assert (try rebuild([case.clone()], .AnnexB)).err() == .Some(.UnexpectedEnd) }
+    assert rebuild([[0x18, 0, 1, 0x67]], .AnnexB)? == [0, 0, 0, 1, 0x67]
+}
+
+test "H.264 refuses empty fragments and fragments that start and end" {
+    let cases: Vec<(Vec<u8>, rtp.Error)> = [
+        ([0x1c, 0x85], .UnexpectedEnd), ([0x1c, 0x05], .UnexpectedEnd), ([0x1c, 0x45], .UnexpectedEnd), ([0x1c, 0xc5], .UnexpectedEnd),
+        ([0x1c, 0xc5, 1], .InvalidUnit),
+    ]
+    for case in cases {
+        // The failure also drops the unit that was open.
+        let d = H264Depacketizer.new(.AnnexB)
+        assert d.push([0x1c, 0x85, 1])?.is_empty()
+        assert (try d.push(case.0)).err() == .Some(case.1)
+        assert (try d.push([0x1c, 0x45, 2])).err() == .Some(.MissingStart)
+    }
+}
+
 test "H.264 bounds a unit that never ends" {
     let d = H264Depacketizer.new(.AnnexB)
-    assert d.push([0x1c, 0x85])?.is_empty()
+    assert d.push([0x1c, 0x85, 1])?.is_empty()
     let part: Vec<u8> = Vec.filled<u8>(1 << 20, 1)
     part[0] = 0x1c
     let failure: Option<rtp.Error> = .None

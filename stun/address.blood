@@ -26,7 +26,10 @@ pub fn Message.add_xor_address(mut m: Message, kind: u16, address: std.sys.Socke
 
 /// xor_address reads an attribute with the masked address.
 pub fn Message.xor_address(m: Message, kind: u16) -> std.sys.SocketAddr fails { Error } {
-    let value = m.get(kind)?.to_vec()
+    // Refuse a value of any other size before copying it.
+    let masked = m.get(kind)?
+    if masked.len() != 8 && masked.len() != 20 { fail .InvalidAttribute { kind } }
+    let value = masked.to_vec()
     mask(mut value, m.bytes())
     decode_address(kind, value)?
 }

@@ -128,6 +128,23 @@ test "AV1 drops a unit whose start was lost" {
     assert starts_av1_unit([0x10, 1]) && !starts_av1_unit([0x90, 1]) && !starts_av1_unit([])
 }
 
+test "AV1 bounds a unit that never ends" {
+    // Fill a held unit to the limit, where the first byte of each payload is not part of the unit.
+    let d = Av1Depacketizer.new()
+    let first: Vec<u8> = Vec.filled<u8>(MAX_AV1_UNIT_BYTES + 1, 1)
+    first[0] = 0x50
+    first[1] = 0x30
+    assert d.push(first)?.is_empty()
+
+    // One more byte is too many, and the failure drops the unit.
+    assert (try d.push([0xd0, 1])).err() == .Some(.TooLong)
+    assert d.push([0x90, 1])?.is_empty()
+
+    // A single payload has the same limit.
+    first.push(1)
+    assert (try d.push(first)).err() == .Some(.TooLong)
+}
+
 test "AV1 ignores a delimiter in the last place" {
     assert rebuild_av1([0x20, 2, 0x30, 1, 0x10])? == [0x32, 1, 1]
 }

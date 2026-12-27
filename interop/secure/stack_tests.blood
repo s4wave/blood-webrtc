@@ -1,0 +1,253 @@
+/// Stack joins DTLS, SCTP and the data channels the way that a peer connection does.
+namespace interop_secure
+
+/// MTU leaves room for the headers of IPv6 and UDP in a packet of 1280 bytes.
+priv const MTU: u32 = 1232
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// NEVER is the time of a timer that is off.
+priv const NEVER: u64 = std.u64.MAX
+
+/// Received is a message that a host got.
+@derive(Eq, Show)
+priv struct Received {
+    /// id is the channel.
+    priv id: u16
+    /// text reports the kind.
+    priv text: bool
+    /// data is the payload.
+    priv data: Vec<u8>
+}
+
+/// Stack is one side with everything that it reported.
+priv linear struct Stack {
+    /// transport encrypts.
+    priv transport: dtls.Transport
+    /// channels owns the association and the channels.
+    priv channels: datachannel.Channels
+    /// out holds the datagrams for the peer.
+    priv out: Vec<Vec<u8>>
+    /// srtp holds the media keys.
+    priv srtp: Option<dtls.SrtpKeys>
+    /// secure counts the finished DTLS handshakes.
+    priv secure: u64
+    /// connected counts the opened associations.
+    priv connected: u64
+    /// opened holds the channels that the peer opened.
+    priv opened: Vec<(u16, datachannel.Options)>
+    /// received holds the messages.
+    priv received: Vec<Received>
+    /// channels_closed holds the numbers of closed channels.
+    priv channels_closed: Vec<u16>
+    /// ended holds the reasons for which DTLS ended.
+    priv ended: Vec<dtls.CloseReason>
+    /// refused counts the packets that DTLS did not take.
+    priv refused: u64
+}
+
+/// new_stack returns a side that waits for start.
+priv fn new_stack(
+    config: blood_crypto.DtlsConfig, role: dtls.Role, expected: dtls.Fingerprint, move limits: sctp.Config, seed: [u8]
+) -> Stack needs { blood_crypto.Native } fails { dtls.Error } {
+    let side: datachannel.Role = if role == .Client { .Client } else { .Server }
+    Stack {
+        transport: dtls.Transport.new(config, role, [expected.clone()], MTU)?, channels: datachannel.Channels.new(move limits, side, seed),
+        out: [], srtp: .None, secure: 0, connected: 0, opened: [], received: [], channels_closed: [], ended: [], refused: 0,
+    }
+}
+
+/// free_stack releases the native connection.
+priv fn free_stack(move s: Stack) needs { blood_crypto.Native } {
+    let Stack { transport, .. } = move s
+    transport.free()
+}
+
+/// settle passes effects between the layers until none is left.
+priv fn settle(mut s: Stack, now: u64) needs { blood_crypto.Native } {
+    loop {
+        let below = s.transport.take_effects()
+        let above = s.channels.take_effects()
+        if below.is_empty() && above.is_empty() { return }
+        for effect in move below {
+            match move effect {
+                .Transmit(packet) => s.out.push(move packet),
+                .Connected(srtp) => {
+                    s.secure += 1
+                    s.srtp = move srtp
+                    s.channels.connect(now)
+                }
+                .Message(data) => s.channels.receive(data, now),
+                .Closed(reason) => s.ended.push(reason),
+            }
+        }
+        for effect in move above { file(mut s, move effect) }
+    }
+}
+
+/// file sends or stores one effect of the channels.
+priv fn file(mut s: Stack, move effect: datachannel.Effect) needs { blood_crypto.Native } {
+    match move effect {
+        .Transmit(packet) => { if (try s.transport.send(packet)).is_err() { s.refused += 1 } }
+        .Connected => s.connected += 1,
+        .Opened { id, options } => s.opened.push((id, move options)),
+        .Message { id, text, data } => s.received.push(Received { id, text, data: move data }),
+        .ChannelClosed(id) => s.channels_closed.push(id),
+        .Closed(_) => s.transport.close(),
+    }
+}
+
+/// text returns the bytes of a message.
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// draw returns the next number of a xorshift generator below the limit.
+priv fn draw(mut random: u64, limit: u64) -> u64 {
+    random = random ^ (random << 13)
+    random = random ^ (random >> 7)
+    random = random ^ (random << 17)
+    (random >> 8) % limit
+}
+
+/// Faults drops packets in a repeatable way.
+@derive(Copy)
+priv struct Faults {
+    /// loss is the share of packets to drop, in percent.
+    priv loss: u64 = 0
+    /// random is the state of the generator.
+    priv random: u64 = 88172645463325252
+    /// dropped counts them.
+    priv dropped: u64 = 0
+}
+
+/// drops decides about one packet.
+priv fn drops(mut f: Faults) -> bool {
+    if f.loss == 0 || draw(mut f.random, 100) >= f.loss { return false }
+    f.dropped += 1
+    true
+}
+
+/// run_pair moves datagrams between two sides at once and jumps from timer to timer until the time comes or nothing is left.
+///
+/// DTLS reads its own clock, so only packets behind its handshake may get lost here.
+priv fn run_pair(mut a: Stack, mut b: Stack, mut faults: Faults, mut now: u64, until: u64) needs { blood_crypto.Native } {
+    loop {
+        // Deliver everything that is on the way.
+        settle(mut a, now)
+        settle(mut b, now)
+        let from_a: Vec<Vec<u8>> = std.mem.take(mut a.out)
+        let from_b: Vec<Vec<u8>> = std.mem.take(mut b.out)
+        if !from_a.is_empty() || !from_b.is_empty() {
+            for packet in from_a { if !drops(mut faults) { b.transport.receive(packet) } }
+            for packet in from_b { if !drops(mut faults) { a.transport.receive(packet) } }
+            continue
+        }
+
+        // Go to the next timer.
+        let next = std.num.min(a.channels.next_deadline() ?? NEVER, b.channels.next_deadline() ?? NEVER)
+        if next > until {
+            now = until
+            return
+        }
+        now = std.num.max(now, next)
+        a.channels.tick(now)
+        b.channels.tick(now)
+    }
+}
+
+/// with_pair runs a conversation between two connected sides.
+priv fn with_pair<E>(f: (mut Stack, mut Stack, mut u64) -> () fails E) needs { blood_crypto.Native } fails { E, dtls.Error, blood_crypto.CryptoError } {
+    // Each side has a certificate, and signaling carries the fingerprints.
+    let client_cert = blood_crypto.ecdsa_self_signed(1)?
+    let server_cert = blood_crypto.ecdsa_self_signed(1)?
+    let client_config = blood_crypto.DtlsConfig.new(client_cert.certificate_pem, client_cert.key_pem, [.AeadAes128Gcm])?
+    defer blood_crypto.DtlsConfig.free(move client_config)
+    let server_config = blood_crypto.DtlsConfig.new(server_cert.certificate_pem, server_cert.key_pem, [.AeadAes128Gcm])?
+    defer blood_crypto.DtlsConfig.free(move server_config)
+    let a = new_stack(client_config, .Client, dtls.Fingerprint.of_certificate(server_cert.certificate_pem)?, sctp.Config {}, Vec.filled(sctp.SEED_SIZE, 1u8))?
+    defer free_stack(move a)
+    let b = new_stack(server_config, .Server, dtls.Fingerprint.of_certificate(client_cert.certificate_pem)?, sctp.Config {}, Vec.filled(sctp.SEED_SIZE, 2u8))?
+    defer free_stack(move b)
+
+    // Connect without faults.
+    let now: u64 = sctp.SECOND
+    let faults = Faults {}
+    a.transport.start()
+    b.transport.start()
+    run_pair(mut a, mut b, mut faults, mut now, 2 * sctp.SECOND)
+    assert a.connected == 1 && b.connected == 1 && a.refused == 0 && b.refused == 0
+    assert a.transport.max_message() >= (sctp.Config {}).max_packet
+    f(mut a, mut b, mut now)?
+}
+
+test "ordered, unordered and unreliable channels cross DTLS in memory" {
+    provide { blood_crypto.Native } {
+        with_pair<datachannel.Error> { mut a, mut b, mut now =>
+            // Both sides open channels of every kind, and packets get lost in both directions.
+            let faults = Faults { loss: 10 }
+            let ordered = a.channels.open(datachannel.Options { label: "ordered" }, now)?
+            let unordered = a.channels.open(datachannel.Options { label: "unordered", ordered: false }, now)?
+            let back = b.channels.open(datachannel.Options { label: "back" }, now)?
+            assert ordered == 0 && unordered == 2 && back == 1
+            for i in 0..200u8 {
+                let size = 1 + i.to_u64() * 50
+                a.channels.send(ordered, false, Vec.filled(size, i), now)?
+                a.channels.send(unordered, true, Vec.filled(size, i), now)?
+                b.channels.send(back, false, [i], now)?
+            }
+            run_pair(mut a, mut b, mut faults, mut now, now + 600 * sctp.SECOND)
+            assert faults.dropped > 50 && b.opened.map { o => o.1.label.clone() } == ["ordered", "unordered"]
+
+            // Reliable channels lose nothing, and only the ordered ones keep the order.
+            let first = b.received.filter { m => m.id == ordered }
+            assert first.len() == 200 && a.received.map { m => m.data[0] } == Vec.from_fn(200) { i => i.to_u8() }
+            for i in 0..200u64 { assert first[i].data == Vec.filled(1 + i * 50, i.to_u8()) && !first[i].text }
+            assert (b.received.filter { m => m.id == unordered && m.text }).len() == 200
+        }?
+    }
+}
+
+test "unreliable channels give up in both directions over DTLS" {
+    provide { blood_crypto.Native } {
+        with_pair<datachannel.Error> { mut a, mut b, mut now =>
+            // One channel never repeats and one gives up at once.
+            let faults = Faults { loss: 20 }
+            let limits: Vec<datachannel.Reliability> = [.Retransmits { count: 0 }, .Lifetime { millis: 1 }]
+            for reliability in limits {
+                let id = a.channels.open(datachannel.Options { ordered: false, reliability }, now)?
+                run_pair(mut a, mut b, mut faults, mut now, now + 60 * sctp.SECOND)
+                b.received.clear()
+                a.received.clear()
+                for i in 0..200u8 {
+                    a.channels.send(id, false, [i], now)?
+                    b.channels.send(id, false, [i], now)?
+                    run_pair(mut a, mut b, mut faults, mut now, now + 5 * MS)
+                }
+                run_pair(mut a, mut b, mut faults, mut now, now + 60 * sctp.SECOND)
+                assert b.received.len() > 100 && b.received.len() < 200 && a.received.len() > 100 && a.received.len() < 200
+            }
+
+            // What was given up holds nothing back.
+            faults.loss = 0
+            b.received.clear()
+            a.channels.send(0, true, text("still here"), now)?
+            run_pair(mut a, mut b, mut faults, mut now, now + 60 * sctp.SECOND)
+            assert b.received == [Received { id: 0, text: true, data: text("still here") }] && a.channels.buffered(0) == 0
+        }?
+    }
+}
+
+test "closing a channel and then the association ends DTLS too" {
+    provide { blood_crypto.Native } {
+        with_pair<datachannel.Error> { mut a, mut b, mut now =>
+            let faults = Faults {}
+            let id = a.channels.open(datachannel.Options {}, now)?
+            a.channels.close(id, now)?
+            run_pair(mut a, mut b, mut faults, mut now, now + 5 * sctp.SECOND)
+            assert a.channels_closed == [id] && b.channels_closed == [id]
+            a.channels.shutdown(now)
+            run_pair(mut a, mut b, mut faults, mut now, now + 5 * sctp.SECOND)
+            assert a.ended.len() == 1 && b.ended.len() == 1 && !a.transport.is_connected() && !b.transport.is_connected()
+        }?
+    }
+}

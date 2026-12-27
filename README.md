@@ -89,6 +89,10 @@ and the TURN server of Pion. It needs Go:
 cd interop/ice && go test .
 ```
 
+`interop/secure` tests ICE, DTLS, SRTP, SCTP and data channels as one stack,
+between two Blood peers and against Pion. `blood test` runs it and skips the
+Pion part when Go is missing.
+
 ## Architecture
 
 `blood-webrtc` separates pure protocol state machines (`caps: []`) from

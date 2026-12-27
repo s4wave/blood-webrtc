@@ -1,0 +1,214 @@
+namespace interop_secure
+
+/// ask sends a command on the control channel and returns the answer.
+priv fn ask(mut s: Stack, mut w: Wire, control: u16, command: str) -> str
+    needs { blood_crypto.Native, std.sys.Clock } fails { datachannel.Error, ice_net.Error, PionError } {
+    s.received = (std.mem.take(mut s.received)).filter { m => m.id != control }
+    s.channels.send(control, true, text(command), std.sys.Clock.now())?
+    run_until(mut s, mut w) { s, _ => s.received.any { m => m.id == control } }?
+    let answers = s.received.filter { m => m.id == control }
+    std.text.from_utf8_lossy(answers[0].data)
+}
+
+/// exchange_media sends RTP and RTCP with the keys of the handshake and checks the answers.
+priv fn exchange_media(mut s: Stack, mut w: Wire, profile: blood_crypto.SrtpProfile)
+    needs { blood_crypto.Native, std.sys.Clock } fails { srtp.Error, ice_net.Error, PionError } {
+    // Take the exported keys.
+    run_until(mut s, mut w) { s, _ => s.secure == 1 }?
+    let .Some(keys) = std.mem.take(mut s.srtp) else { assert false; return }
+    assert keys.profile == profile
+    let sender = srtp.Sender.new(profile, keys.local.key, keys.local.salt)?
+    let receiver = srtp.Receiver.new(profile, keys.remote.key, keys.remote.salt)?
+
+    // The numbers wrap on the way, and every packet has another payload. A report follows each one.
+    for i in 0..20u16 {
+        s.out.push(sender.protect_rtp(rtp_packet(65526u16.wrapping_add(i), 0x10, i))?)
+        s.out.push(sender.protect_rtcp(rtcp_packet(0x10, i))?)
+    }
+    run_until(mut s, mut w) { _, w => w.media.len() == 40 }?
+
+    // Pion answers from the next source with its own key.
+    let media: Vec<Vec<u8>> = std.mem.take(mut w.media)
+    let rtp: Vec<Vec<u8>> = []
+    let rtcp: Vec<Vec<u8>> = []
+    for packet in move media {
+        if packet[1] >= 192 && packet[1] <= 223 { rtcp.push(receiver.open_rtcp(move packet)?) } else { rtp.push(receiver.open_rtp(move packet)?) }
+    }
+    assert rtp == Vec.from_fn(20) { i => rtp_packet(65526u16.wrapping_add(i.to_u16()), 0x11, i.to_u16()) }
+    assert rtcp == Vec.from_fn(20) { i => rtcp_packet(0x11, i.to_u16()) }
+}
+
+test "media keys from DTLS open SRTP and SRTCP on both sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, NoAccounts } {
+        if !has_go() { std.test.skip("go is missing") }
+        let profiles: Vec<blood_crypto.SrtpProfile> = [.Aes128CmHmacSha1_80, .Aes128CmHmacSha1_32, .AeadAes128Gcm, .AeadAes256Gcm]
+        for profile in profiles {
+            for role in [dtls.Role.Client, dtls.Role.Server] {
+                meet_pion(role, profile, .Media)?
+            }
+        }
+    }
+}
+
+/// rtp_packet returns a packet of the source with a payload that names its number.
+priv fn rtp_packet(sequence: u16, source: u8, number: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0x60]
+    out.push_u16_be(sequence)
+    out.push_bytes([0u8, 0, 0, 1, 0, 0, 0, source])
+    out.push_bytes(Vec.filled(100 + number.to_u64(), number.to_u8()))
+    out
+}
+
+/// rtcp_packet returns a loss indication of the source for a track that names its number.
+priv fn rtcp_packet(source: u8, number: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0x81, 206, 0, 2, 0, 0, 0, source, 0, 0]
+    out.push_u16_be(number)
+    out
+}
+
+/// kinds lists one channel of every type with its number in RFC 8832.
+priv fn kinds() -> Vec<(datachannel.Options, u8)> {
+    let out: Vec<(datachannel.Options, u8)> = []
+    for ordered in [true, false] {
+        let base: u8 = if ordered { 0 } else { 0x80 }
+        out.push((datachannel.Options { label: "reliable-$ordered", ordered }, base))
+        out.push((datachannel.Options { label: "retransmits-$ordered", ordered, reliability: .Retransmits { count: 3 } }, base + 1))
+        out.push((datachannel.Options { label: "lifetime-$ordered", protocol: "p", ordered, reliability: .Lifetime { millis: 5000 } }, base + 2))
+    }
+    out
+}
+
+/// echo sends messages of many sizes and both kinds on a channel and checks that each comes back. Without order they may come in any order.
+priv fn echo(mut s: Stack, mut w: Wire, id: u16, ordered: bool, count: u64)
+    needs { blood_crypto.Native, std.sys.Clock } fails { datachannel.Error, ice_net.Error, PionError } {
+    // Every seventh message is empty, and the largest ones need many packets.
+    s.received.clear()
+    let sent: Vec<Received> = Vec.from_fn(count) { i =>
+        let size = if i % 7 == 6 { 0 } else { i * i * 40 % 65000 + 2 }
+        Received { id, text: i % 2 == 0, data: Vec.from_fn(size) { k => if k == 0 { i.to_u8() } else { (k * 31 % 256).to_u8() } } }
+    }
+    for message in sent { s.channels.send(id, message.text, message.data.clone(), std.sys.Clock.now())? }
+    run_until(mut s, mut w) { s, _ => s.received.len() >= count }?
+
+    // Compare them one by one.
+    if ordered {
+        assert s.received == sent
+    } else {
+        for message in sent { assert s.received.contains(message) }
+    }
+    assert s.received.len() == count
+}
+
+/// talk opens every kind of channel from both sides, exchanges messages, and closes and reuses a channel.
+priv fn talk(mut s: Stack, mut w: Wire, role: dtls.Role)
+    needs { blood_crypto.Native, std.sys.Clock } fails { datachannel.Error, ice_net.Error, PionError } {
+    // This side opens each kind.
+    run_until(mut s, mut w) { s, _ => s.connected == 1 }?
+    let control = s.channels.open(datachannel.Options { label: "control" }, std.sys.Clock.now())?
+    for (options, _) in kinds() {
+        let id = s.channels.open(options, std.sys.Clock.now())?
+        echo(mut s, mut w, id, options.ordered, 40)?
+        assert ask(mut s, mut w, control, "count ${options.label}")? == "40"
+        s.channels.close(id, std.sys.Clock.now())?
+        run_until(mut s, mut w) { s, _ => s.channels_closed.contains(id) }?
+        s.channels_closed.clear()
+
+        // The number serves again right away.
+        let again = s.channels.open(datachannel.Options { label: "again" }, std.sys.Clock.now())?
+        assert again == id
+        echo(mut s, mut w, again, true, 3)?
+        s.channels.close(again, std.sys.Clock.now())?
+        run_until(mut s, mut w) { s, _ => s.channels_closed.contains(id) }?
+        s.channels_closed.clear()
+    }
+
+    // Pion opens each kind, sends numbers and closes the channel, whose number serves again.
+    for (options, kind) in kinds() {
+        s.opened.clear()
+        s.received.clear()
+        let limit: u32 = match options.reliability {
+            .Reliable => 0,
+            .Retransmits(count) => count,
+            .Lifetime(millis) => millis,
+        }
+        assert ask(mut s, mut w, control, "open $kind $limit")? == "opened"
+        run_until(mut s, mut w) { s, _ => s.channels_closed.len() == 1 }?
+        s.channels_closed.clear()
+        let id: u16 = if role == .Client { 101 } else { 100 }
+        let expected = datachannel.Options { label: "from pion", protocol: "numbers", ordered: options.ordered, reliability: options.reliability, priority: 512 }
+        assert s.opened == [(id, move expected)]
+        let numbers = (s.received.filter { m => m.id == id }).map { m => m.data[0] }
+        assert numbers.len() == 50
+        for i in 0..50u8 { assert if options.ordered { numbers[i.to_u64()] == i } else { numbers.contains(i) } }
+    }
+}
+
+test "Pion echoes messages on every kind of channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, NoAccounts } {
+        if !has_go() { std.test.skip("go is missing") }
+        for role in [dtls.Role.Client, dtls.Role.Server] {
+            meet_pion(role, .AeadAes128Gcm, .Channels)?
+        }
+    }
+}
+
+/// lose exchanges messages while packets get lost in both directions.
+priv fn lose(mut s: Stack, mut w: Wire)
+    needs { blood_crypto.Native, std.sys.Clock } fails { datachannel.Error, ice_net.Error, PionError } {
+    // Reliable messages all come back.
+    run_until(mut s, mut w) { s, _ => s.connected == 1 }?
+    let control = s.channels.open(datachannel.Options { label: "control" }, std.sys.Clock.now())?
+    let reliable = s.channels.open(datachannel.Options { label: "reliable" }, std.sys.Clock.now())?
+    w.faults.loss = 10
+    echo(mut s, mut w, reliable, true, 20)?
+    assert w.faults.dropped > 0
+
+    // Without repetitions some are gone on both ways, because each one fills a packet. An answer on the reliable channel shows that nothing waits for them.
+    for (label, ordered) in [("ordered", true), ("unordered", false)] {
+        let id = s.channels.open(datachannel.Options { label: label.clone(), ordered, reliability: .Retransmits { count: 0 } }, std.sys.Clock.now())?
+        assert ask(mut s, mut w, control, "count none")? == "0"
+        s.received.clear()
+        for i in 0..100u8 { s.channels.send(id, false, Vec.filled(1000, i), std.sys.Clock.now())? }
+        run_until(mut s, mut w) { s, _ => s.channels.buffered(id) == 0 }?
+
+        // Pion reads each channel on its own, so its count may lag behind until nothing changes for longer than its timer.
+        let arrived = ask(mut s, mut w, control, "count $label")?
+        loop {
+            let echoes = s.received.count { m => m.id == id }
+            let end = std.sys.Clock.now() + 1500 * MS
+            run_until(mut s, mut w) { _, _ => std.sys.Clock.now() >= end }?
+            let latest = ask(mut s, mut w, control, "count $label")?
+            if latest == arrived && s.received.count({ m => m.id == id }) == echoes { break }
+            arrived = latest
+        }
+
+        // Losses on the way back come on top.
+        let numbers = (s.received.filter { m => m.id == id }).map { m => m.data[0] }
+        let total = (std.num.parse_u16(arrived) ?? 0).to_u64()
+        assert total >= 50 && total < 100 && numbers.len() >= 30 && numbers.len() < total
+        if ordered { for i in 1..numbers.len() { assert numbers[i - 1] < numbers[i] } }
+        assert ask(mut s, mut w, control, "count reliable")? == "20"
+    }
+}
+
+test "unreliable channels give up in both directions with Pion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, NoAccounts } {
+        if !has_go() { std.test.skip("go is missing") }
+        meet_pion(.Client, .AeadAes256Gcm, .Losses)?
+    }
+}
+
+/// refuse waits until this side turns the process away.
+priv fn refuse(mut s: Stack, mut w: Wire) needs { blood_crypto.Native, std.sys.Clock } fails { ice_net.Error, PionError } {
+    run_until(mut s, mut w) { s, _ => !s.ended.is_empty() }?
+    assert s.ended == [.FingerprintMismatch] && s.secure == 0 && s.srtp.is_none() && s.connected == 0
+}
+
+test "a Pion peer with an unnamed certificate gets nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, NoAccounts } {
+        if !has_go() { std.test.skip("go is missing") }
+        for role in [dtls.Role.Client, dtls.Role.Server] {
+            meet_pion(role, .AeadAes128Gcm, .Stranger)?
+        }
+    }
+}

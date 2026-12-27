@@ -1,0 +1,211 @@
+/// Wire connects a Stack over ICE to another Stack or to the Go program in interop/secure/pion.
+namespace interop_secure
+
+/// PATIENCE bounds each wait for the other process, which Go may have to compile first.
+priv const PATIENCE: u64 = 120_000_000_000
+
+/// PionError is what can go wrong around the other process.
+@derive(Copy)
+priv enum PionError {
+    /// TooSlow reports a condition that did not come true in time.
+    TooSlow
+    /// NoCandidate reports that ICE found no address or that the process named none.
+    NoCandidate
+}
+
+/// NoAccounts stands for the hash of TURN accounts, which these tests do not have.
+priv layer NoAccounts: turn.PasswordHash {
+    fn md5(_text: [u8]) -> Vec<u8> { [] }
+}
+
+/// Wire is an ICE agent with what it does to packets.
+priv linear struct Wire {
+    /// endpoint is the agent.
+    priv endpoint: ice_net.Endpoint
+    /// candidate is the address of this side.
+    priv candidate: ice.Candidate
+    /// has_path reports that ICE selected a pair.
+    priv has_path: bool
+    /// faults drops packets of both directions once DTLS is connected.
+    priv faults: Faults
+    /// media holds the arrived RTP and RTCP packets.
+    priv media: Vec<Vec<u8>>
+}
+
+/// open_wire starts an agent and waits for its address.
+priv fn open_wire(ports: std.sync.Mutex<ice_net.Ports>) -> Wire
+    needs { std.sys.Net, std.sys.Random, blood_crypto.Native } fails { ice_net.Error, PionError } {
+    let endpoint = ice_net.connect(ports, ice_net.Config { mdns: false, active_tcp: false })?
+    let first = try endpoint.recv(PATIENCE)
+    if move first is .Ok(.Candidate(candidate)) {
+        return Wire { endpoint: move endpoint, candidate: move candidate, has_path: false, faults: Faults {}, media: [] }
+    }
+    endpoint.close()
+    fail .NoCandidate
+}
+
+/// close_wire ends the agent.
+priv fn close_wire(move w: Wire) {
+    let Wire { endpoint, .. } = move w
+    endpoint.close()
+}
+
+/// has_go reports whether the tests can compile the other side.
+priv fn has_go() -> bool needs { std.sys.Process } {
+    let version = std.sys.command("go")
+    std.sys.arg(mut version, "version")
+    let output: Option<std.sys.Output> = try std.sys.Process.run(version)
+    output.is_some()
+}
+
+/// profile_number returns the number of a profile in the use_srtp extension.
+priv fn profile_number(profile: blood_crypto.SrtpProfile) -> u64 {
+    match profile {
+        .Aes128CmHmacSha1_80 => 1,
+        .Aes128CmHmacSha1_32 => 2,
+        .AeadAes128Gcm => 7,
+        .AeadAes256Gcm => 8,
+    }
+}
+
+/// spawn_pion starts the process in the opposite role.
+priv fn spawn_pion(role: dtls.Role, w: Wire, fingerprint: str, profile: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // Standard error stays visible, because the process explains its failures there.
+    let command = std.sys.command("go")
+    let other = if role == .Client { "server" } else { "client" }
+    let own = w.endpoint.credentials()
+    for argument in ["run", ".", "peer", other, "$profile", fingerprint.clone(), own.ufrag.clone(), own.password.clone(), w.candidate.text()] {
+        std.sys.arg(mut command, argument)
+    }
+    std.sys.in_dir(mut command, "interop/secure/pion")
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false })?
+}
+
+/// read_greeting returns the first line of the process, which may come in pieces.
+priv fn read_greeting(mut child: std.sys.IoChild) -> str fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while line.len() == 0 || line.view_of()[line.len() - 1] != 10 {
+        if child.read_stdout_within(mut line, PATIENCE)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(line.view_of()).trim()
+}
+
+/// loopback opens one UDP socket for ICE.
+priv fn loopback() -> std.sync.Mutex<ice_net.Ports> needs { std.sys.Net } fails { std.sys.IoError } {
+    ice_net.open(ice_net.PortsConfig { udp: [std.sys.SocketAddr.localhost(0)] })?
+}
+
+/// Topic is what a test does with a Pion process.
+@derive(Copy, Eq)
+priv enum Topic {
+    /// Media exchanges RTP and RTCP.
+    Media
+    /// Channels exchanges messages on every kind of channel.
+    Channels
+    /// Losses does it while packets get lost.
+    Losses
+    /// Stranger expects another certificate than the one of the process.
+    Stranger
+}
+
+/// meet_pion runs a conversation with a new Pion process.
+priv fn meet_pion(role: dtls.Role, profile: blood_crypto.SrtpProfile, topic: Topic)
+    needs { blood_crypto.Native, ice_net.Native, turn.PasswordHash, std.tasks.Tasks, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let ports = loopback()?
+    defer ice_net.close(move ports)
+    let done: Option<()> = scope {
+        let serving = fork { ice_net.serve(ports) }
+        let done: Option<()> = try converse(ports, role, profile, topic)
+        ice_net.stop(ports)
+        std.tasks.Task.join_ok(move serving)
+        done
+    }
+    assert done.is_some()
+}
+
+/// converse connects to a new process and runs the conversation.
+priv fn converse(ports: std.sync.Mutex<ice_net.Ports>, role: dtls.Role, profile: blood_crypto.SrtpProfile, topic: Topic)
+    needs { blood_crypto.Native, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { srtp.Error, datachannel.Error, PionError, ice_net.Error, ice.Error, dtls.Error, blood_crypto.CryptoError, std.sys.IoError, std.os.Errno } {
+    // The process needs the address and the fingerprint of this side.
+    let wire = open_wire(ports)?
+    defer close_wire(move wire)
+    let cert = blood_crypto.ecdsa_self_signed(1)?
+    let config = blood_crypto.DtlsConfig.new(cert.certificate_pem, cert.key_pem, [profile])?
+    defer blood_crypto.DtlsConfig.free(move config)
+    let own = dtls.Fingerprint.of_certificate(cert.certificate_pem)?
+    let child = spawn_pion(role, wire, own.to_value()["sha-256 ".len()..].clone(), profile_number(profile))?
+    defer std.sys.IoChild.abort(move child)
+
+    // Its first line has the credentials, the fingerprint and the address of the other side.
+    let greeting = read_greeting(mut child)?
+    let words = greeting.split(" ")
+    if words.len() < 4 { fail .NoCandidate }
+    let named = if topic != .Stranger { dtls.Fingerprint.parse("sha-256 ${words[2]}")? } else { own }
+    let candidate = ice.Candidate.parse(greeting[words[0].len() + words[1].len() + words[2].len() + 3..])?
+
+    // Backoff without a low ceiling could outlast the test when several packets in a row get lost. The process has the same one.
+    let stack = new_stack(config, role, named, sctp.Config { max_rto: sctp.SECOND }, std.sys.Random.bytes(sctp.SEED_SIZE)?)?
+    defer free_stack(move stack)
+    stack.transport.start()
+
+    // The DTLS server controls ICE here, so both roles of both protocols get their turn.
+    wire.endpoint.start(role == .Server, ice.Credentials { ufrag: words[0].clone(), password: words[1].clone() })?
+    wire.endpoint.add_remote(move candidate)?
+    match topic {
+        .Media => exchange_media(mut stack, mut wire, profile)?,
+        .Channels => talk(mut stack, mut wire, role)?,
+        .Losses => lose(mut stack, mut wire)?,
+        .Stranger => refuse(mut stack, mut wire)?,
+    }
+}
+
+/// run_until moves packets until the condition holds.
+priv fn run_until(mut s: Stack, mut w: Wire, done: (Stack, Wire) -> bool) needs { blood_crypto.Native, std.sys.Clock } fails { ice_net.Error, PionError } {
+    let start = std.sys.Clock.now()
+    loop {
+        send_due(mut s, mut w)?
+        if done(s, w) { return }
+        if std.sys.Clock.now() - start > PATIENCE { fail .TooSlow }
+        wait_wire(mut s, mut w, sctp.SECOND)
+    }
+}
+
+/// send_due sends what waits for the peer. Without a path it keeps the packets.
+priv fn send_due(mut s: Stack, mut w: Wire) needs { blood_crypto.Native, std.sys.Clock } fails { ice_net.Error } {
+    settle(mut s, std.sys.Clock.now())
+    if !w.has_path { return }
+    for packet in move std.mem.take(mut s.out) {
+        if s.secure == 0 || !drops(mut w.faults) { w.endpoint.send(move packet)? }
+    }
+}
+
+/// wait_wire sleeps until a packet comes, a timer runs out or the time is over, and handles what happened.
+priv fn wait_wire(mut s: Stack, mut w: Wire, longest: u64) needs { blood_crypto.Native, std.sys.Clock } {
+    // Take every event that is there after the first one.
+    let now = std.sys.Clock.now()
+    let timer = std.num.min(s.channels.next_deadline() ?? NEVER, s.transport.next_deadline(now) ?? NEVER)
+    let pause = std.num.min(timer.saturating_sub(now), longest)
+    while (try w.endpoint.recv(pause)) is .Ok(event) {
+        pause = 0
+        take_event(mut s, mut w, move event)
+    }
+
+    // Run the timers.
+    s.transport.tick()
+    s.channels.tick(std.sys.Clock.now())
+}
+
+/// take_event handles one event of ICE and tells media from DTLS by the first byte, as RFC 7983 describes.
+priv fn take_event(mut s: Stack, mut w: Wire, move event: ice_net.Event) needs { blood_crypto.Native, std.sys.Clock } {
+    match move event {
+        .Selected { .. } => w.has_path = true,
+        .Data(packet) => {
+            if packet.is_empty() || (s.secure > 0 && drops(mut w.faults)) { return }
+            if packet[0] >= 128 && packet[0] <= 191 { w.media.push(move packet) } else { s.transport.receive(packet) }
+            settle(mut s, std.sys.Clock.now())
+        }
+        _ => {}
+    }
+}

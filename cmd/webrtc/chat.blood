@@ -4,6 +4,12 @@ namespace webrtc_cli
 /// LONG_WAIT_NS bounds each blocking PeerConnection wait without periodic wakeups.
 priv const LONG_WAIT_NS: u64 = 3600_000_000_000
 
+/// MAX_QUEUED_LINES bounds the lines that wait for the session, so a fast input has to wait too.
+priv const MAX_QUEUED_LINES: u64 = 16
+
+/// MAX_QUEUED_EVENTS bounds the lines and peer events that wait to be shown or sent.
+priv const MAX_QUEUED_EVENTS: u64 = 64
+
 /// ChatOptions configures an interactive data-channel session.
 pub struct ChatOptions {
     /// is_offer creates an offer instead of answering a pasted offer.
@@ -30,7 +36,7 @@ priv enum ChatEvent {
     PeerClosed
 }
 
-/// forward_peer_events receives PeerConnection events from handoff and forwards them into inbox.
+/// forward_peer_events receives PeerConnection events from handoff and forwards them into inbox, or drops them once inbox is closed.
 priv fn forward_peer_events(
     handoff: std.sync.Channel<blood_webrtc.PeerConnection>, inbox: std.sync.Channel<ChatEvent>,
 ) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
@@ -40,14 +46,14 @@ priv fn forward_peer_events(
         loop {
             let received = try pc.recv(LONG_WAIT_NS)
             match received {
-                .Ok(event) => { let _ = sink.try_send(.Peer { event: event.clone() }) }
+                .Ok(event) => { let _ = sink.send(.Peer { event: event.clone() }) }
                 .Err(.Timeout) => {}
                 .Err(.Closed) => break,
             }
         }
         pc.free()
     }
-    let _ = sink.try_send(.PeerClosed)
+    let _ = sink.send(.PeerClosed)
     sink.release()
 }
 
@@ -56,11 +62,11 @@ priv fn forward_chat_lines(lines: std.sync.Channel<str>, inbox: std.sync.Channel
     let sink = inbox.sink()
     loop {
         match try lines.recv() {
-            .Ok(text) => { let _ = sink.try_send(.Line { text }) }
+            .Ok(text) => { if sink.send(.Line { text }).is_err() { break } }
             .Err(_) => break,
         }
     }
-    let _ = sink.try_send(.InputClosed)
+    let _ = sink.send(.InputClosed)
     sink.release()
 }
 
@@ -94,13 +100,13 @@ priv fn run_chat_session(
     defer pc.free()
 
     // Read stdin on one background task so signaling and chat share the same stream.
-    let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
     defer std.sync.Channel.release(move lines)
     scope {
         let reader = fork { read_lines(lines) }
-        let channel = try negotiate_chat(pc, lines, is_offer, label, timeout_ns)
-        let outcome: Result<(), blood_cli.ExitError> = match move channel {
-            .Ok(ch) => try pump_chat(pc, lines, ch),
+        let negotiated = try negotiate_chat(pc, lines, is_offer, label, timeout_ns)
+        let outcome: Result<(), blood_cli.ExitError> = match move negotiated {
+            .Ok(_) => try pump_chat(pc, lines),
             .Err(e) => {
                 pc.close()
                 std.sys.Stdio.eprintln("signaling failed; press Enter or Ctrl-D to exit")
@@ -118,28 +124,33 @@ priv fn run_chat_session(
 /// negotiate_chat performs gathered copy/paste SDP exchange as offerer or answerer.
 priv fn negotiate_chat(
     pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>, is_offer: bool, label: str, timeout_ns: u64,
-) -> Option<u64> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Offer mode creates the channel before gathering and waits for the pasted answer.
     if is_offer {
         let created = try pc.create_data_channel(datachannel.Options { label: label.clone() }, .None)
-        let ch = match move created {
-            .Ok(id) => id,
-            .Err(e) => { fail blood_cli.ExitError { message: "cannot create data channel: $e" } }
-        }
+        if created is .Err(e) { fail blood_cli.ExitError { message: "cannot create data channel: $e" } }
         let offer = (try pc.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
         if (try pc.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply local offer" } }
         let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
         std.sys.Stdio.eprintln("Copy this base64 offer to the remote peer, then paste the base64 answer:")
         write_out_line(encode_signal(full))?
-        let remote = (try read_signal_line(lines, timeout_ns, .Answer)).ok() ?? fail blood_cli.ExitError { message: "no valid answer received" }
+        let pasted = try read_signal_line(lines, timeout_ns, .Answer)
+        let remote = match move pasted {
+            .Ok(desc) => desc,
+            .Err(e) => { fail signal_failure(e, .Answer) }
+        }
         if (try pc.set_remote_description(remote)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote answer" } }
-        return .Some(ch)
+        return
     }
 
     // Answer mode reads the pasted browser offer and applies it.
     std.sys.Stdio.eprintln("Paste the remote base64 offer:")
-    let remote = (try read_signal_line(lines, timeout_ns, .Offer)).ok() ?? fail blood_cli.ExitError { message: "no valid offer received" }
+    let pasted = try read_signal_line(lines, timeout_ns, .Offer)
+    let remote = match move pasted {
+        .Ok(desc) => desc,
+        .Err(e) => { fail signal_failure(e, .Offer) }
+    }
     if (try pc.set_remote_description(remote)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote offer" } }
 
     // Create the answer, gather candidates, and print the encoded result.
@@ -148,15 +159,14 @@ priv fn negotiate_chat(
     let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
     std.sys.Stdio.eprintln("Copy this base64 answer to the remote peer:")
     write_out_line(encode_signal(full))?
-    .None
 }
 
 /// pump_chat prints inbound messages and sends stdin lines concurrently until EOF or disconnect.
-priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>, initial_channel: Option<u64>)
+priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Funnel PeerConnection events and stdin lines into one inbox so neither blocks the other.
-    let inbox: std.sync.Channel<ChatEvent> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<ChatEvent> = std.sync.Channel.new(MAX_QUEUED_EVENTS)
     defer std.sync.Channel.release(move inbox)
     let handoff: std.sync.Channel<blood_webrtc.PeerConnection> = std.sync.Channel.unbounded()
     defer handoff.close_drain { move leftover => leftover.free() }
@@ -164,7 +174,7 @@ priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>,
         .Ok(_) => {}
         .Err(.Full(leftover)) | .Err(.Closed(leftover)) => leftover.free(),
     }
-    let active_channel = initial_channel
+    let active_channel: Option<u64> = .None
     let input_open = true
     let peer_open = true
 
@@ -200,7 +210,8 @@ priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>,
             }
         }
 
-        // Trigger event_task exit and close lines so input_task and read_lines terminate.
+        // Closing the inbox frees tasks that wait for room. Then trigger event_task exit and close lines so the others terminate.
+        inbox.close()
         let _ = pc.graceful_close()
         std.tasks.Task.join_ok(move event_task)
         if input_open {

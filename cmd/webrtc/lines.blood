@@ -1,0 +1,81 @@
+/// LineBuffer splits standard input into lines without letting it fill the memory.
+namespace webrtc_cli
+
+/// MAX_LINE_BYTES bounds one line of input. A signal line with hundreds of candidates stays far below it.
+pub const MAX_LINE_BYTES: u64 = 1_048_576
+
+/// InputLine is one line of input without its line ending.
+@derive(Eq, Show)
+pub enum InputLine {
+    /// Text delivers the line.
+    Text { text: str }
+    /// TooLong reports a line over MAX_LINE_BYTES, whose content is lost.
+    TooLong
+}
+
+/// LineBuffer holds the input that has not become a line yet, which is at most MAX_LINE_BYTES and one read.
+pub struct LineBuffer {
+    /// data holds the unread bytes.
+    priv data: std.bytes.Bytes
+    /// scanned counts the bytes that are known to have no line ending.
+    priv scanned: u64 = 0
+    /// is_skipping reports that the rest of an oversized line is still to come.
+    priv is_skipping: bool = false
+    /// is_finished reports that the input ended.
+    priv is_finished: bool = false
+}
+
+/// new returns an empty buffer.
+pub fn LineBuffer.new() -> LineBuffer { LineBuffer { data: std.bytes.Bytes.new() } }
+
+/// is_finished reports that the input ended, so next returns only what is left.
+pub fn LineBuffer.is_finished(b: LineBuffer) -> bool { b.is_finished }
+
+/// fill reads once from standard input, which may block. An error counts as the end.
+pub fn LineBuffer.fill(mut b: LineBuffer) needs { std.sys.Stdio } {
+    let count: Option<u64> = try std.sys.Stdio.read_in(mut b.data)
+    if (count ?? 0) == 0 { b.is_finished = true }
+}
+
+/// next returns the next line, or none until more input arrives. At the end the last line needs no line ending.
+pub fn LineBuffer.next(mut b: LineBuffer) -> Option<InputLine> {
+    loop {
+        // Look only at bytes that are new.
+        let ending = b.data.view_of()[b.scanned..].find_index { byte => byte == 10 }
+        if ending is .Some(offset) {
+            let end = b.scanned + offset
+            let is_long = end > MAX_LINE_BYTES
+            let text = if is_long || b.is_skipping { "" } else { take_text(b.data.view_of()[..end]) }
+            b.data.consume(end + 1)
+            b.scanned = 0
+            if b.is_skipping {
+                b.is_skipping = false
+                continue
+            }
+            return .Some(if is_long { .TooLong } else { .Text { text: move text } })
+        }
+
+        // An oversized line is reported once, and its bytes go at once.
+        b.scanned = b.data.len()
+        if b.is_skipping || b.scanned > MAX_LINE_BYTES {
+            let is_new = !b.is_skipping
+            b.is_skipping = true
+            b.data.clear()
+            b.scanned = 0
+            return if is_new { .Some(.TooLong) } else { .None }
+        }
+
+        // The end of the input ends the last line.
+        if !b.is_finished || b.scanned == 0 { return .None }
+        let last = take_text(b.data.view_of())
+        b.data.clear()
+        b.scanned = 0
+        return .Some(.Text { text: move last })
+    }
+}
+
+/// take_text copies a line without a carriage return at its end.
+priv fn take_text(line: [u8]) -> str {
+    let end = if !line.is_empty() && line[line.len() - 1] == 13 { line.len() - 1 } else { line.len() }
+    std.text.from_utf8_lossy(line[..end])
+}

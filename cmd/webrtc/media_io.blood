@@ -170,7 +170,10 @@ pub fn create_output_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { b
 
 /// run_play_from_disk offers an IVF video track over copy/paste SDP and streams paced frames.
 pub fn run_play_from_disk(path: str, fps_override: u64, stun_urls: [str], loopback: bool, timeout_ns: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    needs {
+        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
+    }
     fails { blood_cli.ExitError } {
     // Open the IVF file once and close it via defer on every exit path.
     let fd = open_input_file(path)?
@@ -197,7 +200,7 @@ pub fn run_play_from_disk(path: str, fps_override: u64, stun_urls: [str], loopba
 priv fn play_session(
     api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd,
     header: media.ivfreader.FileHeader, mut stream: IvfStream, ivf_codec: media.ivfwriter.Codec, fps_override: u64, timeout_ns: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Create the sender PeerConnection and attach the outgoing video track.
     let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()
@@ -214,7 +217,11 @@ priv fn play_session(
     write_out_line(encode_signal(full))?
 
     // Read the receiver answer directly so stdin never keeps the process alive after playback.
-    let answer = (try read_signal_stdin(.Answer)).ok() ?? fail blood_cli.ExitError { message: "no valid answer received" }
+    let pasted = try read_signal_stdin(timeout_ns, .Answer)
+    let answer = match move pasted {
+        .Ok(desc) => desc,
+        .Err(e) => { fail signal_failure(e, .Answer) }
+    }
     if (try pc.set_remote_description(answer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote answer" } }
     wait_connected(pc, timeout_ns)?
     let sent = send_ivf_frames(pc, tx, info, fd, header, mut stream, fps_override)?
@@ -275,7 +282,10 @@ pub fn send_ivf_frames(
 
 /// run_save_to_disk answers an offered video track and writes received IVF frames without overwriting existing files.
 pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopback: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    needs {
+        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
+    }
     fails { blood_cli.ExitError } {
     // Create the output file once and borrow its descriptor so defer closes it on every exit path.
     let fd = create_output_file(path)?
@@ -298,7 +308,7 @@ pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopb
 /// save_session answers a pasted sender offer and writes received IVF frames to fd.
 priv fn save_session(
     api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd, options: SaveOptions,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+) -> u64 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Create the receiver PeerConnection and configure the intended video transceiver.
     let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()
@@ -309,7 +319,11 @@ priv fn save_session(
 
     // Read and apply the sender offer directly so stdin never keeps the process alive.
     std.sys.Stdio.eprintln("Paste the sender base64 offer:")
-    let offer = (try read_signal_stdin(.Offer)).ok() ?? fail blood_cli.ExitError { message: "no valid offer received" }
+    let pasted = try read_signal_stdin(options.timeout_ns, .Offer)
+    let offer = match move pasted {
+        .Ok(desc) => desc,
+        .Err(e) => { fail signal_failure(e, .Offer) }
+    }
     if (try pc.set_remote_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote offer" } }
 
     // Create, gather, and print the encoded answer, then record only the intended video track.

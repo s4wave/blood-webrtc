@@ -1,0 +1,160 @@
+/// Tests for bounded input, signaling deadlines and early chat lines.
+namespace webrtc_cli
+
+/// SilentPoll stands for a terminal where nobody types: every wait ends without an event.
+priv layer SilentPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 0 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+    fn batch_capacity() -> u64 { 1 }
+}
+
+/// ReadyPoll stands for a pipe that always has input.
+priv layer ReadyPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 1 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+    fn batch_capacity() -> u64 { 1 }
+}
+
+/// QuietHost runs real sessions whose standard input and output the test controls.
+priv layer QuietHost = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemEnv, std.sys.Random.Live,
+    std.sys.Stdio.Capture, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash,
+}
+
+/// SHORT_WAIT_NS is a timeout that a test can wait for.
+priv const SHORT_WAIT_NS: u64 = 100_000_000
+
+/// oversized_line returns a line that is one byte too long, with its line ending.
+priv fn oversized_line() -> Vec<u8> {
+    let line: Vec<u8> = Vec.filled(MAX_LINE_BYTES + 1, 65)
+    line.push(10)
+    line
+}
+
+/// short_save_options returns options for a session that gives up at once.
+priv fn short_save_options() -> SaveOptions {
+    SaveOptions { codec: .Vp8, width: 64, height: 48, fps: 30, max_frames: 0, idle_ns: SHORT_WAIT_NS, timeout_ns: SHORT_WAIT_NS }
+}
+
+/// queued_lines returns the lines that read_lines sends for the captured input.
+priv fn queued_lines() -> Vec<str> needs { std.sys.Stdio } {
+    let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
+    defer std.sync.Channel.release(move lines)
+    read_lines(lines)
+    let found: Vec<str> = []
+    while lines.try_recv() is .Ok(line) { found.push(line) }
+    found
+}
+
+test "the last line of the input needs no line ending" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("one\r\n\ntwo\nthree")
+        assert queued_lines() == ["one", "", "two", "three"]
+        std.sys.Stdio.Capture.feed_text("four\n")
+        assert queued_lines() == ["four"]
+    }
+}
+
+test "an oversized line is dropped and the next one still arrives" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(oversized_line())
+        std.sys.Stdio.Capture.feed_text("next")
+        assert queued_lines() == ["next"]
+        assert std.sys.Stdio.Capture.stderr_text()? == "ignored a line over 1048576 bytes\n"
+    }
+}
+
+test "an endless line does not fill the memory" {
+    let input = LineBuffer.new()
+    let chunk: Vec<u8> = Vec.filled(65_536, 65)
+    let reports: u64 = 0
+    for _ in 0..64u64 {
+        input.data.push_bytes(chunk)
+        while input.next() is .Some(line) {
+            assert line == .TooLong
+            reports += 1
+        }
+        assert input.data.len() <= MAX_LINE_BYTES
+    }
+    assert reports == 1
+    input.data.push_str("rest\nnext\n")
+    assert input.next() == .Some(.Text { text: "next" }) && input.next() is .None
+}
+
+test "a line of exactly the limit is accepted" {
+    let input = LineBuffer.new()
+    let line: Vec<u8> = Vec.filled(MAX_LINE_BYTES, 65)
+    input.data.push_bytes(line)
+    assert input.next() is .None
+    input.data.push_str("\n")
+    let length: u64 = 0
+    if input.next() is .Some(.Text(text)) { length = text.len() }
+    assert length == MAX_LINE_BYTES
+}
+
+test "a piped signal needs no line ending and an oversized one is refused" {
+    let offer = jsep.SessionDescription { kind: .Offer, sdp: "v=0\r\ns=-\r\n" }
+    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Stdio.Capture } {
+        // The channel of data-channel and the direct reader both accept the end of the input as the end of the line.
+        std.sys.Stdio.Capture.feed_text(encode_signal(offer))
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
+        defer std.sync.Channel.release(move lines)
+        read_lines(lines)
+        assert read_signal_line(lines, SHORT_WAIT_NS, .Offer)?.sdp == offer.sdp
+    }
+    provide { std.sys.Clock.Live, ReadyPoll, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(encode_signal(offer))
+        assert read_signal_stdin(SHORT_WAIT_NS, .Offer)?.sdp == offer.sdp
+        assert (try read_signal_stdin(SHORT_WAIT_NS, .Offer)) is .Err(.UnexpectedEnd)
+        std.sys.Stdio.Capture.feed(oversized_line())
+        assert (try read_signal_stdin(10_000_000_000, .Offer)) is .Err(.TooLong)
+    }
+}
+
+test "play-from-disk and save-to-disk give up when no description arrives in time" {
+    provide { QuietHost, SilentPoll } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-timeout")?
+        defer dir.close_quiet()
+        let input = std.path.join(dir.path(), "in.ivf")
+        std.sys.Fs.write(input, make_vp8_ivf(1))?
+        let started = std.sys.Clock.now()
+        let played = try run_play_from_disk(input, 0, [], true, SHORT_WAIT_NS)
+        assert played.err().map { move e => e.message } == .Some("no valid answer received: timed out waiting for it")
+
+        let output = std.path.join(dir.path(), "out.ivf")
+        let saved = try run_save_to_disk(output, short_save_options(), [], true)
+        assert saved.err().map { move e => e.message } == .Some("no valid offer received: timed out waiting for it")
+        assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+test "a line typed before the data channel opens says so" {
+    provide { QuietHost } {
+        let api = make_api(true)?
+        defer blood_webrtc.close(move api)
+        let pc = (try blood_webrtc.new_peer_connection(api, blood_webrtc.Configuration {})).ok() ?? fail blood_cli.ExitError { message: "pc" }
+        defer pc.free()
+        let created = try pc.create_data_channel(datachannel.Options { label: "chat" }, .None)
+        assert created.is_ok()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
+        defer std.sync.Channel.release(move lines)
+        assert lines.send("early").is_ok()
+        lines.close()
+        scope {
+            let serving = fork { blood_webrtc.serve(api) }
+            let outcome = try pump_chat(pc, lines)
+            blood_webrtc.stop(api)
+            std.tasks.Task.join_ok(move serving)
+            outcome?
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "data channel is not open yet\n"
+    }
+}

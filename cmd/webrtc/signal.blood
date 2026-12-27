@@ -4,6 +4,9 @@ namespace webrtc_cli
 /// JSON_OPTIONS escapes JSON strings with standard settings.
 priv const JSON_OPTIONS: std.json.PutStrOptions = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
 
+/// STDIN_FD is the descriptor of standard input.
+priv const STDIN_FD: i32 = 0
+
 /// SignalError reports why a signaling line or gathering wait failed.
 @derive(Eq, Show)
 pub enum SignalError {
@@ -17,6 +20,10 @@ pub enum SignalError {
     MissingField { name: str }
     /// UnexpectedEnd reports that stdin ended before a description arrived.
     UnexpectedEnd
+    /// TooLong reports a line over MAX_LINE_BYTES.
+    TooLong
+    /// InputUnavailable reports that the system cannot wait for stdin.
+    InputUnavailable
     /// TimedOut reports that ICE gathering or signaling did not finish before the deadline.
     TimedOut
     /// WebRtc reports a failure from blood_webrtc.
@@ -82,23 +89,18 @@ pub fn gather_local_description(pc: blood_webrtc.PeerConnection, timeout_ns: u64
     pc.local_description() ?? fail .WebRtc { detail: "local description is missing" }
 }
 
-/// read_lines reads lines from standard input and sends them to lines until EOF or channel close.
+/// read_lines reads lines from standard input and sends them to lines until EOF or channel close. It waits while lines is full.
 pub fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
-    let text = std.bytes.Bytes.new()
+    let input = LineBuffer.new()
     let open = true
-    while open {
+    while open && !input.is_finished() {
         // Stop as soon as the consumer closes the channel after a peer disconnect.
-        let .Ok(count) = try std.sys.Stdio.read_in(mut text) else { break }
-        if count == 0 { break }
-        while (text.view_of().find_index { byte => byte == 10 }) is .Some(end) {
-            let line_end = if end > 0 && text.view_of()[end - 1] == 13 { end - 1 } else { end }
-            if (try text.to_str_range(0, line_end)) is .Ok(line) {
-                if move lines.try_send(line) is .Err(.Closed(_)) {
-                    open = false
-                    break
-                }
+        input.fill()
+        while open && input.next() is .Some(line) {
+            match move line {
+                .Text(text) => open = lines.send(move text).is_ok(),
+                .TooLong => std.sys.Stdio.eprintln("ignored a line over $MAX_LINE_BYTES bytes"),
             }
-            text.consume(end + 1)
         }
     }
     lines.close()
@@ -113,52 +115,75 @@ pub fn read_signal_line(lines: std.sync.Channel<str>, timeout_ns: u64, expected:
         let now = std.sys.Clock.now()
         if now >= deadline { fail .TimedOut }
         match lines.recv_timeout(deadline - now) {
-            .Ok(line) => {
-                if line.trim().is_empty() { continue }
-                match try decode_signal(line) {
-                    .Ok(desc) if desc.kind == expected => return desc,
-                    .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
-                    .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
-                }
-            }
+            .Ok(line) => { if accept_signal(line, expected) is .Some(desc) { return desc } }
             .Err(.Timeout) => { fail .TimedOut }
             .Err(.Closed) => { fail .UnexpectedEnd }
         }
     }
 }
 
-/// read_signal_stdin reads directly from stdin until one line decodes as the expected SDP type.
-pub fn read_signal_stdin(expected: jsep.SdpType) -> jsep.SessionDescription
-    needs { std.sys.Stdio } fails { SignalError } {
-    // Avoid a background reader so play-from-disk and save-to-disk exit when stdin stays open.
-    let buf = std.bytes.Bytes.new()
-    loop {
-        while (buf.view_of().find_index { byte => byte == 10 }) is .Some(end) {
-            let line_end = if end > 0 && buf.view_of()[end - 1] == 13 { end - 1 } else { end }
-            let parsed = try buf.to_str_range(0, line_end)
-            buf.consume(end + 1)
-            if parsed is .Ok(line) {
-                if line.trim().is_empty() { continue }
-                match try decode_signal(line) {
-                    .Ok(desc) if desc.kind == expected => return desc,
-                    .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
-                    .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
-                }
-            }
-        }
-        let .Ok(count) = try std.sys.Stdio.read_in(mut buf) else { fail .UnexpectedEnd }
-        if count == 0 {
-            if !buf.view_of().is_empty() {
-                if (try buf.to_str()) is .Ok(last) {
-                    if !last.trim().is_empty() {
-                        let desc = decode_signal(last)?
-                        if desc.kind == expected { return desc }
-                    }
-                }
-            }
-            fail .UnexpectedEnd
-        }
+/// accept_signal returns the description in a line, or tells the user why the line does not have the expected one.
+priv fn accept_signal(line: str, expected: jsep.SdpType) -> Option<jsep.SessionDescription> needs { std.sys.Stdio } {
+    if line.trim().is_empty() { return .None }
+    match try decode_signal(line) {
+        .Ok(desc) if desc.kind == expected => return .Some(desc),
+        .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
+        .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
     }
+    .None
+}
+
+/// read_signal_stdin reads directly from stdin until one line decodes as the expected SDP type or the time is over.
+///
+/// It needs no background reader, so play-from-disk and save-to-disk can exit while stdin stays open.
+pub fn read_signal_stdin(timeout_ns: u64, expected: jsep.SdpType) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { SignalError } {
+    // A regular file cannot be watched, but reading it never blocks either.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let poller = (try std.sys.Poll.open()).ok() ?? fail .InputUnavailable
+    let watch = try std.sys.Poll.register(mut poller, STDIN_FD, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let result = try read_signal_until(mut poller, watch.is_ok(), deadline, expected)
+    if (try std.sys.Poll.close(mut poller)).is_err() { std.sys.Stdio.eprintln("cannot stop watching standard input") }
+    result?
+}
+
+/// read_signal_until does the work of read_signal_stdin with an open poller.
+priv fn read_signal_until(mut poller: std.sys.Poller, is_watched: bool, deadline: u64, expected: jsep.SdpType) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { SignalError } {
+    let input = LineBuffer.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        // Use up what has arrived before waiting for more.
+        while input.next() is .Some(line) {
+            match move line {
+                .Text(text) => { if accept_signal(text, expected) is .Some(desc) { return desc } }
+                .TooLong => { fail .TooLong }
+            }
+        }
+        if input.is_finished() { fail .UnexpectedEnd }
+
+        // A read starts only when it cannot block.
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        if is_watched {
+            ready.clear()
+            let count = (try std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))).ok() ?? fail .InputUnavailable
+            if count == 0 { continue }
+        }
+        input.fill()
+    }
+}
+
+/// signal_failure explains to the user why no description of the expected type arrived.
+pub fn signal_failure(e: SignalError, expected: jsep.SdpType) -> blood_cli.ExitError {
+    let reason = match e {
+        .TimedOut => "timed out waiting for it",
+        .UnexpectedEnd => "standard input ended",
+        .TooLong => "a line is over $MAX_LINE_BYTES bytes",
+        .InputUnavailable => "standard input cannot be read",
+        _ => "$e",
+    }
+    blood_cli.ExitError { message: "no valid ${expected.as_str()} received: $reason" }
 }
 
 /// write_out_line writes one line to standard output.

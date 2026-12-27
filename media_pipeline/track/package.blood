@@ -2,9 +2,9 @@
 Package {
     name: "media_pipeline.track"
     deps: [
-        Dep { name: "fmtp", source: .Path { path: "../../fmtp" } }
-        Dep { name: "media_engine", source: .Path { path: "../../media_engine" } }
-        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
+        Dep { name: "fmtp" }
+        Dep { name: "media_engine" }
+        Dep { name: "rtp" }
     ]
     caps: []
 }

@@ -2,7 +2,7 @@
 Package {
     name: "datachannel"
     deps: [
-        Dep { name: "sctp", source: .Path { path: "../sctp" } }
+        Dep { name: "sctp" }
     ]
     caps: []
 }

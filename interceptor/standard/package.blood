@@ -2,13 +2,13 @@
 Package {
     name: "interceptor.standard"
     deps: [
-        Dep { name: "interceptor", source: .Path { path: ".." } }
-        Dep { name: "interceptor.nack", source: .Path { path: "../nack" } }
-        Dep { name: "interceptor.report", source: .Path { path: "../report" } }
-        Dep { name: "interceptor.stats", source: .Path { path: "../stats" } }
-        Dep { name: "interceptor.twcc", source: .Path { path: "../twcc" } }
-        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
-        Dep { name: "rtcp", source: .Path { path: "../../rtcp" } }
+        Dep { name: "interceptor" }
+        Dep { name: "interceptor.nack" }
+        Dep { name: "interceptor.report" }
+        Dep { name: "interceptor.stats" }
+        Dep { name: "interceptor.twcc" }
+        Dep { name: "rtp" }
+        Dep { name: "rtcp" }
     ]
     caps: []
 }

@@ -2,7 +2,7 @@
 Package {
     name: "stats"
     deps: [
-        Dep { name: "interceptor.stats", source: .Path { path: "../interceptor/stats" } }
+        Dep { name: "interceptor.stats" }
     ]
     caps: []
 }

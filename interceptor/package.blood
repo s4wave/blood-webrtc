@@ -2,8 +2,8 @@
 Package {
     name: "interceptor"
     deps: [
-        Dep { name: "rtp", source: .Path { path: "../rtp" } }
-        Dep { name: "rtcp", source: .Path { path: "../rtcp" } }
+        Dep { name: "rtp" }
+        Dep { name: "rtcp" }
     ]
     caps: []
 }

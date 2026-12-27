@@ -2,10 +2,10 @@
 Package {
     name: "media_engine"
     deps: [
-        Dep { name: "fmtp", source: .Path { path: "../fmtp" } }
-        Dep { name: "interceptor", source: .Path { path: "../interceptor" } }
-        Dep { name: "rtp", source: .Path { path: "../rtp" } }
-        Dep { name: "sdp", source: .Path { path: "../sdp" } }
+        Dep { name: "fmtp" }
+        Dep { name: "interceptor" }
+        Dep { name: "rtp" }
+        Dep { name: "sdp" }
     ]
     caps: []
 }

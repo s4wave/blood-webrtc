@@ -1,0 +1,84 @@
+/// Units are the packets of the H.265 bitstream.
+namespace media.h265reader
+
+/// KIND_IDR_W_RADL is the type of a slice of a picture where decoding can start, which leading pictures may follow.
+pub const KIND_IDR_W_RADL: u8 = 19
+
+/// KIND_IDR_N_LP is the type of a slice of a picture where decoding can start without leading pictures.
+pub const KIND_IDR_N_LP: u8 = 20
+
+/// KIND_VPS is the type of a video parameter set.
+pub const KIND_VPS: u8 = 32
+
+/// KIND_SPS is the type of a sequence parameter set.
+pub const KIND_SPS: u8 = 33
+
+/// KIND_PPS is the type of a picture parameter set.
+pub const KIND_PPS: u8 = 34
+
+/// KIND_PREFIX_SEI is the type of supplemental enhancement information in front of a picture.
+pub const KIND_PREFIX_SEI: u8 = 39
+
+/// KIND_SUFFIX_SEI is the type of supplemental enhancement information behind a picture.
+pub const KIND_SUFFIX_SEI: u8 = 40
+
+/// Unit is one unit with the fields of its two-byte header.
+@derive(Eq, Show)
+pub struct Unit {
+    /// is_corrupt reports that a transport marked the unit as damaged.
+    pub is_corrupt: bool
+    /// kind is the type of the unit.
+    pub kind: u8
+    /// layer is the identifier of the layer.
+    pub layer: u8
+    /// temporal is the identifier of the temporal layer plus one.
+    pub temporal: u8
+    /// data is the whole unit without a start code.
+    pub data: Vec<u8>
+}
+
+/// unit_from_data reads the header of a unit, and reads a missing second byte as zero.
+priv fn unit_from_data(move data: Vec<u8>) -> Unit {
+    let first = data[0]
+    let second: u8 = if data.len() > 1 { data[1] } else { 0 }
+    Unit {
+        is_corrupt: first & 0x80 != 0,
+        kind: (first >> 1) & 63,
+        layer: ((first & 1) << 5) | (second >> 3),
+        temporal: second & 7,
+        data: move data,
+    }
+}
+
+/// kind_name returns the name of a unit type with its number.
+pub fn kind_name(kind: u8) -> str {
+    let name: view str = match kind {
+        0 => "TrailN",
+        1 => "TrailR",
+        2 => "TsaN",
+        3 => "TsaR",
+        4 => "StsaN",
+        5 => "StsaR",
+        6 => "RadlN",
+        7 => "RadlR",
+        8 => "RaslN",
+        9 => "RaslR",
+        16 => "BlaWLp",
+        17 => "BlaWRadl",
+        18 => "BlaNLp",
+        KIND_IDR_W_RADL => "IdrWRadl",
+        KIND_IDR_N_LP => "IdrNLp",
+        21 => "CraNut",
+        KIND_VPS => "VPS",
+        KIND_SPS => "SPS",
+        KIND_PPS => "PPS",
+        35 => "AUD",
+        36 => "EOS",
+        37 => "EOB",
+        38 => "FD",
+        KIND_PREFIX_SEI => "PrefixSEI",
+        KIND_SUFFIX_SEI => "SuffixSEI",
+        _ => if kind >= 41 && kind <= 47 { "Reserved" } else if kind >= 48 && kind <= 63 { "Unspecified" } else { "Unknown" },
+    }
+    "$name($kind)"
+}

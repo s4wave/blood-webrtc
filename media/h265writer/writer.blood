@@ -1,0 +1,58 @@
+/// Writer turns the RTP packets of an H.265 stream into a byte stream with start codes.
+namespace media.h265writer
+
+/// AGGREGATE_KIND is the type of a payload that holds several units.
+priv const AGGREGATE_KIND: u8 = 48
+
+/// FRAGMENT_KIND is the type of a payload that holds a fragment.
+priv const FRAGMENT_KIND: u8 = 49
+
+/// Writer drops packets until the first parameter set or key frame and joins fragments after it.
+pub struct Writer {
+    /// depacketizer rebuilds the units.
+    priv depacketizer: rtp.codecs.H265Depacketizer
+    /// has_key_frame reports that the output has started.
+    priv has_key_frame: bool
+}
+
+/// new returns a writer that waits for a parameter set or key frame.
+pub fn Writer.new() -> Writer {
+    Writer { depacketizer: rtp.codecs.H265Depacketizer.new(.AnnexB), has_key_frame: false }
+}
+
+/// push reads the next packet in sequence order and returns the bytes to append to the output, which may be none.
+/// After a failure, such as a lost fragment, the writer accepts the next packet.
+pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
+    if packet.payload.is_empty() { return [] }
+    w.has_key_frame = w.has_key_frame || starts_key_frame(packet.payload)
+    if !w.has_key_frame { return [] }
+    w.depacketizer.push(packet.payload)?
+}
+
+/// starts_key_frame reports whether a payload holds a parameter set or a part of a key frame.
+priv fn starts_key_frame(payload: [u8]) -> bool {
+    // A fragment names its unit in the third byte, which has no corruption bit.
+    if payload.len() < 2 { return false }
+    let kind = (payload[0] >> 1) & 63
+    if kind == FRAGMENT_KIND { return payload.len() > 2 && is_key_kind(payload[2] & 63) }
+    if kind != AGGREGATE_KIND { return is_key_kind(kind) }
+
+    // Each unit of an aggregate follows its length.
+    let at: u64 = 2
+    while at + 2 < payload.len() {
+        let end = at + 2 + std.bytes.load_u16_be(payload, at).to_u64()
+        if end > payload.len() { return false }
+        if end > at + 2 && is_key_kind((payload[at + 2] >> 1) & 63) { return true }
+        at = end
+    }
+    false
+}
+
+/// is_key_kind reports whether decoding can start at a unit of this type.
+priv fn is_key_kind(kind: u8) -> bool {
+    match kind {
+        media.h265reader.KIND_VPS | media.h265reader.KIND_SPS | media.h265reader.KIND_PPS => true,
+        media.h265reader.KIND_IDR_W_RADL | media.h265reader.KIND_IDR_N_LP => true,
+        _ => false,
+    }
+}

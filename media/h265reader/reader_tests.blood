@@ -1,0 +1,34 @@
+namespace media.h265reader
+
+/// read_units returns the units of a whole stream.
+priv fn read_units(stream: [u8], options: Options) -> Vec<Unit> fails { media.Error } {
+    let r = Reader.new(options)
+    r.push(stream)
+    r.finish()
+    let units: Vec<Unit> = []
+    while r.next()? is .Some(unit) { units.push(unit.clone()) }
+    units
+}
+
+test "the header of a unit holds its fields" {
+    let units = read_units([0, 0, 0, 1, 0xc1, 0x0a, 7, 0, 0, 1, 0x26, 1], Options {})?
+    assert units.len() == 2
+    assert units[0] == Unit { is_corrupt: true, kind: KIND_VPS, layer: 33, temporal: 2, data: [0xc1, 0x0a, 7] }
+    assert units[1] == Unit { is_corrupt: false, kind: KIND_IDR_W_RADL, layer: 0, temporal: 1, data: [0x26, 1] }
+}
+
+test "supplemental information is left out unless it is asked for" {
+    let stream: Vec<u8> = [0, 0, 1, 0x4e, 1, 5, 0, 0, 1, 0x02, 1, 5, 0, 0, 1, 0x50, 1, 5]
+    assert read_units(stream, Options {})?.map { unit => unit.kind } == [1]
+    assert read_units(stream, Options { include_sei: true })?.map { unit => unit.kind } == [KIND_PREFIX_SEI, 1, KIND_SUFFIX_SEI]
+}
+
+test "a unit of one byte has zeros in its second byte" {
+    let units = read_units([0, 0, 1, 0x42], Options {})?
+    assert units == [Unit { is_corrupt: false, kind: KIND_SPS, layer: 0, temporal: 0, data: [0x42] }]
+}
+
+test "unit types have names" {
+    assert kind_name(KIND_VPS) == "VPS(32)" && kind_name(0) == "TrailN(0)" && kind_name(43) == "Reserved(43)"
+    assert kind_name(50) == "Unspecified(50)" && kind_name(12) == "Unknown(12)" && kind_name(64) == "Unknown(64)"
+}

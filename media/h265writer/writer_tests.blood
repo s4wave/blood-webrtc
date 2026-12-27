@@ -1,0 +1,53 @@
+namespace media.h265writer
+
+/// packet returns a packet with the payload.
+priv fn packet(payload: [u8]) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: 1, timestamp: 2, ssrc: 3 }, payload: payload.to_vec() }
+}
+
+test "the output starts at a parameter set" {
+    let w = Writer.new()
+    assert w.push(packet([]))?.is_empty()
+    assert w.push(packet([0x02, 1, 0xaf, 6]))?.is_empty()
+    assert w.push(packet([0x40, 1, 0x0c, 1]))? == [0, 0, 0, 1, 0x40, 1, 0x0c, 1]
+    assert w.push(packet([0x02, 1, 0xaf, 6]))? == [0, 0, 0, 1, 0x02, 1, 0xaf, 6]
+}
+
+test "parameter sets and key frames start the output in every form" {
+    let key_frames: Vec<Vec<u8>> = [
+        [0x40, 1, 0x0c, 1], [0x42, 1, 1, 1], [0x44, 1, 0xc1, 0x73], [0x26, 1, 0xaf, 6], [0x28, 1, 0xaf, 6], [0x62, 1, 0x93, 5],
+        [0x60, 1, 0, 4, 0x40, 1, 0x0c, 1], [0x60, 1, 0, 4, 0x02, 1, 0xaf, 6, 0, 4, 0x42, 1, 1, 1],
+    ]
+    for payload in key_frames { assert starts_key_frame(payload) }
+    let others: Vec<Vec<u8>> = [
+        [], [0x40], [0x02, 1, 0xaf, 6], [0x62, 1], [0x62, 1, 0x81], [0x60, 1], [0x60, 1, 0], [0x60, 1, 0, 4, 0x02, 1, 0xaf, 6],
+        [0x60, 1, 0, 9, 0x40, 1],
+    ]
+    for payload in others { assert !starts_key_frame(payload) }
+}
+
+test "a stream returns through packets, the writer and the reader" {
+    // The slice is larger than a packet.
+    let stream = std.bytes.Bytes.new()
+    for unit in [[0x40u8, 1, 0x0c, 1], [0x42, 1, 1, 1], [0x44, 1, 0xc1, 0x73], [0x26, 1, 0xaf, 6]] {
+        stream.push_bytes([0, 0, 0, 1])
+        stream.push_bytes(unit)
+    }
+    for i in 0..500u64 { stream.push_byte((i % 250).to_u8() + 2) }
+    for max_size in [20u64, 100, 1200] {
+        let p = rtp.Packetizer.new(96, 1, 65530, 0)
+        let w = Writer.new()
+        let file: Vec<u8> = []
+        let payloader = rtp.codecs.H265Payloader.new()
+        let packets = p.packetize(payloader.split(stream.view_of(), max_size), 3000)
+        for x in packets { file.push_bytes(w.push(x)?) }
+        assert file == stream.view_of()
+
+        // The reader finds the same units.
+        let r = media.h265reader.Reader.new(media.h265reader.Options {})
+        r.push(file)
+        r.finish()
+        for kind in [32u8, 33, 34, 19] { assert r.next()?.map { move unit => unit.kind } == .Some(kind) }
+        assert r.next()?.is_none()
+    }
+}

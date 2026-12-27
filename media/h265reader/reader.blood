@@ -1,0 +1,42 @@
+/// Reader splits an H.265 byte stream into units.
+namespace media.h265reader
+
+/// Options selects the units that a reader returns.
+@derive(Copy)
+pub struct Options {
+    /// include_sei also returns supplemental enhancement information.
+    pub include_sei: bool = false
+}
+
+/// Reader owns the part of the stream that it has not returned.
+pub struct Reader {
+    /// scanner finds the units.
+    priv scanner: media.UnitScanner
+    /// options selects the returned units.
+    priv options: Options
+}
+
+/// new returns a reader at the start of a stream.
+pub fn Reader.new(options: Options) -> Reader {
+    Reader { scanner: media.UnitScanner.new(), options }
+}
+
+/// push appends the next chunk of the stream.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    r.scanner.push(chunk)
+}
+
+/// finish states that the stream has ended, which completes its last unit.
+pub fn Reader.finish(mut r: Reader) {
+    r.scanner.finish()
+}
+
+/// next returns the next unit, or none until more of the stream arrives.
+pub fn Reader.next(mut r: Reader) -> Option<Unit> fails { media.Error } {
+    loop {
+        let .Some(data) = r.scanner.next()? else { return .None }
+        let unit = unit_from_data(move data)
+        let is_sei = unit.kind == KIND_PREFIX_SEI || unit.kind == KIND_SUFFIX_SEI
+        if r.options.include_sei || !is_sei { return .Some(unit) }
+    }
+}

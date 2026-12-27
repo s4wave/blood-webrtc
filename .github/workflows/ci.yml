@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: '0.0.25'
+  BLOOD_SHA256_LINUX_X86_64: '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
+
+jobs:
+  ci:
+    name: Blood & Pion Interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            libsodium23 \
+            libssl-dev \
+            pkg-config
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/ice/go.mod
+          cache-dependency-path: interop/**/go.sum
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          install_dir="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+          mkdir -p "${install_dir}"
+          curl -fsSL --retry 3 --retry-delay 2 "${url}" -o "${RUNNER_TEMP}/${archive}"
+          echo "${BLOOD_SHA256_LINUX_X86_64}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${install_dir}"
+          rm -f "${RUNNER_TEMP}/${archive}"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Fetch dependencies and warm Go interop helpers
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/blood"
+          chmod 700 "$HOME/.cache/blood"
+          blood pkg fetch
+          go version
+          for mod in interop/ice interop/media/pion interop/peer/pion interop/secure/pion; do
+            (cd "$mod" && go mod download)
+          done
+          (cd interop/peer/pion && go build -o /dev/null .)
+          (cd interop/secure/pion && go build -o /dev/null .)
+
+      - name: Typecheck
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Run Blood unit and Pion interop tests
+        run: |
+          set -euo pipefail
+          command -v go >/dev/null
+          log="${RUNNER_TEMP}/blood-test.log"
+          blood test | tee "${log}"
+          grep -Eq 'skipped=0([^0-9]|$)' "${log}" || {
+            echo "::error::blood test skipped one or more tests (Pion interop must not be skipped)"
+            exit 1
+          }
+
+      - name: Run Pion ICE interop tests
+        working-directory: interop/ice
+        run: go test -v -timeout 5m ./...
+
+      - name: Run Pion media interop tests
+        working-directory: interop/media/pion
+        run: go test -v -timeout 5m ./...
+
+      - name: Build and smoke-test webrtc CLI
+        run: |
+          set -euo pipefail
+          blood build cmd/webrtc -o webrtc
+          ./webrtc peer-to-peer --messages 5

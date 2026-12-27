@@ -30,6 +30,40 @@ pub struct Config {
     pub max_rto: u64 = 60_000_000_000
     /// heartbeat is the time between checks of an idle peer.
     pub heartbeat: u64 = 30_000_000_000
+    /// enable_zero_checksum negotiates RFC 9653 zero CRC32c checksums over DTLS when true.
+    pub enable_zero_checksum: bool = false
+    /// max_receive_buffer_size overrides receive_window when non-zero.
+    pub max_receive_buffer_size: u64 = 0
+    /// max_message_size overrides max_receive and max_send when non-zero.
+    pub max_message_size: u64 = 0
+    /// rto_initial overrides initial_rto when non-zero.
+    pub rto_initial: u64 = 0
+    /// rto_min overrides min_rto when non-zero.
+    pub rto_min: u64 = 0
+    /// rto_max overrides max_rto when non-zero.
+    pub rto_max: u64 = 0
+    /// min_cwnd sets the minimum congestion window in bytes, or 0 for the RFC 9260 default (1 MTU).
+    pub min_cwnd: u64 = 0
+    /// fast_rtx_wnd sets the congestion window floor during fast recovery in bytes, or 0 for the RFC 9260 default (4 MTUs).
+    pub fast_rtx_wnd: u64 = 0
+    /// cwnd_ca_step sets the congestion avoidance growth step in bytes, or 0 for the RFC 9260 default (1 MTU).
+    pub cwnd_ca_step: u64 = 0
+}
+
+/// normalize_config applies Pion-compatible alias overrides to the effective limit fields.
+priv fn normalize_config(mut config: Config) {
+    // Apply buffer and message size overrides when non-zero.
+    if config.max_receive_buffer_size > 0 { config.receive_window = config.max_receive_buffer_size }
+    if config.max_message_size > 0 {
+        config.max_receive = config.max_message_size
+        config.max_send = config.max_message_size
+    }
+
+    // Apply RTO overrides and ensure max_rto is at least min_rto.
+    if config.rto_initial > 0 { config.initial_rto = config.rto_initial }
+    if config.rto_min > 0 { config.min_rto = config.rto_min }
+    if config.rto_max > 0 { config.max_rto = config.rto_max }
+    if config.max_rto < config.min_rto { config.max_rto = config.min_rto }
 }
 
 /// Reliability says how long the association tries to deliver a message.

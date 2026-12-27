@@ -76,6 +76,8 @@ pub struct Association {
     priv forwards: bool
     /// resets reports that the peer can reset streams.
     priv resets: bool
+    /// peer_zero_checksum reports that the peer announced RFC 9653 DTLS zero-checksum support.
+    priv peer_zero_checksum: bool
     /// control_at is the time to repeat an opening or closing packet.
     priv control_at: u64
     /// control_tries counts its repetitions.
@@ -102,13 +104,15 @@ pub struct Association {
 
 /// new returns an idle association, whose seed must come from a secure random source and serve only once.
 pub fn Association.new(move config: Config, seed: [u8]) -> Association requires seed.len() >= SEED_SIZE && config.max_packet >= 256 {
-    // A tag of zero is not allowed.
+    // Normalize alias overrides and ensure a non-zero verification tag.
+    normalize_config(mut config)
     let tsn = std.bytes.load_u32_be(seed, 4)
     let outbound = new_outbound(config, tsn)
     Association {
         config: move config, phase: .Idle, tag: std.num.max(std.bytes.load_u32_be(seed, 0), 1), cookie: seed[8..SEED_SIZE].to_vec(),
-        peer_tag: 0, peer_cookie: [], peer_streams: MAX_STREAMS, forwards: true, resets: true, control_at: NEVER, control_tries: 0,
-        heartbeat_at: NEVER, heartbeat_waits: false, errors: 0, outbound: move outbound, inbound: new_inbound(0), reconfig: new_reconfig(tsn), effects: [],
+        peer_tag: 0, peer_cookie: [], peer_streams: MAX_STREAMS, forwards: true, resets: true, peer_zero_checksum: false, control_at: NEVER,
+        control_tries: 0, heartbeat_at: NEVER, heartbeat_waits: false, errors: 0, outbound: move outbound, inbound: new_inbound(0),
+        reconfig: new_reconfig(tsn), effects: [],
     }
 }
 
@@ -117,6 +121,12 @@ pub fn Association.take_effects(mut a: Association) -> Vec<Effect> { std.mem.tak
 
 /// is_connected reports whether both sides can exchange messages.
 pub fn Association.is_connected(a: Association) -> bool { a.phase == .Connected }
+
+/// zero_checksum_enabled reports whether both peers negotiated RFC 9653 zero checksums.
+pub fn Association.zero_checksum_enabled(a: Association) -> bool { a.config.enable_zero_checksum && a.peer_zero_checksum }
+
+/// config returns the normalized configuration of the association.
+pub fn Association.config(a: Association) -> Config { a.config.clone() }
 
 /// buffered returns the bytes of a stream that the peer has not acknowledged, including those not sent yet.
 pub fn Association.buffered(a: Association, stream: u16) -> u64 {
@@ -211,7 +221,7 @@ pub fn Association.tick(mut a: Association, now: u64) {
 /// receive takes one packet from the peer and ignores it when it is damaged or belongs to another association.
 pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
     // Check the header.
-    if a.phase == .Ended || packet.len() < HEADER_SIZE + 4 || !has_checksum(packet) { return }
+    if a.phase == .Ended || packet.len() < HEADER_SIZE + 4 || !has_valid_checksum(packet, a.config.enable_zero_checksum) { return }
     if std.bytes.load_u16_be(packet, 2) != a.config.port { return }
     let first = packet[HEADER_SIZE]
     let tag = std.bytes.load_u32_be(packet, 4)
@@ -305,7 +315,8 @@ priv fn send_chunk(mut a: Association, kind: u8, flags: u8, value: [u8]) {
 
 /// transmit completes a packet and gives it to the host.
 priv fn transmit(mut a: Association, move packet: Vec<u8>) {
-    seal_packet(mut packet)
+    let is_init = packet.len() > HEADER_SIZE && packet[HEADER_SIZE] == INIT
+    if !a.zero_checksum_enabled() || is_init { seal_packet(mut packet) }
     a.bytes_sent += packet.len()
     a.effects.push(.Transmit { packet: move packet })
 }

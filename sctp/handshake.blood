@@ -49,6 +49,7 @@ priv fn store_peer(mut a: Association, init: PeerInit) {
     a.peer_streams = init.inbound
     a.forwards = init.forwards
     a.resets = init.resets
+    a.peer_zero_checksum = init.zero_checksum
     a.outbound.peer_window = init.window.to_u64()
     a.inbound = new_inbound(init.tsn)
     a.reconfig.expected = init.tsn

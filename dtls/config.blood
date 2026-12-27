@@ -1,0 +1,105 @@
+/// Config configures DTLS cipher suites and handshake behavior.
+namespace dtls
+
+/// CipherSuite names a DTLS 1.2 cipher suite.
+@derive(Copy, Eq, Show)
+pub enum CipherSuite {
+    /// TlsEcdheEcdsaWithAes128GcmSha256 is TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xc02b).
+    TlsEcdheEcdsaWithAes128GcmSha256
+    /// TlsEcdheEcdsaWithAes256GcmSha384 is TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 (0xc02c).
+    TlsEcdheEcdsaWithAes256GcmSha384
+    /// TlsEcdheEcdsaWithChacha20Poly1305Sha256 is TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 (0xcca9).
+    TlsEcdheEcdsaWithChacha20Poly1305Sha256
+    /// TlsEcdheRsaWithAes128GcmSha256 is TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xc02f).
+    TlsEcdheRsaWithAes128GcmSha256
+    /// TlsEcdheRsaWithAes256GcmSha384 is TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (0xc030).
+    TlsEcdheRsaWithAes256GcmSha384
+    /// TlsEcdheRsaWithChacha20Poly1305Sha256 is TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (0xcca8).
+    TlsEcdheRsaWithChacha20Poly1305Sha256
+}
+
+/// id returns the IANA TLS cipher suite identifier.
+pub fn CipherSuite.id(suite: CipherSuite) -> u16 {
+    match suite {
+        .TlsEcdheEcdsaWithAes128GcmSha256 => 0xc02b
+        .TlsEcdheEcdsaWithAes256GcmSha384 => 0xc02c
+        .TlsEcdheEcdsaWithChacha20Poly1305Sha256 => 0xcca9
+        .TlsEcdheRsaWithAes128GcmSha256 => 0xc02f
+        .TlsEcdheRsaWithAes256GcmSha384 => 0xc030
+        .TlsEcdheRsaWithChacha20Poly1305Sha256 => 0xcca8
+    }
+}
+
+/// from_id returns the cipher suite for an IANA identifier, or none when unsupported.
+pub fn CipherSuite.from_id(id: u16) -> Option<CipherSuite> {
+    match id {
+        0xc02b => .Some(.TlsEcdheEcdsaWithAes128GcmSha256)
+        0xc02c => .Some(.TlsEcdheEcdsaWithAes256GcmSha384)
+        0xcca9 => .Some(.TlsEcdheEcdsaWithChacha20Poly1305Sha256)
+        0xc02f => .Some(.TlsEcdheRsaWithAes128GcmSha256)
+        0xc030 => .Some(.TlsEcdheRsaWithAes256GcmSha384)
+        0xcca8 => .Some(.TlsEcdheRsaWithChacha20Poly1305Sha256)
+        _ => .None
+    }
+}
+
+/// openssl_name returns the OpenSSL cipher list name for the suite.
+pub fn CipherSuite.openssl_name(suite: CipherSuite) -> str {
+    match suite {
+        .TlsEcdheEcdsaWithAes128GcmSha256 => "ECDHE-ECDSA-AES128-GCM-SHA256"
+        .TlsEcdheEcdsaWithAes256GcmSha384 => "ECDHE-ECDSA-AES256-GCM-SHA384"
+        .TlsEcdheEcdsaWithChacha20Poly1305Sha256 => "ECDHE-ECDSA-CHACHA20-POLY1305"
+        .TlsEcdheRsaWithAes128GcmSha256 => "ECDHE-RSA-AES128-GCM-SHA256"
+        .TlsEcdheRsaWithAes256GcmSha384 => "ECDHE-RSA-AES256-GCM-SHA384"
+        .TlsEcdheRsaWithChacha20Poly1305Sha256 => "ECDHE-RSA-CHACHA20-POLY1305"
+    }
+}
+
+/// default_cipher_suites returns the standard DTLS 1.2 suites with AES-GCM preferred.
+pub fn default_cipher_suites() -> Vec<CipherSuite> {
+    [
+        .TlsEcdheEcdsaWithAes128GcmSha256,
+        .TlsEcdheEcdsaWithAes256GcmSha384,
+        .TlsEcdheEcdsaWithChacha20Poly1305Sha256,
+        .TlsEcdheRsaWithAes128GcmSha256,
+        .TlsEcdheRsaWithAes256GcmSha384,
+        .TlsEcdheRsaWithChacha20Poly1305Sha256,
+    ]
+}
+
+/// prefer_chacha20_cipher_suites returns DTLS 1.2 suites with ChaCha20-Poly1305 first for CPUs without AES hardware.
+pub fn prefer_chacha20_cipher_suites() -> Vec<CipherSuite> {
+    [
+        .TlsEcdheEcdsaWithChacha20Poly1305Sha256,
+        .TlsEcdheRsaWithChacha20Poly1305Sha256,
+        .TlsEcdheEcdsaWithAes128GcmSha256,
+        .TlsEcdheEcdsaWithAes256GcmSha384,
+        .TlsEcdheRsaWithAes128GcmSha256,
+        .TlsEcdheRsaWithAes256GcmSha384,
+    ]
+}
+
+/// openssl_cipher_list formats a list of cipher suites as an OpenSSL colon-separated cipher string.
+pub fn openssl_cipher_list(suites: [CipherSuite]) -> str {
+    let names: Vec<str> = []
+    for suite in suites { names.push(suite.openssl_name()) }
+    std.text.join(names, ":")
+}
+
+/// Config holds cipher-suite preferences and handshake tuning options for a DTLS transport.
+///
+/// Transport enforces insecure_skip_verify directly. Cipher suite ordering, native retransmission timers,
+/// and native DTLS replay windows are carried here for forwarding once blood_crypto exposes C FFI setters.
+@derive(Eq, Show)
+pub struct Config {
+    /// cipher_suites lists preferred DTLS 1.2 cipher suites in priority order, or empty for the backend default.
+    pub cipher_suites: Vec<CipherSuite> = []
+    /// retransmission_interval is the initial handshake retransmission interval in nanoseconds, or 0 for the default.
+    pub retransmission_interval: u64 = 0
+    /// flight_interval is the pacing interval between handshake flights in nanoseconds, or 0 for the default.
+    pub flight_interval: u64 = 0
+    /// insecure_skip_verify disables signaled certificate fingerprint verification when true.
+    pub insecure_skip_verify: bool = false
+    /// replay_protection_window is the DTLS record anti-replay window size, or 0 for the backend default.
+    pub replay_protection_window: u64 = 0
+}

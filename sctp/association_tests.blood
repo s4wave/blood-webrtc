@@ -314,3 +314,89 @@ test "the receive window holds against a sender that ignores it" {
     run(mut l, l.now + SECOND)
     assert l.b.closed == [.ProtocolViolation] && l.a.closed == [.PeerAborted { cause: CAUSE_VIOLATION }]
 }
+
+test "RFC 9653 zero checksum negotiates and emits zero checksums after INIT" {
+    let l = link_with(Config { enable_zero_checksum: true }, Config { enable_zero_checksum: true })
+    l.a.side.connect(l.now)
+    let init_packets = file(mut l.a)
+    assert init_packets.len() == 1 && init_packets[0][HEADER_SIZE] == INIT
+    assert std.bytes.load_u32_le(init_packets[0], 8) != 0 && has_checksum(init_packets[0])
+
+    // Deliver INIT to b; b's INIT_ACK already uses a zero checksum because a announced support.
+    l.b.side.receive(init_packets[0], l.now)
+    let init_ack_packets = file(mut l.b)
+    assert init_ack_packets.len() == 1 && init_ack_packets[0][HEADER_SIZE] == INIT_ACK
+    assert std.bytes.load_u32_le(init_ack_packets[0], 8) == 0
+
+    // Finish the handshake and verify data packets also carry zero checksums.
+    l.a.side.receive(init_ack_packets[0], l.now)
+    run(mut l, l.now + SECOND)
+    assert l.a.side.is_connected() && l.b.side.is_connected()
+    assert l.a.side.zero_checksum_enabled() && l.b.side.zero_checksum_enabled()
+    l.a.side.send(1, 51, body(7, 500), SendOptions {}, l.now)?
+    let data_packets = file(mut l.a)
+    assert !data_packets.is_empty() && std.bytes.load_u32_le(data_packets[0], 8) == 0
+    for packet in data_packets { l.b.side.receive(packet, l.now) }
+    run(mut l, l.now + SECOND)
+    assert l.b.received == [Received { stream: 1, ppid: 51, data: body(7, 500) }]
+}
+
+test "zero checksum falls back to CRC32c when only one peer enables it" {
+    let l = link_with(Config { enable_zero_checksum: true }, Config { enable_zero_checksum: false })
+    connect_a(mut l)
+    assert !l.a.side.zero_checksum_enabled() && !l.b.side.zero_checksum_enabled()
+
+    // Data packets carry valid non-zero CRC32c checksums.
+    l.a.side.send(1, 51, body(3, 200), SendOptions {}, l.now)?
+    let packets = file(mut l.a)
+    assert !packets.is_empty() && has_checksum(packets[0])
+
+    // A forged zero-checksum packet is ignored by the peer that did not enable zero checksum.
+    let forged = packets[0].clone()
+    forged.put_u32_le(8, 0)
+    l.b.side.receive(forged, l.now)
+    assert file(mut l.b).is_empty() && l.b.received.is_empty()
+
+    // The valid packet still delivers.
+    for packet in packets { l.b.side.receive(packet, l.now) }
+    run(mut l, l.now + SECOND)
+    assert l.b.received == [Received { stream: 1, ppid: 51, data: body(3, 200) }]
+
+    // Even with zero checksum enabled, a zero-checksum INIT is rejected.
+    let fresh = link_with(Config { enable_zero_checksum: true }, Config { enable_zero_checksum: true })
+    fresh.a.side.connect(fresh.now)
+    let init_pkts = file(mut fresh.a)
+    init_pkts[0].put_u32_le(8, 0)
+    fresh.b.side.receive(init_pkts[0], fresh.now)
+    assert file(mut fresh.b).is_empty()
+}
+
+test "congestion control and RTO tuning knobs configure the association" {
+    let cfg = Config {
+        max_receive_buffer_size: 524288,
+        max_message_size: 4096,
+        rto_initial: 500 * MS,
+        rto_min: 200 * MS,
+        rto_max: 5 * SECOND,
+        min_cwnd: 2320,
+        fast_rtx_wnd: 6960,
+        cwnd_ca_step: 2320,
+    }
+    let l = link_with(cfg.clone(), cfg)
+    let norm = l.a.side.config()
+    assert norm.receive_window == 524288 && norm.max_receive == 4096 && norm.max_send == 4096
+    assert norm.initial_rto == 500 * MS && norm.min_rto == 200 * MS && norm.max_rto == 5 * SECOND
+    assert l.a.side.outbound.rto == 500 * MS && l.a.side.outbound.min_cwnd == 2320
+    assert l.a.side.outbound.fast_rtx_wnd == 6960 && l.a.side.outbound.cwnd_ca_step == 2320
+
+    // max_message_size enforces send limits.
+    connect_a(mut l)
+    assert (try l.a.side.send(1, 51, body(1, 4097), SendOptions {}, l.now)).err() == .Some(.TooLong)
+    l.a.side.send(1, 51, body(1, 4096), SendOptions {}, l.now)?
+    run(mut l, l.now + SECOND)
+    assert l.b.received.len() == 1 && l.b.received[0].data.len() == 4096
+
+    // Timeout shrinks window to min_cwnd instead of 1 MTU.
+    expire_outbound(mut l.a.side, l.now)
+    assert l.a.side.outbound.window == 2320 && l.a.side.outbound.threshold >= 6960
+}

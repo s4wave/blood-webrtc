@@ -13,6 +13,18 @@ priv const RTCP_ENCRYPTED: u32 = 0x8000_0000
 /// RTCP_TAG_SIZE is the size of the HMAC code of RTCP, which RFC 5764 section 4.1.2 keeps at 80 bits.
 priv const RTCP_TAG_SIZE: u64 = 10
 
+/// EXT_ONE_BYTE_ID is the RFC 8285 one-byte header extension profile identifier.
+priv const EXT_ONE_BYTE_ID: u16 = 0xbede
+
+/// EXT_TWO_BYTE_ID is the RFC 8285 two-byte header extension profile identifier.
+priv const EXT_TWO_BYTE_ID: u16 = 0x1000
+
+/// CRYPTEX_ONE_BYTE_ID is the RFC 9335 encrypted one-byte header extension profile identifier.
+pub const CRYPTEX_ONE_BYTE_ID: u16 = 0xc0de
+
+/// CRYPTEX_TWO_BYTE_ID is the RFC 9335 encrypted two-byte header extension profile identifier.
+pub const CRYPTEX_TWO_BYTE_ID: u16 = 0xc2de
+
 /// rtp_tag_size returns the size of the code behind an RTP packet.
 priv fn rtp_tag_size(profile: blood_crypto.SrtpProfile) -> u64 {
     match profile {
@@ -63,6 +75,124 @@ priv fn open_rtp(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, ind
     packet.truncate(size)
     apply_stream(keys, header.ssrc, index, mut packet[header.size..size])?
     packet
+}
+
+/// seal_rtp_cryptex encrypts CSRCs, RFC 8285 header extensions, and payload per RFC 9335.
+priv fn seal_rtp_cryptex(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Determine the wire extension header and plaintext layout for cryptex.
+    let wire_ext: Vec<u8> = []
+    let ext_offset = header.ext_offset
+    let payload_after_ext: u64 = ext_offset
+    if header.has_ext {
+        let wire_id = if header.ext_profile == EXT_ONE_BYTE_ID {
+            CRYPTEX_ONE_BYTE_ID
+        } else if header.ext_profile == EXT_TWO_BYTE_ID {
+            CRYPTEX_TWO_BYTE_ID
+        } else {
+            return seal_rtp(keys, move packet, header, index)?
+        }
+        wire_ext.push_u16_be(wire_id)
+        wire_ext.push_bytes(packet[ext_offset + 2..ext_offset + 4])
+        payload_after_ext = ext_offset + 4
+    } else if header.size > FIXED_HEADER_SIZE {
+        packet[0] = packet[0] | 0x10
+        wire_ext.push_u16_be(CRYPTEX_ONE_BYTE_ID)
+        wire_ext.push_u16_be(0)
+    } else {
+        return seal_rtp(keys, move packet, header, index)?
+    }
+
+    // Assemble the encrypted region: CSRC list || extension payload || RTP payload.
+    let csrc_len = ext_offset - FIXED_HEADER_SIZE
+    let plain: Vec<u8> = Vec.with_capacity_u8(csrc_len + (packet.len() - payload_after_ext))
+    plain.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
+    plain.push_bytes(packet[payload_after_ext..])
+
+    // Encrypt with AEAD or AES-CM and reassemble in wire order.
+    if is_aead(keys.profile) {
+        let aad: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4)
+        aad.push_bytes(packet[..FIXED_HEADER_SIZE])
+        aad.push_bytes(wire_ext)
+        let sealed = seal(keys, header.ssrc, index, aad, plain)?
+        let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + sealed.len())
+        out.push_bytes(packet[..FIXED_HEADER_SIZE])
+        out.push_bytes(sealed[..csrc_len])
+        out.push_bytes(wire_ext)
+        out.push_bytes(sealed[csrc_len..])
+        return out
+    }
+
+    // Apply AES-CM keystream to CSRCs + extension payload + RTP payload and reassemble in wire order.
+    apply_stream(keys, header.ssrc, index, mut plain[..])?
+    let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + plain.len() + rtp_tag_size(keys.profile) + 4)
+    out.push_bytes(packet[..FIXED_HEADER_SIZE])
+    out.push_bytes(plain[..csrc_len])
+    out.push_bytes(wire_ext)
+    out.push_bytes(plain[csrc_len..])
+
+    // Authenticate the wire packet with the rollover count and append the truncated tag.
+    let size = out.len()
+    out.push_u32_be((index >> 16).to_u32())
+    let code = authenticate(keys, out)?
+    out.truncate(size)
+    out.push_bytes(code[..rtp_tag_size(keys.profile)])
+    out
+}
+
+/// open_rtp_cryptex authenticates and decrypts an RFC 9335 cryptex RTP packet, or delegates to open_rtp.
+priv fn open_rtp_cryptex(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Only packets carrying a cryptex extension profile ID use the cryptex layout.
+    if !header.has_ext || (header.ext_profile != CRYPTEX_ONE_BYTE_ID && header.ext_profile != CRYPTEX_TWO_BYTE_ID) {
+        return open_rtp(keys, move packet, header, index)?
+    }
+    let tag_size = rtp_tag_size(keys.profile)
+    if packet.len() < header.size + tag_size { fail .UnexpectedEnd }
+    let restored_id = if header.ext_profile == CRYPTEX_ONE_BYTE_ID { EXT_ONE_BYTE_ID } else { EXT_TWO_BYTE_ID }
+    let ext_offset = header.ext_offset
+    let csrc_len = ext_offset - FIXED_HEADER_SIZE
+
+    // Build the restored 4-byte extension header with the original RFC 8285 profile ID.
+    let restored_ext: Vec<u8> = []
+    restored_ext.push_u16_be(restored_id)
+    restored_ext.push_bytes(packet[ext_offset + 2..ext_offset + 4])
+
+    // Authenticate and decrypt for AEAD profiles.
+    if is_aead(keys.profile) {
+        let aad: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4)
+        aad.push_bytes(packet[..FIXED_HEADER_SIZE])
+        aad.push_bytes(packet[ext_offset..ext_offset + 4])
+        let sealed: Vec<u8> = Vec.with_capacity_u8(csrc_len + (packet.len() - ext_offset - 4))
+        sealed.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
+        sealed.push_bytes(packet[ext_offset + 4..])
+        let plain = open(keys, header.ssrc, index, aad, sealed)?
+        let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + plain.len())
+        out.push_bytes(packet[..FIXED_HEADER_SIZE])
+        out.push_bytes(plain[..csrc_len])
+        out.push_bytes(restored_ext)
+        out.push_bytes(plain[csrc_len..])
+        return out
+    }
+
+    // Verify HMAC-SHA1 over the wire packet and rollover count.
+    let size = packet.len() - tag_size
+    let tag = packet[size..].to_vec()
+    packet.truncate(size)
+    packet.push_u32_be((index >> 16).to_u32())
+    if !blood_crypto.constant_time_eq(tag, authenticate(keys, packet)?[..tag_size]) { fail .Refused }
+
+    // Decrypt CSRCs, extension payload, and RTP payload with AES-CM.
+    let cipher: Vec<u8> = Vec.with_capacity_u8(csrc_len + (size - ext_offset - 4))
+    cipher.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
+    cipher.push_bytes(packet[ext_offset + 4..size])
+    apply_stream(keys, header.ssrc, index, mut cipher[..])?
+
+    // Reassemble the plaintext packet in wire order.
+    let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + cipher.len())
+    out.push_bytes(packet[..FIXED_HEADER_SIZE])
+    out.push_bytes(cipher[..csrc_len])
+    out.push_bytes(restored_ext)
+    out.push_bytes(cipher[csrc_len..])
+    out
 }
 
 /// seal_rtcp encrypts a compound behind its first header and appends the index and the code.

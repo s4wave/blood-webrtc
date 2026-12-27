@@ -203,3 +203,19 @@ test "every number of a side can be used once" {
     assert (try l.a.side.send(5, false, [1], l.now)).err() == .Some(.UnknownChannel)
     assert (try l.a.side.send(0, false, Vec.filled(65537, 1u8), l.now)).err() == .Some(.TooLong)
 }
+
+test "data channels negotiate zero checksum and exchange messages" {
+    let cfg = sctp.Config { enable_zero_checksum: true }
+    let a = Channels.new(cfg.clone(), .Client, Vec.filled(sctp.SEED_SIZE, 1u8))
+    let b = Channels.new(cfg, .Server, Vec.filled(sctp.SEED_SIZE, 2u8))
+    let l = Link { a: Host { side: move a }, b: Host { side: move b }, now: 5 * sctp.SECOND, flights: std.BTreeMap.new() }
+    l.a.side.connect(l.now)
+    run_for(mut l, sctp.SECOND)
+    assert l.a.side.is_connected() && l.b.side.is_connected()
+    assert l.a.side.zero_checksum_enabled() && l.b.side.zero_checksum_enabled()
+    let id = l.a.side.open(Options { label: "zero" }, l.now)?
+    l.a.side.send(id, true, text("hello-zero"), l.now)?
+    run_for(mut l, sctp.SECOND)
+    assert l.b.opened.len() == 1 && l.b.opened[0].1.label == "zero"
+    assert l.b.received == [Received { id, text: true, data: text("hello-zero") }]
+}

@@ -225,3 +225,84 @@ test "the datagram limit has bounds" {
         }
     }
 }
+
+test "cipher suites round-trip IANA IDs and format ChaCha20 preference" {
+    let defaults = default_cipher_suites()
+    let chacha = prefer_chacha20_cipher_suites()
+    assert defaults.len() == 6 && chacha.len() == 6
+    assert chacha[0] == .TlsEcdheEcdsaWithChacha20Poly1305Sha256
+    assert chacha[1] == .TlsEcdheRsaWithChacha20Poly1305Sha256
+    for suite in defaults {
+        assert CipherSuite.from_id(suite.id()) == .Some(suite)
+        assert !suite.openssl_name().is_empty()
+    }
+    assert CipherSuite.from_id(0x0000).is_none()
+    let list = openssl_cipher_list(chacha[..2])
+    assert list == "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+}
+
+test "peer certificate DER, version and options are exposed after verified handshake" {
+    provide { blood_crypto.Native } {
+        let client_cert = blood_crypto.ecdsa_self_signed(1)?
+        let server_cert = blood_crypto.ecdsa_self_signed(1)?
+        let client_cfg = config(client_cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move client_cfg)
+        let server_cfg = config(server_cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move server_cfg)
+        let options = Config {
+            cipher_suites: prefer_chacha20_cipher_suites(),
+            retransmission_interval: 100_000_000,
+            flight_interval: 50_000_000,
+            insecure_skip_verify: false,
+            replay_protection_window: 128,
+        }
+        let expected_server = Fingerprint.of_certificate(server_cert.certificate_pem)?
+        let expected_client = Fingerprint.of_certificate(client_cert.certificate_pem)?
+        let client = Transport.new_with_config(client_cfg, options.clone(), .Client, [expected_server.clone()], MTU)?
+        defer Transport.free(move client)
+        let server = Transport.new(server_cfg, .Server, [expected_client.clone()], MTU)?
+        defer Transport.free(move server)
+
+        // Neither certificate nor version is exposed before verification.
+        assert client.peer_certificate_der().is_none() && client.remote_certificates().is_empty()
+        assert client.version() == 0 && client.config() == options
+
+        let c = Outcome {}
+        let s = Outcome {}
+        server.start()
+        client.start()
+        pump(mut client, mut server, mut c, mut s)
+        assert c.connected == 1 && s.connected == 1 && client.version() == 0xfefd
+
+        let .Some(server_der) = client.peer_certificate_der() else { assert false; return }
+        let .Some(client_der) = server.peer_certificate_der() else { assert false; return }
+        assert !server_der.is_empty() && !client_der.is_empty()
+        assert client.remote_certificates() == [server_der.clone()]
+        assert blood_crypto.sha256(server_der)? == expected_server.digest
+        assert blood_crypto.sha256(client_der)? == expected_client.digest
+    }
+}
+
+test "insecure_skip_verify allows connecting without matching fingerprint" {
+    provide { blood_crypto.Native } {
+        let client_cert = blood_crypto.ecdsa_self_signed(1)?
+        let server_cert = blood_crypto.ecdsa_self_signed(1)?
+        let client_cfg = config(client_cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move client_cfg)
+        let server_cfg = config(server_cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move server_cfg)
+        let client = Transport.new_with_config(client_cfg, Config { insecure_skip_verify: true }, .Client, [], MTU)?
+        defer Transport.free(move client)
+        let server = Transport.new_with_config(server_cfg, Config { insecure_skip_verify: true }, .Server, [], MTU)?
+        defer Transport.free(move server)
+        let c = Outcome {}
+        let s = Outcome {}
+        server.start()
+        client.start()
+        pump(mut client, mut server, mut c, mut s)
+        assert c.connected == 1 && s.connected == 1 && client.peer_certificate_der().is_some()
+        client.send([42u8])?
+        pump(mut client, mut server, mut c, mut s)
+        assert s.messages == [[42u8]]
+    }
+}

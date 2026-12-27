@@ -288,3 +288,90 @@ test "an exhausted key is refused" {
         assert (try s.protect_rtcp(rtcp_packet())).err() == .Some(.KeyExhausted)
     }
 }
+
+test "configurable replay window sizes accept recent packets and reject older ones" {
+    provide { blood_crypto.Native } {
+        for window_size in [64u64, 100, 2048] {
+            let (key, salt) = master(.AeadAes128Gcm)
+            let s = Sender.new(.AeadAes128Gcm, key, salt)?
+            let cfg = Config { srtp_replay_protection_window: window_size, srtcp_replay_protection_window: window_size }
+            let r = Receiver.new_with_config(.AeadAes128Gcm, key, salt, cfg)?
+            assert r.config() == cfg
+
+            // Send an older packet, an in-window packet, and a newer packet ahead by window_size.
+            let old_pkt = s.protect_rtp(rtp_packet(10))?
+            let edge_pkt = s.protect_rtp(rtp_packet(11))?
+            let high_pkt = s.protect_rtp(rtp_packet((10 + window_size).to_u16()))?
+            assert r.open_rtp(move high_pkt)? == rtp_packet((10 + window_size).to_u16())
+            assert (try r.open_rtp(move old_pkt)).err() == .Some(.Replayed)
+            assert r.open_rtp(edge_pkt.clone())? == rtp_packet(11)
+            assert (try r.open_rtp(move edge_pkt)).err() == .Some(.Replayed)
+        }
+    }
+}
+
+test "replay protection can be disabled independently for SRTP and SRTCP" {
+    provide { blood_crypto.Native } {
+        let (key, salt) = master(.AeadAes128Gcm)
+        let s = Sender.new(.AeadAes128Gcm, key, salt)?
+        let rtp = s.protect_rtp(rtp_packet(42))?
+        let rtcp = s.protect_rtcp(rtcp_packet())?
+
+        // Disable SRTP replay protection only.
+        let r_rtp = Receiver.new_with_config(.AeadAes128Gcm, key, salt, Config { disable_srtp_replay_protection: true })?
+        assert r_rtp.open_rtp(rtp.clone())? == rtp_packet(42)
+        assert r_rtp.open_rtp(rtp.clone())? == rtp_packet(42)
+        assert r_rtp.open_rtcp(rtcp.clone())? == rtcp_packet()
+        assert (try r_rtp.open_rtcp(rtcp.clone())).err() == .Some(.Replayed)
+
+        // Disable SRTCP replay protection only; tampered packets are still refused.
+        let r_rtcp = Receiver.new_with_config(.AeadAes128Gcm, key, salt, Config { disable_srtcp_replay_protection: true })?
+        assert r_rtcp.open_rtcp(rtcp.clone())? == rtcp_packet()
+        assert r_rtcp.open_rtcp(rtcp.clone())? == rtcp_packet()
+        assert r_rtcp.open_rtp(rtp.clone())? == rtp_packet(42)
+        assert (try r_rtcp.open_rtp(rtp.clone())).err() == .Some(.Replayed)
+        let bad = rtcp.clone()
+        bad[bad.len() - 6] = bad[bad.len() - 6] ^ 1
+        assert (try r_rtcp.open_rtcp(move bad)).err() == .Some(.Refused)
+    }
+}
+
+/// two_byte_ext_packet returns an RTP packet with a CSRC, an RFC 8285 two-byte extension, and a payload.
+priv fn two_byte_ext_packet(sequence: u16) -> Vec<u8> {
+    let packet: Vec<u8> = [0x91, 0xe0]
+    packet.push_u16_be(sequence)
+    packet.push_bytes([0u8, 0, 0, 9, 0xca, 0xfe, 0xba, 0xbe, 0x11, 0x22, 0x33, 0x44, 0x10, 0x00, 0, 1, 0x01, 0x02, 0xaa, 0xbb])
+    packet.push_str("cryptex")
+    packet
+}
+
+test "RFC 9335 cryptex encrypts header extensions and CSRCs across all profiles" {
+    provide { blood_crypto.Native } {
+        let cfg = Config { cryptex: true }
+        for profile in all_profiles() {
+            let (key, salt) = master(profile)
+            let s = Sender.new_with_config(profile, key, salt, cfg)?
+            let r = Receiver.new_with_config(profile, key, salt, cfg)?
+            assert s.config().cryptex && r.config().cryptex
+
+            // One-byte RFC 8285 extension (0xBEDE -> 0xC0DE) with CSRC.
+            let p1 = rtp_packet(100)
+            let sealed1 = s.protect_rtp(p1.clone())?
+            assert std.bytes.load_u16_be(sealed1, 16) == CRYPTEX_ONE_BYTE_ID
+            assert sealed1[12..16] != p1[12..16] && sealed1[20..24] != p1[20..24]
+            assert r.open_rtp(sealed1.clone())? == p1
+
+            // Two-byte RFC 8285 extension (0x1000 -> 0xC2DE) with CSRC.
+            let p2 = two_byte_ext_packet(101)
+            let sealed2 = s.protect_rtp(p2.clone())?
+            assert std.bytes.load_u16_be(sealed2, 16) == CRYPTEX_TWO_BYTE_ID
+            assert sealed2[12..16] != p2[12..16] && sealed2[20..24] != p2[20..24]
+            assert r.open_rtp(sealed2.clone())? == p2
+
+            // Tampering with the authenticated cryptex header or encrypted extension is refused.
+            let bad = sealed1.clone()
+            bad[16] = bad[16] ^ 1
+            assert (try r.open_rtp(move bad)).is_err()
+        }
+    }
+}

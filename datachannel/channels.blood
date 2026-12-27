@@ -159,6 +159,9 @@ pub fn Channels.sctp_stats(c: Channels) -> sctp.Stats { c.association.stats() }
 /// is_connected reports whether both sides can exchange messages.
 pub fn Channels.is_connected(c: Channels) -> bool { c.association.is_connected() }
 
+/// zero_checksum_enabled reports whether the underlying association negotiated RFC 9653 zero checksums.
+pub fn Channels.zero_checksum_enabled(c: Channels) -> bool { c.association.zero_checksum_enabled() }
+
 /// take_effects returns the queued actions and empties the queue.
 pub fn Channels.take_effects(mut c: Channels) -> Vec<Effect> { std.mem.take(mut c.effects) }
 

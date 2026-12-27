@@ -4,11 +4,20 @@ namespace srtp
 /// VERSION is the version of RTP and RTCP packets.
 priv const VERSION: u8 = 2
 
+/// FIXED_HEADER_SIZE is the fixed 12-byte RTP header before CSRCs and extensions.
+priv const FIXED_HEADER_SIZE: u64 = 12
+
 /// RtpHeader names a packet and its readable part.
 @derive(Copy)
 priv struct RtpHeader {
     /// size is the number of bytes before the payload.
     priv size: u64
+    /// ext_offset is the byte offset of the 4-byte extension header, or size when absent.
+    priv ext_offset: u64
+    /// ext_profile is the 2-byte extension profile identifier, or 0 when absent.
+    priv ext_profile: u16
+    /// has_ext reports whether the RTP extension bit is set.
+    priv has_ext: bool
     /// sequence is the sequence number.
     priv sequence: u16
     /// ssrc identifies the stream.
@@ -18,17 +27,21 @@ priv struct RtpHeader {
 /// read_header finds the payload of an RTP packet without decoding its extensions.
 priv fn read_header(packet: [u8]) -> RtpHeader fails { Error } {
     // Count the contributing sources.
-    if packet.len() < 12 { fail .UnexpectedEnd }
+    if packet.len() < FIXED_HEADER_SIZE { fail .UnexpectedEnd }
     if packet[0] >> 6 != VERSION { fail .InvalidVersion { version: packet[0] >> 6 } }
-    let size = 12 + (packet[0] & 15).to_u64() * 4
+    let size = FIXED_HEADER_SIZE + (packet[0] & 15).to_u64() * 4
+    let ext_offset = size
+    let ext_profile: u16 = 0
+    let has_ext = packet[0] & 16 != 0
 
     // Count the extension block, whose length is in 4-byte words.
-    if packet[0] & 16 != 0 {
+    if has_ext {
         if packet.len() < size + 4 { fail .UnexpectedEnd }
+        ext_profile = std.bytes.load_u16_be(packet, size)
         size += 4 + std.bytes.load_u16_be(packet, size + 2).to_u64() * 4
     }
     if packet.len() < size { fail .UnexpectedEnd }
-    RtpHeader { size, sequence: std.bytes.load_u16_be(packet, 2), ssrc: std.bytes.load_u32_be(packet, 8) }
+    RtpHeader { size, ext_offset, ext_profile, has_ext, sequence: std.bytes.load_u16_be(packet, 2), ssrc: std.bytes.load_u32_be(packet, 8) }
 }
 
 /// read_rtcp_ssrc returns the sender of an RTCP compound.

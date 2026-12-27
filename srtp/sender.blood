@@ -9,6 +9,8 @@ priv const MAX_RTCP_INDEX: u32 = 0x7fff_ffff
 
 /// Sender owns the keys of the sending direction and the packet counts of its streams.
 pub struct Sender {
+    /// config holds SRTP protection options such as cryptex.
+    priv config: Config
     /// rtp protects RTP packets.
     priv rtp: SessionKeys
     /// rtcp protects RTCP compounds.
@@ -19,13 +21,23 @@ pub struct Sender {
     priv next_rtcp: std.BTreeMap<u32, u32>
 }
 
-/// new derives the session keys of a direction from its master key and salt.
+/// new derives the session keys of a direction from its master key and salt with default options.
 pub fn Sender.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) -> Sender needs { blood_crypto.Native } fails { Error } {
+    Sender.new_with_config(profile, key, salt, Config {})?
+}
+
+/// new_with_config derives the session keys of a direction with explicit SRTP options.
+pub fn Sender.new_with_config(
+    profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], config: Config
+) -> Sender needs { blood_crypto.Native } fails { Error } {
     Sender {
-        rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
+        config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
         highest: std.BTreeMap.new(), next_rtcp: std.BTreeMap.new(),
     }
 }
+
+/// config returns the SRTP options configured for this sender.
+pub fn Sender.config(s: Sender) -> Config { s.config }
 
 /// protect_rtp returns the protected form of an RTP packet.
 ///
@@ -39,7 +51,11 @@ pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs 
     if index > MAX_RTP_INDEX { fail .KeyExhausted }
 
     // Encrypt and remember the newest packet.
-    let sealed = seal_rtp(s.rtp, move packet, header, index)?
+    let sealed = if s.config.cryptex {
+        seal_rtp_cryptex(s.rtp, move packet, header, index)?
+    } else {
+        seal_rtp(s.rtp, move packet, header, index)?
+    }
     if index >= (known ?? 0) { s.highest.insert(header.ssrc, index) }
     sealed
 }

@@ -94,6 +94,12 @@ priv struct Outbound {
     priv peer_window: u64
     /// window is the congestion window.
     priv window: u64
+    /// min_cwnd is the minimum congestion window after a timeout.
+    priv min_cwnd: u64
+    /// fast_rtx_wnd is the congestion window floor during fast recovery.
+    priv fast_rtx_wnd: u64
+    /// cwnd_ca_step is the congestion window increment during congestion avoidance.
+    priv cwnd_ca_step: u64
     /// threshold separates fast from careful growth.
     priv threshold: u64
     /// partial collects acknowledged bytes for careful growth.
@@ -124,12 +130,16 @@ priv struct Outbound {
 
 /// new_outbound returns the state before the first message.
 priv fn new_outbound(config: Config, tsn: u32) -> Outbound {
-    // Start with the window of RFC 9260 section 7.2.1.
+    // Start with the window of RFC 9260 section 7.2.1, honoring any congestion overrides.
     let unit = (config.max_packet - HEADER_SIZE - DATA_HEADER_SIZE) & ~3u64
+    let min_cwnd = if config.min_cwnd > 0 { config.min_cwnd } else { unit }
+    let fast_rtx_wnd = if config.fast_rtx_wnd > 0 { config.fast_rtx_wnd } else { 4 * unit }
+    let cwnd_ca_step = if config.cwnd_ca_step > 0 { config.cwnd_ca_step } else { unit }
+    let initial_window = std.num.max(std.num.min(4 * unit, std.num.max(2 * unit, 4404)), min_cwnd)
     let first = TSN_BASE + tsn.to_u64()
     Outbound {
         unit, first_tsn: first, index: Map.new(), lanes: [], messages: new_queue(0), sending: 0, sent: new_queue(first), lost: std.BTreeMap.new(),
-        peer_window: 0, window: std.num.min(4 * unit, std.num.max(2 * unit, 4404)), threshold: config.receive_window,
+        peer_window: 0, window: initial_window, min_cwnd, fast_rtx_wnd, cwnd_ca_step, threshold: config.receive_window,
         rto: config.initial_rto, max_rto: config.max_rto, skipped: first - 1,
     }
 }

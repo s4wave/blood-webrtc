@@ -46,8 +46,13 @@ priv const PARAM_COOKIE: u16 = 7
 priv const PARAM_UNRECOGNIZED: u16 = 8
 /// PARAM_EXTENSIONS lists the supported chunk types.
 priv const PARAM_EXTENSIONS: u16 = 0x8008
+/// PARAM_ZERO_CHECKSUM_ACCEPTABLE advertises RFC 9653 zero-checksum support.
+priv const PARAM_ZERO_CHECKSUM_ACCEPTABLE: u16 = 0x8001
 /// PARAM_FORWARD_TSN states support for FORWARD_TSN.
 priv const PARAM_FORWARD_TSN: u16 = 0xc000
+
+/// ZERO_CHECKSUM_EDMID_DTLS is the RFC 9653 Error Detection Method Identifier for DTLS.
+priv const ZERO_CHECKSUM_EDMID_DTLS: u32 = 1
 
 /// CAUSE_UNRECOGNIZED_CHUNK reports a chunk type that the receiver does not know.
 priv const CAUSE_UNRECOGNIZED_CHUNK: u16 = 6
@@ -104,6 +109,14 @@ priv fn has_checksum(packet: [u8]) -> bool {
     std.hash.crc32c_from(crc, packet[HEADER_SIZE..]) == std.bytes.load_u32_le(packet, 8)
 }
 
+/// has_valid_checksum accepts RFC 9653 zero checksums on non-INIT packets when accept_zero is true, and CRC32c otherwise.
+priv fn has_valid_checksum(packet: [u8], accept_zero: bool) -> bool {
+    if accept_zero && packet.len() > HEADER_SIZE && packet[HEADER_SIZE] != INIT && std.bytes.load_u32_le(packet, 8) == 0 {
+        return true
+    }
+    has_checksum(packet)
+}
+
 /// begin_chunk appends a chunk header and returns its offset for end_chunk.
 priv fn begin_chunk(mut out: Vec<u8>, kind: u8, flags: u8) -> u64 {
     // The length follows later.
@@ -142,6 +155,8 @@ priv struct PeerInit {
     priv forwards: bool = false
     /// resets reports support for RE_CONFIG.
     priv resets: bool = false
+    /// zero_checksum reports RFC 9653 DTLS zero-checksum support.
+    priv zero_checksum: bool = false
     /// cookie is the cookie of INIT_ACK.
     priv cookie: Vec<u8> = []
     /// unknown holds the parameters that the sender wants to hear about, whole.
@@ -182,6 +197,11 @@ priv fn read_init_param(mut init: PeerInit, kind: u16, value: [u8]) -> bool {
                 if chunk == FORWARD_TSN { init.forwards = true }
             }
         }
+        PARAM_ZERO_CHECKSUM_ACCEPTABLE => {
+            if value.len() == 4 && std.bytes.load_u32_be(value, 0) == ZERO_CHECKSUM_EDMID_DTLS {
+                init.zero_checksum = true
+            }
+        }
         // Peer addresses, their types and unrecognized parameters mean nothing below DTLS.
         5 | 6 | 8 | 9 | 12 => {}
         _ => return false
@@ -205,6 +225,11 @@ priv fn push_init(mut out: Vec<u8>, config: Config, tag: u32, tsn: u32, cookie: 
     let extensions = begin_param(mut out, PARAM_EXTENSIONS)
     out.push_bytes([RE_CONFIG, FORWARD_TSN])
     end_chunk(mut out, extensions)
+    if config.enable_zero_checksum {
+        let zero = begin_param(mut out, PARAM_ZERO_CHECKSUM_ACCEPTABLE)
+        out.push_u32_be(ZERO_CHECKSUM_EDMID_DTLS)
+        end_chunk(mut out, zero)
+    }
 
     // The cookie and the unknown parameters answer an INIT.
     if !cookie.is_empty() {

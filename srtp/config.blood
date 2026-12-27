@@ -1,0 +1,22 @@
+/// Config configures SRTP and SRTCP replay protection and header extension encryption.
+namespace srtp
+
+/// Config holds replay protection and RFC 9335 cryptex settings for Sender and Receiver.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// disable_srtp_replay_protection disables replay checks on incoming SRTP packets when true.
+    pub disable_srtp_replay_protection: bool = false
+    /// disable_srtcp_replay_protection disables replay checks on incoming SRTCP packets when true.
+    pub disable_srtcp_replay_protection: bool = false
+    /// srtp_replay_protection_window sets the SRTP anti-replay window size, or 0 for REPLAY_WINDOW.
+    pub srtp_replay_protection_window: u64 = REPLAY_WINDOW
+    /// srtcp_replay_protection_window sets the SRTCP anti-replay window size, or 0 for REPLAY_WINDOW.
+    pub srtcp_replay_protection_window: u64 = REPLAY_WINDOW
+    /// cryptex enables RFC 9335 encrypted RTP header extensions and CSRCs when true.
+    pub cryptex: bool = false
+}
+
+/// effective_window returns the non-zero replay window size, defaulting 0 to REPLAY_WINDOW.
+priv fn effective_window(size: u64) -> u64 {
+    if size == 0 { REPLAY_WINDOW } else { size }
+}

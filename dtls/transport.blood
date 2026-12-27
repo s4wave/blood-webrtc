@@ -63,10 +63,14 @@ priv enum Phase {
 pub linear struct Transport {
     /// conn is the native connection.
     priv conn: blood_crypto.DtlsConnection
+    /// options holds the handshake and verification settings.
+    priv options: Config
     /// role decides which exported keys belong to this side.
     priv role: Role
     /// expected lists the fingerprints that signaling named.
     priv expected: Vec<Fingerprint>
+    /// peer_cert_der holds the verified peer certificate in DER form once connected.
+    priv peer_cert_der: Option<Vec<u8>>
     /// phase is the position in the life of the connection.
     priv phase: Phase
     /// largest is the size of the largest datagram that may still wait in conn, which bounds the next message.
@@ -79,8 +83,15 @@ pub linear struct Transport {
 pub fn Transport.new(
     config: blood_crypto.DtlsConfig, role: Role, move expected: Vec<Fingerprint>, mtu: u32
 ) -> Transport needs { blood_crypto.Native } fails { Error } {
+    Transport.new_with_config(config, Config {}, role, move expected, mtu)?
+}
+
+/// new_with_config prepares a connection with explicit DTLS options and sends datagrams up to the mtu.
+pub fn Transport.new_with_config(
+    config: blood_crypto.DtlsConfig, move options: Config, role: Role, move expected: Vec<Fingerprint>, mtu: u32
+) -> Transport needs { blood_crypto.Native } fails { Error } {
     let conn = if role == .Client { config.connect(mtu) ?? fail .InvalidConfig } else { config.accept(mtu) ?? fail .InvalidConfig }
-    Transport { conn: move conn, role, expected: move expected, phase: .Idle, largest: 0, effects: [] }
+    Transport { conn: move conn, options: move options, role, expected: move expected, peer_cert_der: .None, phase: .Idle, largest: 0, effects: [] }
 }
 
 /// free releases the native connection.
@@ -97,6 +108,26 @@ pub fn Transport.take_effects(mut t: Transport) -> Vec<Effect> {
 /// is_connected reports whether the peer is verified and the connection is open.
 pub fn Transport.is_connected(t: Transport) -> bool {
     t.phase == .Connected
+}
+
+/// config returns the DTLS options configured for this transport.
+pub fn Transport.config(t: Transport) -> Config {
+    t.options.clone()
+}
+
+/// peer_certificate_der returns the peer's DER-encoded certificate once the connection is verified.
+pub fn Transport.peer_certificate_der(t: Transport) -> Option<Vec<u8>> {
+    t.peer_cert_der.clone()
+}
+
+/// remote_certificates returns the peer's DER-encoded certificates once the connection is verified.
+pub fn Transport.remote_certificates(t: Transport) -> Vec<Vec<u8>> {
+    if t.peer_cert_der is .Some(der) { [der.clone()] } else { [] }
+}
+
+/// version returns the negotiated DTLS protocol version code, or 0 before connected.
+pub fn Transport.version(t: Transport) -> i32 needs { blood_crypto.Native } {
+    if t.phase == .Connected { t.conn.version() } else { 0 }
 }
 
 /// max_message returns the size of the largest message that fits one datagram, or 0 without a connection.
@@ -168,20 +199,24 @@ priv fn advance(mut t: Transport) needs { blood_crypto.Native } {
     if t.phase == .Connected { read_messages(mut t) }
 }
 
-/// verify_peer accepts the peer only with a signaled certificate, because the library accepts any.
+/// verify_peer accepts the peer only with a signaled certificate, unless insecure_skip_verify is set.
 priv fn verify_peer(mut t: Transport) needs { blood_crypto.Native } {
-    // Without a match nothing about the connection may be used.
-    let digest = t.conn.peer_fingerprint() ?? []
-    if !(t.expected.any { fingerprint => fingerprint.digest == digest }) {
-        say_goodbye(mut t)
-        finish(mut t, .FingerprintMismatch)
-        return
+    // Capture the peer certificate and check its fingerprint unless skipped.
+    let cert_der = try t.conn.peer_certificate()
+    if !t.options.insecure_skip_verify {
+        let digest = t.conn.peer_fingerprint() ?? []
+        if !(t.expected.any { fingerprint => fingerprint.digest == digest }) {
+            say_goodbye(mut t)
+            finish(mut t, .FingerprintMismatch)
+            return
+        }
     }
 
-    // The keys of an agreed profile must exist.
+    // Export SRTP keys if a profile was negotiated and publish the verified certificate.
     let exported = try export_srtp_keys(t.conn, t.role)
     match move exported {
         .Ok(srtp) => {
+            if move cert_der is .Ok(der) && !der.is_empty() { t.peer_cert_der = .Some(move der) }
             t.phase = .Connected
             t.effects.push(.Connected { srtp: move srtp })
         }

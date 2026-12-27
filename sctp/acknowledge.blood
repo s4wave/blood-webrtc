@@ -114,7 +114,7 @@ priv fn grow(mut o: Outbound, bytes: u64) {
     o.partial += bytes
     if o.partial >= o.window {
         o.partial -= o.window
-        o.window += o.unit
+        o.window += o.cwnd_ca_step
     }
 }
 
@@ -136,8 +136,8 @@ priv fn count_misses(mut o: Outbound, highest: u64) {
     o.burst = true
     if o.recovery > 0 { return }
     o.recovery = queue_end(o.sent) - 1
-    o.threshold = std.num.max(o.window / 2, 4 * o.unit)
-    o.window = o.threshold
+    o.threshold = std.num.max(o.window / 2, o.fast_rtx_wnd)
+    o.window = std.num.max(o.threshold, o.min_cwnd)
     o.partial = 0
 }
 
@@ -174,8 +174,8 @@ priv fn expire_outbound(mut a: Association, now: u64) {
     }
 
     // Shrink the window as RFC 9260 section 7.2.3 describes.
-    a.outbound.threshold = std.num.max(a.outbound.window / 2, 4 * a.outbound.unit)
-    a.outbound.window = a.outbound.unit
+    a.outbound.threshold = std.num.max(a.outbound.window / 2, a.outbound.fast_rtx_wnd)
+    a.outbound.window = a.outbound.min_cwnd
     a.outbound.partial = 0
     a.outbound.recovery = 0
     if a.outbound.skipped >= a.outbound.sent.first { a.outbound.skip_due = true }

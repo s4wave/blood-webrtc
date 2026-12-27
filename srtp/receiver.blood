@@ -5,6 +5,8 @@ namespace srtp
 ///
 /// A packet changes the state only after the key authenticated it.
 pub struct Receiver {
+    /// config holds replay protection and cryptex options.
+    priv config: Config
     /// rtp opens RTP packets.
     priv rtp: SessionKeys
     /// rtcp opens RTCP compounds.
@@ -15,26 +17,41 @@ pub struct Receiver {
     priv rtcp_windows: std.BTreeMap<u32, ReplayWindow>
 }
 
-/// new derives the session keys of a direction from its master key and salt.
+/// new derives the session keys of a direction from its master key and salt with default options.
 pub fn Receiver.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) -> Receiver needs { blood_crypto.Native } fails { Error } {
+    Receiver.new_with_config(profile, key, salt, Config {})?
+}
+
+/// new_with_config derives the session keys of a direction with explicit SRTP options.
+pub fn Receiver.new_with_config(
+    profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], config: Config
+) -> Receiver needs { blood_crypto.Native } fails { Error } {
     Receiver {
-        rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
+        config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
         rtp_windows: std.BTreeMap.new(), rtcp_windows: std.BTreeMap.new(),
     }
 }
 
+/// config returns the SRTP options configured for this receiver.
+pub fn Receiver.config(r: Receiver) -> Config { r.config }
+
 /// open_rtp returns the RTP packet behind its protected form.
 pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // Find the index and refuse a replay before any cryptography.
+    // Find the index and refuse a replay before any cryptography unless replay protection is disabled.
     let header = read_header(packet)?
     let known = r.rtp_windows.get_cloned(header.ssrc)
     let index = if known is .Some(window) { estimate_index(window.highest, header.sequence) } else { header.sequence.to_u64() }
     if index > MAX_RTP_INDEX { fail .KeyExhausted }
-    if known is .Some(window) && !is_new(window, index) { fail .Replayed }
+    if !r.config.disable_srtp_replay_protection && known is .Some(window) && !is_new(window, index) { fail .Replayed }
 
     // Remember only an authentic packet.
-    let plain = open_rtp(r.rtp, move packet, header, index)?
-    r.rtp_windows.insert(header.ssrc, recorded(known, index))
+    let plain = if r.config.cryptex {
+        open_rtp_cryptex(r.rtp, move packet, header, index)?
+    } else {
+        open_rtp(r.rtp, move packet, header, index)?
+    }
+    let window_size = if r.config.disable_srtp_replay_protection { 64 } else { r.config.srtp_replay_protection_window }
+    r.rtp_windows.insert(header.ssrc, recorded(move known, index, window_size))
     plain
 }
 
@@ -46,17 +63,18 @@ pub fn Receiver.open_rtcp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> need
     let word = std.bytes.load_u32_be(packet, at)
     let index = (word & ~RTCP_ENCRYPTED).to_u64()
     let known = r.rtcp_windows.get_cloned(ssrc)
-    if known is .Some(window) && !is_new(window, index) { fail .Replayed }
+    if !r.config.disable_srtcp_replay_protection && known is .Some(window) && !is_new(window, index) { fail .Replayed }
 
     // Remember only an authentic compound.
     let plain = open_rtcp(r.rtcp, move packet, ssrc, at, word)?
-    r.rtcp_windows.insert(ssrc, recorded(known, index))
+    let window_size = if r.config.disable_srtcp_replay_protection { 64 } else { r.config.srtcp_replay_protection_window }
+    r.rtcp_windows.insert(ssrc, recorded(move known, index, window_size))
     plain
 }
 
 /// recorded returns the window of a stream after one more authentic packet.
-priv fn recorded(known: Option<ReplayWindow>, index: u64) -> ReplayWindow {
-    let .Some(window) = known else { return new_window(index) }
+priv fn recorded(move known: Option<ReplayWindow>, index: u64, size: u64) -> ReplayWindow {
+    let .Some(window) = move known else { return new_window_with_size(index, size) }
     record(mut window, index)
-    window
+    move window
 }

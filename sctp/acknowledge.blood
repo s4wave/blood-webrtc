@@ -90,8 +90,8 @@ priv fn arrive(mut o: Outbound, tsn: u64, now: u64, mut round_trip: Option<u64>)
     if chunk.state == .Lost { let _ = o.lost.remove(tsn) } else { o.flying -= size }
     o.lanes[o.messages.items[slot(o.messages, chunk.message)].lane].buffered -= size
 
-    // After a repetition nobody knows which copy arrived.
-    if chunk.sends == 1 { round_trip = .Some(now - chunk.sent_at) }
+    // After a repetition nobody knows which copy arrived, and after a timeout the time covers the wait for the timer.
+    if chunk.state == .Flying && chunk.sends == 1 { round_trip = .Some(now - chunk.sent_at) }
     size
 }
 

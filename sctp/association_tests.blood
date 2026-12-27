@@ -219,6 +219,21 @@ test "a run of losses does not slow the association down for good" {
     assert l.b.received.len() == 2
 }
 
+test "a lost acknowledgment does not count as a slow path" {
+    // All four chunks arrive, but both acknowledgments get lost, so only the timer brings news of them.
+    let l = connected_link()
+    l.a.side.outbound.window = 1 << 20
+    l.lost = [l.count + 5, l.count + 6]
+    l.a.side.send(1, 51, body(1, 4 * l.a.side.outbound.unit), SendOptions {}, l.now)?
+    run(mut l, l.now + 10 * SECOND)
+    assert l.b.received.len() == 1
+    assert_quiet(l.a.side)
+
+    // The wait for the timer says nothing about the round trip.
+    assert l.a.side.outbound.round_trip < 2 * SECOND / 10
+    assert l.a.side.outbound.rto == l.a.side.config.min_rto
+}
+
 test "both sides may reset at once, and several streams share a request" {
     let l = connected_link()
     for stream in [1u16, 2, 3] {

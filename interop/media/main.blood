@@ -1,0 +1,21 @@
+/// The program reads commands and answers each with its results and an end frame.
+namespace interop_media
+
+/// main runs a peer until the input ends.
+pub fn main() fails {
+    Failure, media_pipeline.Error, media_pipeline.track.Error, media_engine.Error, rtp.Error, rtcp.Error, sdp.Error, std.Malformed, std.sys.IoError,
+} {
+    provide { std.sys.Host } {
+        let p = new_peer()?
+        let input = std.bytes.Bytes.new()
+        while true {
+            // A command that fails ends the program with its reason.
+            let frame = read_frame(mut input)? ?? break
+            let out = std.bytes.Bytes.new()
+            obey(mut p, frame, mut out)?
+            report(mut p, mut out)?
+            push_frame(mut out, 'e', [])
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+    }
+}

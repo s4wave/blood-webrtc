@@ -107,6 +107,9 @@ composable, and sandboxed:
 - `datachannel/` — Data Channel Establishment Protocol (DCEP, RFC 8832)
 - `rtp/` and `rtcp/` — RTP/RTCP packets, header extensions, and feedback reports
 - `interceptor/` — Composable RTP/RTCP interceptor pipeline (NACK, TWCC, reports, stats)
+- `media_engine/` — Codec and header extension negotiation, with the default codecs
+- `media_pipeline/` — Tracks, senders, receivers, transceivers, simulcast, and RTX over the interceptors
+- `interop/media/` — Media tests against Pion, run with `go test ./...` in `interop/media/pion`
 - `mux/` — Single-socket demultiplexing for STUN, DTLS, RTP, and RTCP packets
 - `media/` — Media container readers/writers (H.264, H.265, IVF, Ogg, RTPDump) and `SampleBuilder`
 - `.` (`blood_webrtc`) — High-level WebRTC API (`PeerConnection`, `MediaEngine`, `SettingEngine`, `Stats`, `DataChannel`, `TrackLocal`, `TrackRemote`)

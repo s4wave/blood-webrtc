@@ -1,0 +1,132 @@
+/// Peer is a pipeline with one video track that obeys commands.
+namespace interop_media
+
+/// CONNECTION is the number of the only connection.
+priv const CONNECTION: u64 = 1
+
+/// FEEDBACK_SSRC identifies this peer in feedback.
+priv const FEEDBACK_SSRC: u32 = 2
+
+/// MEDIA_SSRC identifies the video, and its layers count up from it.
+priv const MEDIA_SSRC: u32 = 200
+
+/// REPAIR_SSRC identifies the retransmissions in the same way.
+priv const REPAIR_SSRC: u32 = 300
+
+/// Failure is a command that did not work.
+@derive(Copy, Eq, Show)
+priv enum Failure {
+    /// UnknownCommand reports a kind of command that does not exist.
+    UnknownCommand
+    /// NotIdentical reports a packet that this peer writes differently from how it came.
+    NotIdentical
+}
+
+/// Peer holds the pipeline and its track.
+priv struct Peer {
+    /// pipeline carries the media.
+    priv pipeline: media_pipeline.Pipeline<interceptor.standard.Standard>
+    /// camera makes the video of the first layer.
+    priv camera: media_pipeline.track.StaticSample
+}
+
+/// camera_info names a layer of the video.
+priv fn camera_info(rid: str) -> media_pipeline.track.TrackInfo {
+    let codec = media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 }
+    media_pipeline.track.TrackInfo { id: "camera", stream_id: "blood", rid: rid.clone(), codec: move codec }
+}
+
+/// new_peer returns a peer without transceivers.
+priv fn new_peer() -> Peer fails { media_pipeline.track.Error } {
+    // The chain is the one that applications use.
+    let chain = interceptor.standard.Standard.new(interceptor.standard.Config { ssrc: FEEDBACK_SSRC })
+    let config = media_pipeline.Config { connection: CONNECTION, ssrc: FEEDBACK_SSRC }
+    let camera = media_pipeline.track.StaticSample.new(camera_info(""), media_pipeline.track.Start { sequence: 65500, timestamp: 1 })?
+    Peer { pipeline: media_pipeline.Pipeline.new(config, media_engine.MediaEngine.with_defaults(), move chain), camera: move camera }
+}
+
+/// obey carries out one command and appends its result.
+priv fn obey(mut p: Peer, frame: Frame, mut out: std.bytes.Bytes) fails {
+    Failure, media_pipeline.Error, media_pipeline.track.Error, media_engine.Error, rtp.Error, rtcp.Error, sdp.Error, std.Malformed,
+} {
+    match frame.kind {
+        'a' => add_camera(mut p, std.text.from_utf8_slice(frame.body)?)?,
+        'o' => push_frame(mut out, 'd', std.bytes.of_str(describe(mut p, .Offer)?)),
+        'd' => {
+            let _ = p.pipeline.apply_remote(sdp.Session.unmarshal_bytes(frame.body)?)?
+            push_frame(mut out, 'd', std.bytes.of_str(describe(mut p, .Answer)?))
+            p.pipeline.settle(frame.at)
+        },
+        'n' => {
+            let _ = p.pipeline.apply_remote(sdp.Session.unmarshal_bytes(frame.body)?)?
+            p.pipeline.settle(frame.at)
+        },
+        'b' => p.pipeline.bind_track(first_video(p), 0, mut p.camera)?,
+        'v' => {
+            let sample = media_pipeline.track.Sample { data: frame.body.clone(), duration: 33_333_333 }
+            p.camera.write_sample(sample, mut p.pipeline, frame.at)?
+        },
+        'r' => {
+            if rtp.Packet.unmarshal(frame.body)?.marshal()? != frame.body { fail Failure.NotIdentical }
+            p.pipeline.handle_rtp(frame.body, frame.at)?
+        },
+        'c' => {
+            if rtcp.marshal(rtcp.unmarshal(frame.body)?)? != frame.body { fail Failure.NotIdentical }
+            p.pipeline.handle_rtcp(frame.body, frame.at)?
+        },
+        'k' => p.pipeline.request_key_frame(first_video(p), 0, frame.at)?,
+        't' => {
+            if (p.pipeline.next_deadline() ?? std.u64.MAX) <= frame.at { p.pipeline.on_deadline(frame.at)? }
+        },
+        _ => { fail Failure.UnknownCommand },
+    }
+}
+
+/// add_camera adds a transceiver that sends the video in the named layers.
+priv fn add_camera(mut p: Peer, names: str) fails { media_pipeline.Error } {
+    let index = p.pipeline.add_transceiver(.Video, .SendRecv)
+    let layer: u32 = 0
+    for rid in names.split(";") {
+        let numbers = media_pipeline.StreamNumbers { ssrc: MEDIA_SSRC + layer, repair_ssrc: .Some(REPAIR_SSRC + layer), repair_sequence: 65530 }
+        p.pipeline.add_layer(index, camera_info(rid), numbers)?
+        layer += 1
+    }
+}
+
+/// first_video returns the number of the first video transceiver.
+priv fn first_video(p: Peer) -> u64 {
+    let transceivers = p.pipeline.transceivers()
+    for i in 0..transceivers.len() { if transceivers[i].kind() == .Video { return i } }
+    0
+}
+
+/// describe writes the sections of all transceivers in order. The test adds what the transport needs.
+priv fn describe(mut p: Peer, role: media_pipeline.Role) -> str fails { media_pipeline.Error } {
+    let session = sdp.Session.new_jsep(1, 1)
+    for i in 0..p.pipeline.transceivers().len() {
+        if p.pipeline.transceivers()[i].mid().is_none() { p.pipeline.set_mid(i, "$i")? }
+        let media = sdp.Media.new_jsep(p.pipeline.transceivers()[i].kind().as_str())
+        p.pipeline.write_section(i, role, mut media)?
+        session.media.push(move media)
+    }
+    session.marshal()
+}
+
+/// report appends everything that the pipeline produced.
+priv fn report(mut p: Peer, mut out: std.bytes.Bytes) fails { rtp.Error } {
+    // First what goes to the other peer.
+    for d in p.pipeline.take_datagrams() {
+        match d {
+            .Rtp(bytes) => push_frame(mut out, 'r', bytes),
+            .Rtcp(bytes) => push_frame(mut out, 'c', bytes),
+        }
+    }
+
+    // Then the media that arrived, behind its place.
+    for e in p.pipeline.take_events() {
+        let .Media { transceiver, track, packet, is_repaired } = e else { continue }
+        let body: Vec<u8> = [transceiver.to_u8(), track.to_u8(), if is_repaired { 1 } else { 0 }]
+        body.push_bytes(packet.marshal()?)
+        push_frame(mut out, 'm', body)
+    }
+}

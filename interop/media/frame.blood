@@ -1,0 +1,48 @@
+/// Frames carry commands and results over the standard streams.
+namespace interop_media
+
+/// HEADER_SIZE is the size of the kind, the time and the length.
+priv const HEADER_SIZE: u64 = 13
+
+/// MAX_BODY_SIZE is the size of the largest body.
+priv const MAX_BODY_SIZE: u64 = 1048576
+
+/// Frame is one command with the time at which it happens, or one result.
+priv struct Frame {
+    /// kind is a letter.
+    priv kind: u8
+    /// at is the time in nanoseconds since the Unix epoch.
+    priv at: u64
+    /// body is what the kind needs.
+    priv body: Vec<u8>
+}
+
+/// read_frame waits for a frame and returns none at the end of the input.
+priv fn read_frame(mut input: std.bytes.Bytes) -> Option<Frame> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Wait for the header and then for the body.
+    if !fill(mut input, HEADER_SIZE)? { return .None }
+    let size = std.bytes.load_u32_be(input.view_of(), 9).to_u64()
+    if size > MAX_BODY_SIZE || !fill(mut input, HEADER_SIZE + size)? { return .None }
+
+    // Keep what follows for the next call.
+    let bytes = input.view_of()
+    let frame = Frame { kind: bytes[0], at: std.bytes.load_u64_be(bytes, 1), body: bytes[HEADER_SIZE..HEADER_SIZE + size].to_vec() }
+    let rest = bytes[HEADER_SIZE + size..].to_vec()
+    input.clear()
+    input.push_bytes(rest)
+    .Some(move frame)
+}
+
+/// fill reads until the buffer holds a number of bytes and reports whether the input had them.
+priv fn fill(mut input: std.bytes.Bytes, size: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while input.len() < size { if std.sys.Stdio.read_in(mut input)? == 0 { return false } }
+    true
+}
+
+/// push_frame appends a result.
+priv fn push_frame(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u64_be(0)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+}

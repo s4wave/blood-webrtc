@@ -1,0 +1,15 @@
+/// interop_media is a media peer without a network, which a Go test runs against Pion.
+Package {
+    name: "interop_media"
+    entry: "interop_media.main"
+    deps: [
+        Dep { name: "interceptor.standard", source: .Path { path: "../../interceptor/standard" } }
+        Dep { name: "media_engine", source: .Path { path: "../../media_engine" } }
+        Dep { name: "media_pipeline", source: .Path { path: "../../media_pipeline" } }
+        Dep { name: "media_pipeline.track", source: .Path { path: "../../media_pipeline/track" } }
+        Dep { name: "rtcp", source: .Path { path: "../../rtcp" } }
+        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
+        Dep { name: "sdp", source: .Path { path: "../../sdp" } }
+    ]
+    caps: [.Stdio]
+}

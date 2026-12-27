@@ -1,0 +1,185 @@
+/// Pion-compatible base64 JSON SDP signaling and ICE gathering helpers.
+namespace webrtc_cli
+
+/// JSON_OPTIONS escapes JSON strings with standard settings.
+priv const JSON_OPTIONS: std.json.PutStrOptions = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+/// SignalError reports why a signaling line or gathering wait failed.
+@derive(Eq, Show)
+pub enum SignalError {
+    /// InvalidBase64 reports text that does not decode as standard base64.
+    InvalidBase64
+    /// InvalidJson reports decoded text that is not a valid session description JSON object.
+    InvalidJson
+    /// InvalidType reports an unknown SDP type string.
+    InvalidType { kind: str }
+    /// MissingField reports a required JSON field that is absent.
+    MissingField { name: str }
+    /// UnexpectedEnd reports that stdin ended before a description arrived.
+    UnexpectedEnd
+    /// TimedOut reports that ICE gathering or signaling did not finish before the deadline.
+    TimedOut
+    /// WebRtc reports a failure from blood_webrtc.
+    WebRtc { detail: str }
+}
+
+/// encode_signal encodes a SessionDescription as base64 JSON matching Pion examples.
+pub fn encode_signal(d: jsep.SessionDescription) -> str {
+    // Build the JSON object expected by Pion and browser WebRTC examples.
+    let json = std.bytes.Bytes.with_capacity(d.sdp.len() + 32)
+    json.push_str("{\"type\":")
+    std.json.push_str_with(mut json, d.kind.as_str(), JSON_OPTIONS)
+    json.push_str(",\"sdp\":")
+    std.json.push_str_with(mut json, d.sdp, JSON_OPTIONS)
+    json.push_str("}")
+    std.enc.base64_str(json.view_of(), .Standard)
+}
+
+/// decode_signal decodes a base64 JSON SessionDescription, ignoring ASCII whitespace in the input.
+pub fn decode_signal(input: str) -> jsep.SessionDescription fails { SignalError } {
+    // Strip whitespace so multi-line terminal pastes decode cleanly.
+    let compact = strip_ascii_whitespace(input)
+    if compact.is_empty() { fail .InvalidBase64 }
+    let decoded = (try std.enc.base64_decode_vec_with(compact, .Standard, .Strict)).ok() ?? fail .InvalidBase64
+
+    // Read the JSON object fields expected from Pion and browser examples.
+    let cursor = std.json.Cursor.new(decoded)
+    let kind_text = (try cursor.opt_str("type")).ok() ?? fail .InvalidJson
+    let kind_name = kind_text ?? fail .MissingField { name: "type" }
+    let kind = jsep.SdpType.parse(kind_name) ?? fail .InvalidType { kind: kind_name }
+    let sdp_text = (try cursor.opt_str("sdp")).ok() ?? fail .InvalidJson
+    let sdp = sdp_text ?? fail .MissingField { name: "sdp" }
+
+    // blood_webrtc's SDP lexer requires every line, including the last, to end with LF.
+    if !sdp.is_empty() && !sdp.ends_with("\n") { sdp.push("\n") }
+    jsep.SessionDescription { kind, sdp }
+}
+
+/// strip_ascii_whitespace copies input bytes while skipping ASCII whitespace.
+priv fn strip_ascii_whitespace(input: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    for byte in std.bytes.of_str(input) {
+        if byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' { out.push(byte) }
+    }
+    out
+}
+
+/// gather_local_description waits until ICE gathering completes and returns the full local description.
+pub fn gather_local_description(pc: blood_webrtc.PeerConnection, timeout_ns: u64) -> jsep.SessionDescription
+    needs { std.sys.Clock } fails { SignalError } {
+    // Block on connection events until gathering completes or the deadline expires.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    while pc.ice_gatherer().state != .Complete {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        match try pc.recv(deadline - now) {
+            .Ok(.IceGatheringStateChanged { state: .Complete }) => break,
+            .Ok(_) => {}
+            .Err(.Timeout) => { fail .TimedOut }
+            .Err(.Closed) => { fail .WebRtc { detail: "connection closed during gathering" } }
+        }
+    }
+    pc.local_description() ?? fail .WebRtc { detail: "local description is missing" }
+}
+
+/// read_lines reads lines from standard input and sends them to lines until EOF or channel close.
+pub fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        // Stop as soon as the consumer closes the channel after a peer disconnect.
+        let .Ok(count) = try std.sys.Stdio.read_in(mut text) else { break }
+        if count == 0 { break }
+        while (text.view_of().find_index { byte => byte == 10 }) is .Some(end) {
+            let line_end = if end > 0 && text.view_of()[end - 1] == 13 { end - 1 } else { end }
+            if (try text.to_str_range(0, line_end)) is .Ok(line) {
+                if move lines.try_send(line) is .Err(.Closed(_)) {
+                    open = false
+                    break
+                }
+            }
+            text.consume(end + 1)
+        }
+    }
+    lines.close()
+}
+
+/// read_signal_line reads non-empty lines until one decodes as the expected SDP type.
+pub fn read_signal_line(lines: std.sync.Channel<str>, timeout_ns: u64, expected: jsep.SdpType) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Stdio } fails { SignalError } {
+    // Block until a line arrives or the overall signaling deadline expires.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        match lines.recv_timeout(deadline - now) {
+            .Ok(line) => {
+                if line.trim().is_empty() { continue }
+                match try decode_signal(line) {
+                    .Ok(desc) if desc.kind == expected => return desc,
+                    .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
+                    .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
+                }
+            }
+            .Err(.Timeout) => { fail .TimedOut }
+            .Err(.Closed) => { fail .UnexpectedEnd }
+        }
+    }
+}
+
+/// read_signal_stdin reads directly from stdin until one line decodes as the expected SDP type.
+pub fn read_signal_stdin(expected: jsep.SdpType) -> jsep.SessionDescription
+    needs { std.sys.Stdio } fails { SignalError } {
+    // Avoid a background reader so play-from-disk and save-to-disk exit when stdin stays open.
+    let buf = std.bytes.Bytes.new()
+    loop {
+        while (buf.view_of().find_index { byte => byte == 10 }) is .Some(end) {
+            let line_end = if end > 0 && buf.view_of()[end - 1] == 13 { end - 1 } else { end }
+            let parsed = try buf.to_str_range(0, line_end)
+            buf.consume(end + 1)
+            if parsed is .Ok(line) {
+                if line.trim().is_empty() { continue }
+                match try decode_signal(line) {
+                    .Ok(desc) if desc.kind == expected => return desc,
+                    .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
+                    .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
+                }
+            }
+        }
+        let .Ok(count) = try std.sys.Stdio.read_in(mut buf) else { fail .UnexpectedEnd }
+        if count == 0 {
+            if !buf.view_of().is_empty() {
+                if (try buf.to_str()) is .Ok(last) {
+                    if !last.trim().is_empty() {
+                        let desc = decode_signal(last)?
+                        if desc.kind == expected { return desc }
+                    }
+                }
+            }
+            fail .UnexpectedEnd
+        }
+    }
+}
+
+/// write_out_line writes one line to standard output.
+pub fn write_out_line(line: str) needs { std.sys.Stdio } fails { blood_cli.ExitError } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch {
+        std.sys.IoError { .. } => { fail blood_cli.ExitError { message: "cannot write to standard output" } }
+    }
+}
+
+/// make_api builds and opens an Api from the loopback setting.
+pub fn make_api(loopback: bool) -> std.sync.Mutex<blood_webrtc.Api> needs { std.sys.Net } fails { blood_cli.ExitError } {
+    let settings = blood_webrtc.SettingEngine { includes_loopback: loopback, queries_mdns: !loopback }
+    let opened = try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move settings })
+    match move opened {
+        .Ok(api) => api,
+        .Err(e) => { fail blood_cli.ExitError { message: "cannot open sockets: $e" } }
+    }
+}
+
+/// make_configuration builds a Configuration with the given STUN/TURN server URLs.
+pub fn make_configuration(urls: [str]) -> blood_webrtc.Configuration {
+    if urls.is_empty() { return blood_webrtc.Configuration {} }
+    blood_webrtc.Configuration { ice_servers: [blood_webrtc.IceServer { urls: urls.to_vec() }] }
+}

@@ -1,0 +1,429 @@
+/// IVF media send and receive commands over real PeerConnections and SampleBuilder.
+namespace webrtc_cli
+
+/// SAMPLE_RATE_VIDEO is the RTP clock rate for VP8, VP9, and AV1.
+priv const SAMPLE_RATE_VIDEO: u32 = 90000
+
+/// MAX_LATE_PACKETS bounds packet reordering inside SampleBuilder.
+priv const MAX_LATE_PACKETS: u16 = 200
+
+/// MAX_DELAY_MILLIS bounds packet wait time inside SampleBuilder.
+priv const MAX_DELAY_MILLIS: u32 = 1000
+
+/// DEFAULT_FRAME_NS is the pacing fallback for high-frequency IVF timebases.
+priv const DEFAULT_FRAME_NS: u64 = 33_333_333
+
+/// NANOS_PER_SECOND converts seconds to nanoseconds.
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// READ_CHUNK_BYTES bounds each file read while streaming IVF input.
+priv const READ_CHUNK_BYTES: u64 = 65536
+
+/// SaveOptions configures IVF track reception and bounded shutdown.
+@derive(Copy, Eq)
+pub struct SaveOptions {
+    /// codec is the expected video codec.
+    pub codec: media.ivfwriter.Codec
+    /// width is the IVF header width in pixels.
+    pub width: u16
+    /// height is the IVF header height in pixels.
+    pub height: u16
+    /// fps is the IVF header timebase denominator when numerator is 1.
+    pub fps: u32
+    /// max_frames stops reception after this many written frames when non-zero.
+    pub max_frames: u64
+    /// idle_ns stops reception after this much idle time once packets have arrived.
+    pub idle_ns: u64
+    /// timeout_ns bounds the wait for the first packet and overall connection setup.
+    pub timeout_ns: u64
+}
+
+/// IvfStream reads an IVF file incrementally with bounded chunk reads.
+priv struct IvfStream {
+    /// reader decodes headers and frames from pushed chunks.
+    priv reader: media.ivfreader.Reader
+    /// buf reuses storage for each bounded chunk read.
+    priv buf: std.bytes.Bytes
+    /// offset tracks the next byte position in the open file.
+    priv offset: u64
+    /// eof reports that the file has reached end of file.
+    priv eof: bool
+}
+
+/// new_ivf_stream creates a streaming reader positioned at byte zero.
+priv fn new_ivf_stream() -> IvfStream {
+    IvfStream { reader: media.ivfreader.Reader.new(), buf: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES), offset: 0, eof: false }
+}
+
+/// read_more appends at most READ_CHUNK_BYTES from fd into the IVF reader.
+priv fn read_more(fd: std.os.Fd, mut stream: IvfStream) -> bool needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    if stream.eof { return false }
+    stream.buf.clear()
+    let read = try std.sys.Fs.read_at(fd, stream.offset, READ_CHUNK_BYTES, mut stream.buf)
+    match read {
+        .Ok(0) => {
+            stream.eof = true
+            stream.reader.finish()
+            false
+        }
+        .Ok(count) => {
+            stream.offset += count
+            stream.reader.push(stream.buf.view_of())
+            true
+        }
+        .Err(e) => { fail blood_cli.ExitError { message: "cannot read IVF file: $e" } }
+    }
+}
+
+/// read_stream_header reads chunks until the 32-byte IVF file header parses.
+priv fn read_stream_header(fd: std.os.Fd, mut stream: IvfStream) -> media.ivfreader.FileHeader
+    needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    // Pull bounded chunks until the header is complete or EOF arrives.
+    loop {
+        let parsed = try stream.reader.file_header()
+        match move parsed {
+            .Ok(.Some(header)) => return header,
+            .Ok(.None) => {
+                if !read_more(fd, mut stream)? { fail blood_cli.ExitError { message: "empty IVF file" } }
+            }
+            .Err(e) => { fail blood_cli.ExitError { message: "invalid IVF header: $e" } }
+        }
+    }
+}
+
+/// read_stream_frame reads chunks until the next IVF frame parses or EOF arrives.
+priv fn read_stream_frame(fd: std.os.Fd, mut stream: IvfStream) -> Option<media.ivfreader.Frame>
+    needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    // Pull bounded chunks until a full frame is available or EOF finishes the stream.
+    loop {
+        let fetched = try stream.reader.next()
+        match move fetched {
+            .Ok(.Some(frame)) => return .Some(frame),
+            .Ok(.None) => {
+                // Recheck after finish so the reader can reject a partial frame at EOF.
+                if stream.eof { return .None }
+                let _ = read_more(fd, mut stream)?
+            }
+            .Err(e) => { fail blood_cli.ExitError { message: "invalid IVF frame: $e" } }
+        }
+    }
+}
+
+/// codec_from_name maps a CLI codec flag to an ivfwriter Codec.
+pub fn codec_from_name(name: str) -> Option<media.ivfwriter.Codec> {
+    match name.ascii_lower_str() {
+        "vp8" => .Some(.Vp8),
+        "vp9" => .Some(.Vp9),
+        "av1" => .Some(.Av1),
+        _ => .None,
+    }
+}
+
+/// codec_from_fourcc maps an IVF FourCC header string to an ivfwriter Codec.
+pub fn codec_from_fourcc(four_cc: str) -> Option<media.ivfwriter.Codec> {
+    match four_cc {
+        "VP80" => .Some(.Vp8),
+        "VP90" => .Some(.Vp9),
+        "AV01" => .Some(.Av1),
+        _ => .None,
+    }
+}
+
+/// media_codec_for returns the negotiated media_engine.Codec for an IVF codec.
+pub fn media_codec_for(codec: media.ivfwriter.Codec) -> media_engine.Codec {
+    let mime = match codec {
+        .Vp8 => media_engine.MIME_VP8,
+        .Vp9 => media_engine.MIME_VP9,
+        .Av1 => media_engine.MIME_AV1,
+    }
+    media_engine.Codec { mime_type: mime, clock_rate: SAMPLE_RATE_VIDEO }
+}
+
+/// ivf_frame_duration_ns returns the pacing duration for one frame using u64 arithmetic to avoid overflow.
+pub fn ivf_frame_duration_ns(header: media.ivfreader.FileHeader, fps_override: u64) -> u64 {
+    // Use an explicit frame rate override, or compute from u64 timebase fields without overflow.
+    if fps_override > 0 { return std.num.max(1, NANOS_PER_SECOND / fps_override) }
+    let num = header.timebase_numerator.to_u64()
+    let den = header.timebase_denominator.to_u64()
+    if num == 0 || den == 0 || den > 120 * num { return DEFAULT_FRAME_NS }
+    let ns = num * NANOS_PER_SECOND / den
+    if ns == 0 { DEFAULT_FRAME_NS } else { ns }
+}
+
+/// open_input_file opens an existing IVF file for reading.
+pub fn open_input_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => { fail blood_cli.ExitError { message: "cannot open $path: $e" } }
+    }
+}
+
+/// create_output_file opens a new file for reading and writing, failing if the path already exists.
+pub fn create_output_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    let opened = try std.sys.Fs.open(path, .ReadWriteCreateNew)
+    match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => { fail blood_cli.ExitError { message: "cannot create $path (refusing to overwrite existing file): $e" } }
+    }
+}
+
+/// run_play_from_disk offers an IVF video track over copy/paste SDP and streams paced frames.
+pub fn run_play_from_disk(path: str, fps_override: u64, stun_urls: [str], loopback: bool, timeout_ns: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { blood_cli.ExitError } {
+    // Open the IVF file once and close it via defer on every exit path.
+    let fd = open_input_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stream = new_ivf_stream()
+    let header = read_stream_header(fd, mut stream)?
+    let ivf_codec = codec_from_fourcc(header.four_cc)
+        ?? fail blood_cli.ExitError { message: "unsupported IVF codec ${header.four_cc} (supported: VP80, VP90, AV01)" }
+
+    // Start the shared Api and run the sending session.
+    let api = make_api(loopback)?
+    defer blood_webrtc.close(move api)
+    let config = make_configuration(stun_urls)
+    scope {
+        let serving = fork { blood_webrtc.serve(api) }
+        let outcome = try play_session(api, config, fd, header, mut stream, ivf_codec, fps_override, timeout_ns)
+        blood_webrtc.stop(api)
+        std.tasks.Task.join_ok(move serving)
+        outcome?
+    }
+}
+
+/// play_session negotiates as sender offerer, waits for connection, and writes all IVF frames.
+priv fn play_session(
+    api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd,
+    header: media.ivfreader.FileHeader, mut stream: IvfStream, ivf_codec: media.ivfwriter.Codec, fps_override: u64, timeout_ns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+    fails { blood_cli.ExitError } {
+    // Create the sender PeerConnection and attach the outgoing video track.
+    let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()
+        ?? fail blood_cli.ExitError { message: "cannot create peer connection" }
+    defer pc.free()
+    let info = media_pipeline.track.TrackInfo { id: "video", stream_id: "blood-webrtc", codec: media_codec_for(ivf_codec) }
+    let tx = (try pc.add_track(info)).ok() ?? fail blood_cli.ExitError { message: "cannot add video track" }
+
+    // Offer the track and gather candidates before printing the base64 JSON offer.
+    let offer = (try pc.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
+    if (try pc.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply local offer" } }
+    let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
+    std.sys.Stdio.eprintln("Copy this base64 offer to save-to-disk or a browser, then paste the base64 answer:")
+    write_out_line(encode_signal(full))?
+
+    // Read the receiver answer directly so stdin never keeps the process alive after playback.
+    let answer = (try read_signal_stdin(.Answer)).ok() ?? fail blood_cli.ExitError { message: "no valid answer received" }
+    if (try pc.set_remote_description(answer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote answer" } }
+    wait_connected(pc, timeout_ns)?
+    let sent = send_ivf_frames(pc, tx, info, fd, header, mut stream, fps_override)?
+    std.sys.Stdio.eprintln("sent $sent frames")
+    let _ = pc.graceful_close()
+}
+
+/// wait_connected drains events until the PeerConnection reports Connected or fails.
+pub fn wait_connected(pc: blood_webrtc.PeerConnection, timeout_ns: u64)
+    needs { std.sys.Clock } fails { blood_cli.ExitError } {
+    // Block on pc.recv up to the remaining connection deadline.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    while pc.connection_state() != .Connected {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail blood_cli.ExitError { message: "timed out waiting for connection" } }
+        match try pc.recv(deadline - now) {
+            .Ok(.ConnectionStateChanged { state: .Connected }) => return,
+            .Ok(.ConnectionStateChanged { state: .Failed }) => { fail blood_cli.ExitError { message: "connection failed" } }
+            .Ok(.ConnectionStateChanged { state: .Closed }) => { fail blood_cli.ExitError { message: "connection closed" } }
+            .Ok(_) => {}
+            .Err(.Timeout) => { fail blood_cli.ExitError { message: "timed out waiting for connection" } }
+            .Err(.Closed) => { fail blood_cli.ExitError { message: "connection closed" } }
+        }
+    }
+}
+
+/// send_ivf_frames binds a StaticSample track and streams paced frames from fd over pc.
+pub fn send_ivf_frames(
+    pc: blood_webrtc.PeerConnection, tx: u64, info: media_pipeline.track.TrackInfo, fd: std.os.Fd,
+    header: media.ivfreader.FileHeader, mut stream: IvfStream, fps_override: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
+    // Bind a StaticSample source to the settled transceiver.
+    let made = try media_pipeline.track.StaticSample.new(info.clone(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })
+    let source = (move made).ok() ?? fail blood_cli.ExitError { message: "unsupported codec payloader" }
+    if (try pc.bind_track(tx, 0, mut source)).is_err() { fail blood_cli.ExitError { message: "cannot bind video track" } }
+    let duration_ns = ivf_frame_duration_ns(header, fps_override)
+    let next_at = std.sys.Clock.now()
+    let sent: u64 = 0
+
+    // Stream each bounded-read frame, drain inbound events, and sleep until the next frame deadline.
+    loop {
+        let .Some(frame) = read_stream_frame(fd, mut stream)? else { break }
+        if (try pc.write_sample(mut source, media_pipeline.track.Sample { data: frame.data, duration: duration_ns })).is_err() {
+            fail blood_cli.ExitError { message: "failed to write video sample" }
+        }
+        sent += 1
+        while (try pc.recv(0)) is .Ok(_) {}
+        next_at = next_at.saturating_add(duration_ns)
+        let now = std.sys.Clock.now()
+        if next_at > now {
+            //bloodstyle:timer deadline
+            std.sys.Clock.sleep(std.time.nanos(next_at - now))
+        }
+    }
+    let _ = pc.unbind_track(tx, 0, mut source)
+    sent
+}
+
+/// run_save_to_disk answers an offered video track and writes received IVF frames without overwriting existing files.
+pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopback: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { blood_cli.ExitError } {
+    // Create the output file once and borrow its descriptor so defer closes it on every exit path.
+    let fd = create_output_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let api = make_api(loopback)?
+    defer blood_webrtc.close(move api)
+    let config = make_configuration(stun_urls)
+    scope {
+        let serving = fork { blood_webrtc.serve(api) }
+        let outcome = try save_session(api, config, fd, options)
+        blood_webrtc.stop(api)
+        std.tasks.Task.join_ok(move serving)
+        match outcome {
+            .Ok(frames) => std.sys.Stdio.eprintln("saved $frames frames to $path"),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// save_session answers a pasted sender offer and writes received IVF frames to fd.
+priv fn save_session(
+    api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd, options: SaveOptions,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+    fails { blood_cli.ExitError } {
+    // Create the receiver PeerConnection and configure the intended video transceiver.
+    let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()
+        ?? fail blood_cli.ExitError { message: "cannot create peer connection" }
+    defer pc.free()
+    let tx = (try pc.add_transceiver(.Video, .RecvOnly)).ok() ?? fail blood_cli.ExitError { message: "cannot add receive transceiver" }
+    if (try pc.set_codec_preferences(tx, [media_codec_for(options.codec)])).is_err() { fail blood_cli.ExitError { message: "cannot set codec preference" } }
+
+    // Read and apply the sender offer directly so stdin never keeps the process alive.
+    std.sys.Stdio.eprintln("Paste the sender base64 offer:")
+    let offer = (try read_signal_stdin(.Offer)).ok() ?? fail blood_cli.ExitError { message: "no valid offer received" }
+    if (try pc.set_remote_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote offer" } }
+
+    // Create, gather, and print the encoded answer, then record only the intended video track.
+    let answer = (try pc.create_answer()).ok() ?? fail blood_cli.ExitError { message: "cannot create answer" }
+    if (try pc.set_local_description(answer)).is_err() { fail blood_cli.ExitError { message: "cannot apply local answer" } }
+    let full = (try gather_local_description(pc, options.timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
+    std.sys.Stdio.eprintln("Copy this base64 answer to play-from-disk:")
+    write_out_line(encode_signal(full))?
+    let frames = receive_ivf_frames(pc, fd, tx, options)?
+    let _ = pc.graceful_close()
+    frames
+}
+
+/// receive_ivf_frames buffers incoming RTP packets via SampleBuilder, writes IVF frames, flushes, and patches the header.
+pub fn receive_ivf_frames(pc: blood_webrtc.PeerConnection, fd: std.os.Fd, target_transceiver: u64, options: SaveOptions) -> u64
+    needs { std.sys.Fs, std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
+    // Write the placeholder IVF header before reading incoming RTP packets.
+    let writer_opts = media.ivfwriter.Options {
+        codec: options.codec, width: options.width, height: options.height, timebase_numerator: 1, timebase_denominator: options.fps,
+    }
+    let writer = (try media.ivfwriter.Writer.new(writer_opts)).ok()
+        ?? fail blood_cli.ExitError { message: "invalid IVF writer options" }
+    if (try std.sys.Fs.write_all(fd, writer.file_header())).is_err() {
+        fail blood_cli.ExitError { message: "cannot write IVF header" }
+    }
+
+    // Reorder incoming packets through SampleBuilder keeping raw packets for ivfwriter.
+    let sb_opts = media.samplebuilder.Options {
+        max_late: MAX_LATE_PACKETS, sample_rate: SAMPLE_RATE_VIDEO, max_delay_millis: .Some(MAX_DELAY_MILLIS), keep_packets: true,
+    }
+    let frames = match options.codec {
+        .Vp8 => {
+            let vp8 = media.samplebuilder.SampleBuilder.new(media.samplebuilder.Vp8Depacketizer {}, sb_opts)
+            drain_with_builder(pc, fd, target_transceiver, mut writer, mut vp8, options)?
+        }
+        .Vp9 => {
+            let vp9 = media.samplebuilder.SampleBuilder.new(media.samplebuilder.Vp9Depacketizer {}, sb_opts)
+            drain_with_builder(pc, fd, target_transceiver, mut writer, mut vp9, options)?
+        }
+        .Av1 => {
+            let av1 = media.samplebuilder.SampleBuilder.new(rtp.codecs.Av1Depacketizer.new(), sb_opts)
+            drain_with_builder(pc, fd, target_transceiver, mut writer, mut av1, options)?
+        }
+    }
+
+    // Finalize the frame count field in the IVF header and refuse empty captures.
+    let patch = writer.finish()
+    if (try std.sys.Fs.write_at(fd, patch.offset, patch.data)).is_err() {
+        fail blood_cli.ExitError { message: "cannot finalize IVF frame count" }
+    }
+    if frames == 0 { fail blood_cli.ExitError { message: "received 0 frames" } }
+    frames
+}
+
+/// drain_with_builder feeds only the target video track into SampleBuilder until stop conditions trigger.
+priv fn drain_with_builder<D: media.samplebuilder.Depacketizer>(
+    pc: blood_webrtc.PeerConnection, fd: std.os.Fd, target_transceiver: u64, mut writer: media.ivfwriter.Writer,
+    mut builder: media.samplebuilder.SampleBuilder<D>, options: SaveOptions,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
+    // Track start and idle deadlines along with written frame count.
+    let start_deadline = std.sys.Clock.now().saturating_add(options.timeout_ns)
+    let last_packet_at: Option<u64> = .None
+    let frames: u64 = 0
+
+    // Loop until max_frames, idle timeout after media starts, overall timeout, or close.
+    loop {
+        if options.max_frames > 0 && frames >= options.max_frames { break }
+        let now = std.sys.Clock.now()
+        let deadline = if last_packet_at is .Some(last) { last.saturating_add(options.idle_ns) } else { start_deadline }
+        if now >= deadline { break }
+        match try pc.recv(deadline - now) {
+            .Ok(.TrackStarted { transceiver, track }) if transceiver == target_transceiver && track == 0 => {
+                if (try pc.request_key_frame(transceiver, track)).is_err() { continue }
+            }
+            .Ok(.Media { transceiver, track, packet, .. }) if transceiver == target_transceiver && track == 0 => {
+                last_packet_at = .Some(std.sys.Clock.now())
+                builder.push(packet.clone())
+                frames = flush_ready_samples(fd, mut writer, mut builder, frames, options.max_frames)?
+            }
+            .Ok(.ConnectionStateChanged { state: .Closed | .Failed }) => break,
+            .Ok(_) => {}
+            .Err(.Timeout) => break,
+            .Err(.Closed) => break,
+        }
+    }
+
+    // Flush any trailing complete sample while still honoring max_frames.
+    if options.max_frames == 0 || frames < options.max_frames {
+        builder.flush()
+        frames = flush_ready_samples(fd, mut writer, mut builder, frames, options.max_frames)?
+    }
+    frames
+}
+
+/// flush_ready_samples writes completed samples' RTP packets through writer while enforcing max_frames.
+priv fn flush_ready_samples<D: media.samplebuilder.Depacketizer>(
+    fd: std.os.Fd, mut writer: media.ivfwriter.Writer, mut builder: media.samplebuilder.SampleBuilder<D>, frames: u64, max_frames: u64,
+) -> u64 needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    let written = frames
+    while (max_frames == 0 || written < max_frames) && builder.pop() is .Some(sample) {
+        for pkt in move sample.packets {
+            if max_frames > 0 && written >= max_frames { return written }
+            let pushed = try writer.push(pkt)
+            let chunk = match move pushed {
+                .Ok(bytes) => bytes,
+                .Err(e) => { fail blood_cli.ExitError { message: "cannot encode IVF frame: $e" } }
+            }
+            if !chunk.is_empty() {
+                if (try std.sys.Fs.write_all(fd, chunk)).is_err() {
+                    fail blood_cli.ExitError { message: "cannot write IVF frame bytes" }
+                }
+                written += 1
+            }
+        }
+    }
+    written
+}

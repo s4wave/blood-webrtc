@@ -136,6 +136,25 @@ Pion part when Go is missing.
 `interop/peer` tests whole peer connections against Pion WebRTC in the same
 way, with data, media, ICE restarts, a rollback and a TURN server.
 
+## Command-line tool
+
+Build the `webrtc` binary from `cmd/webrtc`:
+
+```bash
+blood build cmd/webrtc -o webrtc
+```
+
+- `data-channel`: Interactive chat using base64 JSON `{type, sdp}` with gathered ICE candidates. Default mode reads a pasted offer and prints the answer. Pass `--offer` to print an offer and read the answer instead.
+  `./webrtc data-channel --offer --label chat`
+- `pion-to-pion`: Connects two local loopback peers and echoes messages.
+  `./webrtc pion-to-pion --messages 5`
+- `play-from-disk FILE`: Offers an IVF file (`VP80`, `VP90`, or `AV01`), reads the pasted answer, and streams paced frames (`--fps N` overrides the IVF timebase).
+  `./webrtc play-from-disk --fps 30 video.ivf`
+- `save-to-disk FILE`: Reads the pasted offer, prints the answer, buffers the target video track with `SampleBuilder`, writes IVF frames, and patches the frame count header. It refuses to overwrite an existing file and exits non-zero if zero frames arrive. Set `--codec vp8|vp9|av1`, `--width`, `--height`, `--fps`, `--frames`, and `--idle` as needed.
+  `./webrtc save-to-disk --codec vp8 --width 640 --height 480 --fps 30 --frames 30 --idle 5s out.ivf`
+
+Signaling commands include localhost candidates by default. Pass `--loopback=false` to omit them, `--stun URL` (repeatable) for STUN or TURN servers, and `--timeout DURATION` to bound waits.
+
 ## Architecture
 
 `blood-webrtc` separates pure protocol state machines (`caps: []`) from

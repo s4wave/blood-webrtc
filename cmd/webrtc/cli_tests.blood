@@ -1,0 +1,316 @@
+/// Tests for CLI parsing, base64 JSON SDP signaling, file safety, loopback, and IVF roundtrip.
+namespace webrtc_cli
+
+/// make_vp8_ivf builds a small valid IVF file containing VP8 key frames.
+priv fn make_vp8_ivf(frame_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DKIF")
+    out.push_u16_le(0)
+    out.push_u16_le(32)
+    out.push_str("VP80")
+    out.push_u16_le(64)
+    out.push_u16_le(48)
+    out.push_u32_le(30)
+    out.push_u32_le(1)
+    out.push_u32_le(frame_count.to_u32())
+    out.push_u32_le(0)
+    for i in 0..frame_count {
+        let payload: Vec<u8> = [0x10, i.to_u8(), 0x22, 0x33, 0x44, 0x55]
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u64_le(i)
+        out.push_bytes(payload)
+    }
+    out.into_vec()
+}
+
+/// make_vp9_ivf builds a small valid IVF file containing VP9 key frames.
+priv fn make_vp9_ivf(frame_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DKIF")
+    out.push_u16_le(0)
+    out.push_u16_le(32)
+    out.push_str("VP90")
+    out.push_u16_le(64)
+    out.push_u16_le(48)
+    out.push_u32_le(30)
+    out.push_u32_le(1)
+    out.push_u32_le(frame_count.to_u32())
+    out.push_u32_le(0)
+    for i in 0..frame_count {
+        let payload: Vec<u8> = [0x82, 0x49, 0x83, 0x42, 0x00, 0x03, 0xf0, 0x02, 0xf0, i.to_u8(), 0x11, 0x22]
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u64_le(i)
+        out.push_bytes(payload)
+    }
+    out.into_vec()
+}
+
+/// read_all_ivf_frames decodes every frame payload from raw IVF bytes.
+priv fn read_all_ivf_frames(data: [u8]) -> (media.ivfreader.FileHeader, Vec<Vec<u8>>) fails { media.Error, blood_cli.ExitError } {
+    let reader = media.ivfreader.Reader.new()
+    reader.push(data)
+    reader.finish()
+    let header = reader.file_header()? ?? fail blood_cli.ExitError { message: "missing IVF header" }
+    let frames: Vec<Vec<u8>> = []
+    while reader.next()? is .Some(frame) { frames.push(frame.data) }
+    (header, frames)
+}
+
+/// SendJob hands a linear sender connection and input IVF path into a forked task.
+priv linear struct SendJob {
+    /// pc is the sender PeerConnection handle.
+    priv pc: blood_webrtc.PeerConnection
+    /// tx is the outgoing video transceiver index.
+    priv tx: u64
+    /// info describes the video track.
+    priv info: media_pipeline.track.TrackInfo
+    /// in_path locates the input IVF file.
+    priv in_path: str
+    /// fps_override sets the sending frame rate.
+    priv fps_override: u64
+}
+
+/// free_send_job releases the PeerConnection inside a discarded SendJob.
+priv fn free_send_job(move job: SendJob) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    let SendJob { pc, .. } = move job
+    pc.free()
+}
+
+/// run_send_job consumes a SendJob from handoff, streams the IVF file, and reports frames sent.
+priv fn run_send_job(handoff: std.sync.Channel<SendJob>, sent_box: std.sync.Channel<u64>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    if move handoff.try_recv() is .Ok(job) {
+        let SendJob { pc, tx, info, in_path, fps_override } = move job
+        let opened = try open_input_file(in_path)
+        match move opened {
+            .Ok(fd) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                let stream = new_ivf_stream()
+                let parsed = try read_stream_header(fd, mut stream)
+                if parsed is .Ok(header) {
+                    let n = (try send_ivf_frames(pc, tx, info, fd, header, mut stream, fps_override)).ok() ?? 0
+                    let _ = sent_box.try_send(n)
+                }
+            }
+            .Err(_) => {}
+        }
+        pc.free()
+    }
+}
+
+/// run_ivf_pair negotiates two real PeerConnections and transfers an IVF file through SampleBuilder.
+priv fn run_ivf_pair(
+    left: std.sync.Mutex<blood_webrtc.Api>, right: std.sync.Mutex<blood_webrtc.Api>, codec: media.ivfwriter.Codec,
+    in_path: str, width: u16, height: u16, out_fd: std.os.Fd, max_frames: u64,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks, blood_crypto.Native }
+    fails { blood_cli.ExitError } {
+    let made_a = try blood_webrtc.new_peer_connection(left, blood_webrtc.Configuration {})
+    let sender = match move made_a {
+        .Ok(pc) => pc,
+        .Err(e) => { fail blood_cli.ExitError { message: "sender pc: $e" } }
+    }
+    defer sender.free()
+    let made_b = try blood_webrtc.new_peer_connection(right, blood_webrtc.Configuration {})
+    let receiver = match move made_b {
+        .Ok(pc) => pc,
+        .Err(e) => { fail blood_cli.ExitError { message: "receiver pc: $e" } }
+    }
+    defer receiver.free()
+    let info = media_pipeline.track.TrackInfo { id: "video", stream_id: "test", codec: media_codec_for(codec) }
+    let tx = (try sender.add_track(info)).ok() ?? fail blood_cli.ExitError { message: "add_track" }
+    let rx = (try receiver.add_transceiver(.Video, .RecvOnly)).ok() ?? fail blood_cli.ExitError { message: "add_transceiver" }
+    let _ = try receiver.set_codec_preferences(rx, [media_codec_for(codec)])
+    negotiate_media_pair(sender, receiver)?
+
+    // Send on a forked task while receiving through SampleBuilder and ivfwriter.
+    let handoff: std.sync.Channel<SendJob> = std.sync.Channel.unbounded()
+    let sent_box: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer sent_box.release()
+    let job = SendJob { pc: sender.share(), tx, info: info.clone(), in_path: in_path.clone(), fps_override: 120 }
+    match move handoff.try_send(move job) {
+        .Ok(_) => {}
+        .Err(.Full(leftover)) | .Err(.Closed(leftover)) => free_send_job(move leftover),
+    }
+    let save_opts = SaveOptions {
+        codec, width, height, fps: 30,
+        max_frames, idle_ns: 2_000_000_000, timeout_ns: 10_000_000_000,
+    }
+    let saved_res: Result<u64, blood_cli.ExitError> = .Ok(0)
+    scope {
+        let sender_task = fork { run_send_job(handoff, sent_box) }
+        saved_res = try receive_ivf_frames(receiver, out_fd, rx, save_opts)
+        std.tasks.Task.join_ok(move sender_task)
+    }
+    handoff.close_drain { move leftover => free_send_job(move leftover) }
+    let sent = sent_box.recv_timeout(1_000_000_000).ok() ?? 0
+    let _ = sender.graceful_close()
+    let _ = receiver.graceful_close()
+    (sent, saved_res?)
+}
+
+/// negotiate_media_pair exchanges gathered base64 JSON SDP with sender offering and receiver answering.
+priv fn negotiate_media_pair(sender: blood_webrtc.PeerConnection, receiver: blood_webrtc.PeerConnection)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { blood_cli.ExitError } {
+    let offer = (try sender.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "create_offer" }
+    if (try sender.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "sender set_local" } }
+    let offer_sig = encode_signal((try gather_local_description(sender, 10_000_000_000)).ok() ?? fail blood_cli.ExitError { message: "offer gather" })
+    let remote_offer = (try decode_signal(offer_sig)).ok() ?? fail blood_cli.ExitError { message: "decode offer" }
+    if (try receiver.set_remote_description(remote_offer)).is_err() { fail blood_cli.ExitError { message: "receiver set_remote" } }
+    let answer = (try receiver.create_answer()).ok() ?? fail blood_cli.ExitError { message: "create_answer" }
+    if (try receiver.set_local_description(answer)).is_err() { fail blood_cli.ExitError { message: "receiver set_local" } }
+    let answer_sig = encode_signal((try gather_local_description(receiver, 10_000_000_000)).ok() ?? fail blood_cli.ExitError { message: "answer gather" })
+    let remote_answer = (try decode_signal(answer_sig)).ok() ?? fail blood_cli.ExitError { message: "decode answer" }
+    if (try sender.set_remote_description(remote_answer)).is_err() { fail blood_cli.ExitError { message: "sender set_remote" } }
+    wait_connected(sender, 10_000_000_000)?
+    wait_connected(receiver, 10_000_000_000)?
+}
+
+/// run_ivf_roundtrip sends an IVF file over real PeerConnections and verifies payloads byte-for-byte.
+priv fn run_ivf_roundtrip(codec: media.ivfwriter.Codec, data: Vec<u8>, expected_four_cc: str, send_count: u64, max_frames: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { blood_cli.ExitError, std.sys.IoError, media.Error } {
+    let dir = std.r#test.TempDir.with_prefix("webrtc-ivf")?
+    defer dir.close_quiet()
+    let in_path = std.path.join(dir.path(), "in.ivf")
+    let out_path = std.path.join(dir.path(), "out.ivf")
+    std.sys.Fs.write(in_path, data)?
+
+    // Open two real loopback Apis and serve them while streaming input to output.
+    let left_s = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    let right_s = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    let left = (try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move left_s })).ok() ?? fail blood_cli.ExitError { message: "left open" }
+    defer blood_webrtc.close(move left)
+    let right = (try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move right_s })).ok() ?? fail blood_cli.ExitError { message: "right open" }
+    defer blood_webrtc.close(move right)
+    let out_fd = create_output_file(out_path)?
+    defer std.sys.Fs.close_quiet(move out_fd)
+    scope {
+        let s1 = fork { blood_webrtc.serve(left) }
+        let s2 = fork { blood_webrtc.serve(right) }
+        let outcome = try run_ivf_pair(left, right, codec, in_path, 64, 48, out_fd, max_frames)
+        blood_webrtc.stop(left)
+        blood_webrtc.stop(right)
+        std.tasks.Task.join_ok(move s1)
+        std.tasks.Task.join_ok(move s2)
+        let (sent, saved) = outcome?
+        assert sent == send_count
+        assert saved == (if max_frames > 0 { max_frames } else { send_count })
+    }
+
+    // Compare header and every saved frame payload byte-for-byte with the input.
+    let expected_count = if max_frames > 0 { max_frames } else { send_count }
+    let (_, in_frames) = read_all_ivf_frames(data)?
+    let (out_header, out_frames) = read_all_ivf_frames(std.sys.Fs.read(out_path)?)?
+    assert out_header.four_cc == expected_four_cc
+    assert out_header.width == 64 && out_header.height == 48
+    assert out_header.frame_count == expected_count.to_u32()
+    assert out_frames.len() == expected_count
+    for i in 0..expected_count { assert out_frames[i] == in_frames[i] }
+}
+
+test "cli resolves all four commands and validates args and numeric bounds" {
+    let app = build()
+    assert blood_cli.resolve(app, ["data-channel", "--offer", "--label", "hi"], []) is .Run(_)
+    assert blood_cli.resolve(app, ["pion-to-pion", "--messages", "3"], []) is .Run(_)
+    assert blood_cli.resolve(app, ["play-from-disk", "in.ivf"], []) is .Run(_)
+    assert blood_cli.resolve(app, ["save-to-disk", "--codec", "vp9", "--frames", "5", "out.ivf"], []) is .Run(_)
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        assert blood_cli.run(app, ["play-from-disk"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["play-from-disk", "a.ivf", "b.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["play-from-disk", "--fps", "2000000000", "a.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "a.ivf", "b.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--width", "0", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--width", "70000", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--height", "0", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--height", "70000", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--fps", "0", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["save-to-disk", "--fps", "5000000000", "out.ivf"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["data-channel", "extra"], []) { action, ctx => try perform(action, ctx) }.code == 2
+        assert blood_cli.run(app, ["pion-to-pion", "extra"], []) { action, ctx => try perform(action, ctx) }.code == 2
+    }
+}
+
+test "ivf_frame_duration_ns handles large timebase numerators without overflow" {
+    let huge = media.ivfreader.FileHeader { four_cc: "VP80", width: 64, height: 48, timebase_denominator: std.u32.MAX, timebase_numerator: std.u32.MAX, frame_count: 1 }
+    assert ivf_frame_duration_ns(huge, 0) == 1_000_000_000
+    let zero = media.ivfreader.FileHeader { four_cc: "VP80", width: 64, height: 48, timebase_denominator: 0, timebase_numerator: 0, frame_count: 1 }
+    assert ivf_frame_duration_ns(zero, 0) == DEFAULT_FRAME_NS
+}
+
+test "base64 JSON SDP roundtrips and rejects invalid input" {
+    let orig = jsep.SessionDescription { kind: .Offer, sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n" }
+    let encoded = encode_signal(orig)
+    let with_ws = "  ${encoded[..10]}\n${encoded[10..]}\r\n"
+    let decoded = decode_signal(with_ws)?
+    assert decoded.kind == .Offer
+    assert decoded.sdp == orig.sdp
+
+    // A pasted SDP without a trailing newline gets one for blood_webrtc's SDP lexer.
+    let no_nl = jsep.SessionDescription { kind: .Answer, sdp: "v=0\ns=-" }
+    assert decode_signal(encode_signal(no_nl))?.sdp == "v=0\ns=-\n"
+
+    // Invalid inputs fail cleanly.
+    assert (try decode_signal("")).is_err()
+    assert (try decode_signal("%%%not-base64%%%")).is_err()
+    assert (try decode_signal(std.enc.base64_str(std.bytes.of_str("not-json"), .Standard))).is_err()
+    assert (try decode_signal(std.enc.base64_str(std.bytes.of_str("{\"type\":\"bogus\",\"sdp\":\"v=0\\n\"}"), .Standard))).is_err()
+    assert (try decode_signal(std.enc.base64_str(std.bytes.of_str("{\"type\":\"offer\"}"), .Standard))).is_err()
+}
+
+test "save-to-disk refuses to overwrite an existing file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-no-overwrite")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "existing.ivf")
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let res = try create_output_file(path)
+        match move res {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                assert false
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "pion-to-pion echoes messages over real local PeerConnections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        let result = run_pion_to_pion(4, "loop", 10_000_000_000)?
+        assert result == LoopbackResult { sent: 4, echoed: 4 }
+    }
+}
+
+test "IVF VP8 play-from-disk and save-to-disk roundtrip byte-for-byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        run_ivf_roundtrip(.Vp8, make_vp8_ivf(6), "VP80", 6, 0)?
+    }
+}
+
+test "IVF VP8 save-to-disk honors --frames cap across flushes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        run_ivf_roundtrip(.Vp8, make_vp8_ivf(6), "VP80", 6, 3)?
+    }
+}
+
+test "IVF VP9 play-from-disk and save-to-disk roundtrip byte-for-byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        run_ivf_roundtrip(.Vp9, make_vp9_ivf(5), "VP90", 5, 0)?
+    }
+}
+
+test "streaming playback rejects a truncated IVF payload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-truncated")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "partial.ivf")
+        let data = make_vp8_ivf(1)
+        std.sys.Fs.write(path, data[0..data.len() - 1].to_vec())?
+        let fd = open_input_file(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stream = new_ivf_stream()
+        let _ = read_stream_header(fd, mut stream)?
+        assert (try read_stream_frame(fd, mut stream)).is_err()
+    }
+}

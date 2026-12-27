@@ -1,0 +1,172 @@
+/// Real two-peer local loopback command using two blood_webrtc Apis over localhost UDP.
+namespace webrtc_cli
+
+/// LoopbackResult reports the outcome of a pion-to-pion loopback exchange.
+@derive(Copy, Eq, Show)
+pub struct LoopbackResult {
+    /// sent is the number of messages sent by the offerer.
+    pub sent: u64
+    /// echoed is the number of echoed messages received by the offerer.
+    pub echoed: u64
+}
+
+/// PeerTag identifies which side emitted an event in the loopback exchange.
+@derive(Copy, Eq)
+priv enum PeerTag {
+    /// Offerer is peer A.
+    Offerer
+    /// Answerer is peer B.
+    Answerer
+}
+
+/// PairEvent carries an event from either loopback peer onto one shared channel.
+priv enum PairEvent {
+    /// Event delivers a PeerConnection event tagged with its side.
+    Event { side: PeerTag, event: peer.Event }
+    /// Closed reports that one side's event queue closed.
+    Closed { side: PeerTag }
+}
+
+/// forward_pair_events drains one PeerConnection into the shared loopback inbox.
+priv fn forward_pair_events(
+    side: PeerTag, handoff: std.sync.Channel<blood_webrtc.PeerConnection>, inbox: std.sync.Channel<PairEvent>,
+) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    let sink = inbox.sink()
+    if move handoff.try_recv() is .Ok(pc) {
+        loop {
+            let received = try pc.recv(LONG_WAIT_NS)
+            match received {
+                .Ok(event) => { let _ = sink.try_send(.Event { side, event: event.clone() }) }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => break,
+            }
+        }
+        pc.free()
+    }
+    let _ = sink.try_send(.Closed { side })
+    sink.release()
+}
+
+/// run_pion_to_pion connects two local PeerConnections and echoes messages across a data channel.
+pub fn run_pion_to_pion(messages: u64, label: str, timeout_ns: u64) -> LoopbackResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { blood_cli.ExitError } {
+    // Bind two separate loopback Apis so each peer owns its sockets and ICE agent.
+    let left_settings = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    let right_settings = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    let left = (try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move left_settings })).ok()
+        ?? fail blood_cli.ExitError { message: "cannot open offerer sockets" }
+    defer blood_webrtc.close(move left)
+    let right = (try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move right_settings })).ok()
+        ?? fail blood_cli.ExitError { message: "cannot open answerer sockets" }
+    defer blood_webrtc.close(move right)
+
+    // Serve both Apis while running the bounded data-channel echo exchange.
+    scope {
+        let serve_left = fork { blood_webrtc.serve(left) }
+        let serve_right = fork { blood_webrtc.serve(right) }
+        let outcome = try run_loopback_exchange(left, right, messages, label, timeout_ns)
+        blood_webrtc.stop(left)
+        blood_webrtc.stop(right)
+        std.tasks.Task.join_ok(move serve_left)
+        std.tasks.Task.join_ok(move serve_right)
+        outcome?
+    }
+}
+
+/// run_loopback_exchange negotiates gathered base64 JSON SDP between two peers and echoes messages.
+priv fn run_loopback_exchange(
+    left: std.sync.Mutex<blood_webrtc.Api>, right: std.sync.Mutex<blood_webrtc.Api>, messages: u64, label: str, timeout_ns: u64,
+) -> LoopbackResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks, blood_crypto.Native }
+    fails { blood_cli.ExitError } {
+    // Create the offerer and answerer PeerConnections.
+    let a = (try blood_webrtc.new_peer_connection(left, blood_webrtc.Configuration {})).ok()
+        ?? fail blood_cli.ExitError { message: "cannot create offerer" }
+    defer a.free()
+    let b = (try blood_webrtc.new_peer_connection(right, blood_webrtc.Configuration {})).ok()
+        ?? fail blood_cli.ExitError { message: "cannot create answerer" }
+    defer b.free()
+
+    // Gather and apply the offer through the base64 JSON signal codec.
+    let ch = (try a.create_data_channel(datachannel.Options { label: label.clone() }, .None)).ok()
+        ?? fail blood_cli.ExitError { message: "cannot create data channel" }
+    let offer = (try a.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
+    if (try a.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply offer" } }
+    let encoded_offer = encode_signal((try gather_local_description(a, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "offer gathering failed" })
+    let decoded_offer = (try decode_signal(encoded_offer)).ok() ?? fail blood_cli.ExitError { message: "offer signal decode failed" }
+    if (try b.set_remote_description(decoded_offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote offer" } }
+
+    // Gather and apply the answer through the base64 JSON signal codec.
+    let answer = (try b.create_answer()).ok() ?? fail blood_cli.ExitError { message: "cannot create answer" }
+    if (try b.set_local_description(answer)).is_err() { fail blood_cli.ExitError { message: "cannot apply answer" } }
+    let encoded_answer = encode_signal((try gather_local_description(b, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "answer gathering failed" })
+    let decoded_answer = (try decode_signal(encoded_answer)).ok() ?? fail blood_cli.ExitError { message: "answer signal decode failed" }
+    if (try a.set_remote_description(decoded_answer)).is_err() { fail blood_cli.ExitError { message: "cannot apply remote answer" } }
+
+    // Forward both peers into one inbox to wait without periodic polling.
+    let inbox: std.sync.Channel<PairEvent> = std.sync.Channel.unbounded()
+    defer inbox.release()
+    let handoff_a: std.sync.Channel<blood_webrtc.PeerConnection> = std.sync.Channel.unbounded()
+    let handoff_b: std.sync.Channel<blood_webrtc.PeerConnection> = std.sync.Channel.unbounded()
+    defer handoff_a.close_drain { move pc => pc.free() }
+    defer handoff_b.close_drain { move pc => pc.free() }
+    send_handle(handoff_a, a.share())
+    send_handle(handoff_b, b.share())
+
+    // Drive the echo exchange until all echoes arrive or the deadline expires.
+    let outcome: Result<LoopbackResult, blood_cli.ExitError> = .Ok(LoopbackResult { sent: 0, echoed: 0 })
+    scope {
+        let task_a = fork { forward_pair_events(.Offerer, handoff_a, inbox) }
+        let task_b = fork { forward_pair_events(.Answerer, handoff_b, inbox) }
+        outcome = try drive_echo(a, b, ch, inbox, messages, timeout_ns)
+        let _ = a.graceful_close()
+        let _ = b.graceful_close()
+        std.tasks.Task.join_ok(move task_a)
+        std.tasks.Task.join_ok(move task_b)
+    }
+    outcome?
+}
+
+/// send_handle puts a shared PeerConnection handle into a handoff channel, freeing it on failure.
+priv fn send_handle(handoff: std.sync.Channel<blood_webrtc.PeerConnection>, move pc: blood_webrtc.PeerConnection)
+    needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    match move handoff.try_send(move pc) {
+        .Ok(_) => {}
+        .Err(.Full(leftover)) | .Err(.Closed(leftover)) => leftover.free(),
+    }
+}
+
+/// drive_echo sends numbered messages from offerer and echoes them from answerer until complete.
+priv fn drive_echo(
+    a: blood_webrtc.PeerConnection, b: blood_webrtc.PeerConnection, ch: u64, inbox: std.sync.Channel<PairEvent>, messages: u64, timeout_ns: u64,
+) -> LoopbackResult needs { std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
+    // Track open state and counts until all echoed messages return.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let sent: u64 = 0
+    let echoed: u64 = 0
+    let a_open = false
+    let b_channel: Option<u64> = .None
+    while echoed < messages {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail blood_cli.ExitError { message: "loopback timed out after $echoed/$messages echoes" } }
+        match inbox.recv_timeout(deadline - now) {
+            .Ok(.Event { side: .Offerer, event: .DataChannelOpened { channel } }) if channel == ch => a_open = true,
+            .Ok(.Event { side: .Offerer, event: .DataChannelMessage { channel, .. } }) if channel == ch => echoed += 1,
+            .Ok(.Event { side: .Answerer, event: .DataChannelAnnounced { channel } }) => b_channel = .Some(channel),
+            .Ok(.Event { side: .Answerer, event: .DataChannelMessage { channel, is_text, data } }) => {
+                let res = if is_text { try b.send_text(channel, std.text.from_utf8_lossy(data)) } else { try b.send(channel, data) }
+                if res.is_err() { fail blood_cli.ExitError { message: "cannot echo message" } }
+            }
+            .Ok(.Closed { .. }) => { fail blood_cli.ExitError { message: "peer closed after $echoed/$messages echoes" } }
+            .Ok(_) => {}
+            .Err(.Timeout) => { fail blood_cli.ExitError { message: "loopback timed out after $echoed/$messages echoes" } }
+            .Err(.Closed) => { fail blood_cli.ExitError { message: "event channel closed after $echoed/$messages echoes" } }
+        }
+        if a_open && b_channel.is_some() && sent < messages {
+            let text = "ping $sent"
+            if (try a.send_text(ch, text)).is_err() { fail blood_cli.ExitError { message: "cannot send message $sent" } }
+            sent += 1
+        }
+    }
+    LoopbackResult { sent, echoed }
+}

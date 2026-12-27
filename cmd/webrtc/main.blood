@@ -1,0 +1,174 @@
+/// Entry point and blood_cli command tree for the blood-webrtc CLI.
+namespace webrtc_cli
+
+/// MAX_FPS_OVERRIDE bounds --fps on play-from-disk so frame duration stays at least 1 ns.
+priv const MAX_FPS_OVERRIDE: u64 = 1_000_000_000
+
+/// AccountHash computes the MD5 key hash required by TURN credentials.
+layer AccountHash: turn.PasswordHash {
+    /// md5 returns the 16-byte MD5 digest of text.
+    fn md5(text: [u8]) -> Vec<u8> { std.crypto.md5(text)[0..16].to_vec() }
+}
+
+/// Action identifies each subcommand exposed by the CLI.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    /// DataChannel runs interactive copy/paste SDP chat over a data channel.
+    DataChannel
+    /// PionToPion connects two local peers and exchanges echo messages.
+    PionToPion
+    /// PlayFromDisk offers an IVF video file and streams paced RTP frames.
+    PlayFromDisk
+    /// SaveToDisk answers an IVF video offer and writes received frames to a new file.
+    SaveToDisk
+}
+
+/// build returns the blood_cli application definition for webrtc.
+pub fn build() -> blood_cli.App<Action> {
+    // Create the root CLI app with version and typo suggestions enabled.
+    let app: blood_cli.App<Action> = blood_cli.App.new(blood_cli.Command {
+        name: "webrtc",
+        usage: "run blood-webrtc examples over real peer connections",
+    })
+    app.version = blood_webrtc.VERSION
+    app.suggest = true
+
+    // Register data-channel and pion-to-pion commands.
+    app.command(blood_cli.Command {
+        name: "data-channel",
+        usage: "chat interactively using Pion base64 JSON SDP",
+        action: .Some(.DataChannel),
+        flags: [
+            .{ name: "offer", value: .Bool(false), usage: "create an offer instead of answering a pasted offer" },
+            .{ name: "label", value: .String("chat"), usage: "data channel `LABEL` when offering" },
+            .{ name: "stun", value: .StringSlice([]), usage: "STUN or TURN server `URL` (repeatable)" },
+            .{ name: "loopback", value: .Bool(true), usage: "include localhost ICE candidates" },
+            .{ name: "timeout", value: .Duration(std.time.seconds(60)), usage: "ICE gathering and signaling timeout" },
+        ],
+    })
+    app.command(blood_cli.Command {
+        name: "pion-to-pion",
+        usage: "connect two local peers and echo messages",
+        action: .Some(.PionToPion),
+        flags: [
+            .{ name: "messages", value: .Uint64(5), usage: "number of echo messages to exchange" },
+            .{ name: "label", value: .String("chat"), usage: "data channel `LABEL`" },
+            .{ name: "timeout", value: .Duration(std.time.seconds(20)), usage: "overall exchange timeout" },
+        ],
+    })
+
+    // Register play-from-disk and save-to-disk media commands.
+    app.command(blood_cli.Command {
+        name: "play-from-disk",
+        usage: "stream an IVF file (VP8, VP9, or AV1) as the offering sender",
+        args_usage: "FILE",
+        action: .Some(.PlayFromDisk),
+        flags: [
+            .{ name: "fps", value: .Uint64(0), usage: "override pacing frame rate (0 uses IVF timebase)" },
+            .{ name: "stun", value: .StringSlice([]), usage: "STUN or TURN server `URL` (repeatable)" },
+            .{ name: "loopback", value: .Bool(true), usage: "include localhost ICE candidates" },
+            .{ name: "timeout", value: .Duration(std.time.seconds(60)), usage: "signaling and connection timeout" },
+        ],
+    })
+    app.command(blood_cli.Command {
+        name: "save-to-disk",
+        usage: "receive a video track and write a new IVF file",
+        args_usage: "FILE",
+        action: .Some(.SaveToDisk),
+        flags: [
+            .{ name: "codec", value: .String("vp8"), usage: "video codec: vp8, vp9, or av1" },
+            .{ name: "frames", value: .Uint64(0), usage: "stop after writing `COUNT` frames (0 stops on idle)" },
+            .{ name: "idle", value: .Duration(std.time.seconds(5)), usage: "stop after idle time once media starts" },
+            .{ name: "width", value: .Uint64(640), usage: "IVF header width in pixels" },
+            .{ name: "height", value: .Uint64(480), usage: "IVF header height in pixels" },
+            .{ name: "fps", value: .Uint64(30), usage: "IVF header frame rate" },
+            .{ name: "stun", value: .StringSlice([]), usage: "STUN or TURN server `URL` (repeatable)" },
+            .{ name: "loopback", value: .Bool(true), usage: "include localhost ICE candidates" },
+            .{ name: "timeout", value: .Duration(std.time.seconds(60)), usage: "signaling and first-packet timeout" },
+        ],
+    })
+    app
+}
+
+/// duration_to_u64 returns a positive duration in nanoseconds, or fails with code 2.
+priv fn duration_to_u64(d: std.time.Duration, name: str) -> u64 fails { blood_cli.ExitError } {
+    if d.ns <= 0 { fail blood_cli.ExitError { code: 2, message: "--$name must be positive" } }
+    d.ns.to_u64()
+}
+
+/// require_no_args fails with code 2 when unexpected positional arguments are present.
+priv fn require_no_args(context: blood_cli.Context) fails { blood_cli.ExitError } {
+    if !context.args().is_empty() { fail blood_cli.ExitError { code: 2, message: "unexpected positional arguments" } }
+}
+
+/// require_file requires exactly one positional FILE argument, or fails with code 2.
+priv fn require_file(context: blood_cli.Context) -> str fails { blood_cli.ExitError } {
+    if context.args().len() != 1 { fail blood_cli.ExitError { code: 2, message: "exactly one FILE argument is required" } }
+    (context.args().first() ?? "").to_owned()
+}
+
+/// require_u16_range validates that value is in [1, 65535] before narrowing to u16.
+priv fn require_u16_range(value: u64, name: str) -> u16 fails { blood_cli.ExitError } {
+    if value == 0 || value > 65535 { fail blood_cli.ExitError { code: 2, message: "--$name must be between 1 and 65535" } }
+    value.to_u16()
+}
+
+/// require_u32_range validates that value is in [1, 4294967295] before narrowing to u32.
+priv fn require_u32_range(value: u64, name: str) -> u32 fails { blood_cli.ExitError } {
+    if value == 0 || value > std.u32.MAX.to_u64() { fail blood_cli.ExitError { code: 2, message: "--$name must be between 1 and 4294967295" } }
+    value.to_u32()
+}
+
+/// perform dispatches the selected CLI action using real PeerConnections.
+priv fn perform(action: Action, context: blood_cli.Context)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { blood_cli.ExitError } {
+    match action {
+        .DataChannel => {
+            require_no_args(context)?
+            let timeout_ns = duration_to_u64(context.duration("timeout"), "timeout")?
+            let options = ChatOptions {
+                is_offer: context.bool("offer"), label: context.string("label"),
+                stun_urls: context.string_slice("stun"), loopback: context.bool("loopback"), timeout_ns,
+            }
+            run_data_channel(options)?
+        }
+        .PionToPion => {
+            require_no_args(context)?
+            let timeout_ns = duration_to_u64(context.duration("timeout"), "timeout")?
+            let result = run_pion_to_pion(context.uint64("messages"), context.string("label"), timeout_ns)?
+            write_out_line("sent=${result.sent} echoed=${result.echoed}")?
+        }
+        .PlayFromDisk => {
+            let file = require_file(context)?
+            let fps = context.uint64("fps")
+            if fps > MAX_FPS_OVERRIDE { fail blood_cli.ExitError { code: 2, message: "--fps must be at most 1000000000" } }
+            let timeout_ns = duration_to_u64(context.duration("timeout"), "timeout")?
+            run_play_from_disk(file, fps, context.string_slice("stun"), context.bool("loopback"), timeout_ns)?
+        }
+        .SaveToDisk => {
+            let file = require_file(context)?
+            let codec = codec_from_name(context.string("codec"))
+                ?? fail blood_cli.ExitError { code: 2, message: "unsupported codec (use vp8, vp9, or av1)" }
+            let width = require_u16_range(context.uint64("width"), "width")?
+            let height = require_u16_range(context.uint64("height"), "height")?
+            let fps = require_u32_range(context.uint64("fps"), "fps")?
+            let options = SaveOptions {
+                codec, width, height, fps, max_frames: context.uint64("frames"),
+                idle_ns: duration_to_u64(context.duration("idle"), "idle")?,
+                timeout_ns: duration_to_u64(context.duration("timeout"), "timeout")?,
+            }
+            run_save_to_disk(file, options, context.string_slice("stun"), context.bool("loopback"))?
+        }
+    }
+}
+
+/// main parses arguments, runs the selected command, flushes output, and returns the exit code.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        let report = blood_cli.run(build(), std.os.args(), std.sys.Env.vars()) { action, context => try perform(action, context) }
+        if !report.stderr.is_empty() { std.sys.Stdio.eprintln(report.stderr.trim_end()) }
+        if (try std.sys.Stdio.write_out(report.stdout)).is_err() { return 1 }
+        report.code
+    }
+}

@@ -1,6 +1,6 @@
 Workspace {
     members: [
-        ".", "datachannel", "dtls", "fmtp", "ice", "ice_net", "interceptor", "interceptor/*", "interop/ice", "interop/media", "interop/peer",
+        ".", "cmd/webrtc", "datachannel", "dtls", "fmtp", "ice", "ice_net", "interceptor", "interceptor/*", "interop/ice", "interop/media", "interop/peer",
         "interop/secure",
         "jsep", "mdns", "media", "media_engine", "media_pipeline", "media_pipeline/*", "mux", "peer", "rtcerr", "rtcp", "rtp", "sctp", "sdp", "srtp",
         "stats", "stun", "turn",

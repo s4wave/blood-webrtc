@@ -1,0 +1,93 @@
+namespace interceptor.twcc
+
+/// statuses_of records arrivals of (sequence, microseconds) and returns the reports.
+priv fn reports_of(mut r: Recorder, arrivals: [(u16, i64)]) -> Vec<rtcp.TransportFeedback> {
+    for a in arrivals { r.record(7, a.0, a.1) }
+    r.take_feedback()
+}
+
+test "feedback lists gaps and rounded deltas" {
+    let r = Recorder.new(1)
+    let reports = reports_of(mut r, [(65535, 64100), (1, 64700), (2, 64500)])
+    assert reports == [rtcp.TransportFeedback {
+        sender_ssrc: 1, media_ssrc: 7, base_sequence: 65535, reference_time: 1, feedback_count: 0,
+        statuses: [.Received { delta: 0 }, .NotReceived, .Received { delta: 3 }, .Received { delta: -1 }],
+    }]
+    assert r.take_feedback().is_empty()
+
+    // The next report starts behind the last one and shows what is missing before its first packet.
+    let next = reports_of(mut r, [(5, 200000)])
+    assert next[0].base_sequence == 3 && next[0].feedback_count == 1 && next[0].statuses.len() == 3
+}
+
+test "a late packet is reported again with its neighbors" {
+    let r = Recorder.new(1)
+    let _ = reports_of(mut r, [(10, 0), (12, 1000)])
+    let late = reports_of(mut r, [(11, 2000)])
+    assert late[0].base_sequence == 11 && late[0].statuses == [.Received { delta: 8 }, .Received { delta: -4 }]
+}
+
+test "a pause that no delta can state starts another report" {
+    let r = Recorder.new(1)
+    let reports = reports_of(mut r, [(1, 0), (2, 9_000_000), (3, 9_000_250)])
+    assert reports.len() == 2
+    assert reports[1].base_sequence == 2 && reports[1].reference_time == 140 && reports[1].feedback_count == 1
+}
+
+test "a duplicate keeps its first arrival" {
+    let r = Recorder.new(1)
+    assert reports_of(mut r, [(1, 0), (1, 5000), (2, 250)])[0].statuses == [.Received { delta: 0 }, .Received { delta: 1 }]
+}
+
+test "arrivals follow jumps, reordering and age" {
+    let a = Arrivals.new()
+    a.add(1000, 1)
+    a.add(990, 2)
+    a.add(1500, 3)
+    assert a.begin == 990 && a.end == 1501 && a.times.len() == 512
+    assert a.time_of(990) == 2 && a.time_of(1000) == 1 && a.time_of(1200) == MISSING && a.time_of(1501) == MISSING
+
+    // Packets that are too far behind are ignored, and a long jump drops everything.
+    a.add(1500 - 40000, 4)
+    assert a.begin == 990
+    a.add(1500 + 33000, 5)
+    assert a.begin == 34500 && a.end == 34501
+    a.add(34501, 6)
+    a.drop_old(34501, 5)
+    assert a.begin == 34501 && a.times.len() < 512
+}
+
+test "arrivals never outgrow the window" {
+    let a = Arrivals.new()
+    for i in 0..100000i64 { a.add(i * 7, i) }
+    assert a.end - a.begin <= MAX_PACKETS && a.times.len() == 32768
+}
+
+test "the sequencer numbers packets across streams" {
+    let s = Sequencer.new()
+    let extensions: Vec<interceptor.HeaderExtension> = [interceptor.HeaderExtension { id: 5, uri: sdp.URI_TRANSPORT_CC }]
+    s.bind_local(interceptor.Stream { ssrc: 1, clock_rate: 1, extensions: extensions.clone(), repair: .Some(interceptor.Repair { ssrc: 2, payload_type: 97 }) }, 0)
+    s.bind_local(interceptor.Stream { ssrc: 3, clock_rate: 1 }, 0)
+    let got: Vec<Option<Vec<u8>>> = []
+    for ssrc in [1u32, 3, 2] {
+        let p = rtp.Packet { header: rtp.Header { payload_type: 0, sequence_number: 0, timestamp: 0, ssrc }, payload: [] }
+        s.write_rtp(mut p, 0)?
+        got.push(p.header.extensions.get(5))
+    }
+    assert got == [.Some([0, 0]), .None, .Some([0, 1])]
+}
+
+test "the reporter rests while nothing arrives" {
+    let r = Reporter.new(1, DEFAULT_INTERVAL)
+    r.bind_remote(interceptor.Stream { ssrc: 3, clock_rate: 1, extensions: [interceptor.HeaderExtension { id: 5, uri: sdp.URI_TRANSPORT_CC }] }, 0)
+    let p = rtp.Packet { header: rtp.Header { payload_type: 0, sequence_number: 0, timestamp: 0, ssrc: 3 }, payload: [] }
+    r.read_rtp(p, 50)
+    assert r.next_deadline().is_none()
+    p.header.extensions.set(5, [1, 2])?
+    r.read_rtp(p, 50)
+    assert r.next_deadline() == .Some(50 + DEFAULT_INTERVAL)
+    let out = interceptor.Outbox {}
+    r.on_deadline(50 + DEFAULT_INTERVAL, mut out)
+    assert out.rtcp.len() == 1 && r.next_deadline().is_none()
+    if out.rtcp[0][0] is .TransportFeedback(f) { assert f.base_sequence == 258 && f.reference_time == 0 } else { assert false }
+}

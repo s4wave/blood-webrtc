@@ -1,0 +1,66 @@
+/// ReceiverReports tells senders how their streams arrive.
+namespace interceptor.report
+
+/// ReceiverReports measures the incoming streams and reports them at an interval.
+pub struct ReceiverReports {
+    /// ssrc identifies this participant in the reports.
+    priv ssrc: u32
+    /// streams holds the incoming streams.
+    priv streams: Map<u32, Incoming>
+    /// timer runs while streams exist.
+    priv timer: interceptor.Timer
+}
+
+/// new returns a reporter without streams.
+pub fn ReceiverReports.new(ssrc: u32, interval: u64) -> ReceiverReports {
+    ReceiverReports { ssrc, streams: Map.new(), timer: interceptor.Timer.new(interval) }
+}
+
+impl interceptor.Interceptor for ReceiverReports {
+    /// bind_remote starts to measure a stream.
+    fn bind_remote(mut x: Self, stream: interceptor.Stream, now: u64) {
+        x.streams.insert(stream.ssrc, Incoming.new(stream.clock_rate))
+        x.timer.arm(now)
+    }
+    /// unbind_remote forgets a stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        let _ = x.streams.remove(ssrc)
+        if x.streams.is_empty() { x.timer.disarm() }
+    }
+    /// read_rtp measures a packet.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        let .Some(at) = x.streams.index_of_opt(packet.header.ssrc) else { return }
+        let streams = x.streams.values_view_mut()
+        streams[at].record(packet.header, now)
+    }
+    /// read_rtcp remembers sender reports.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: interceptor.Outbox) {
+        for packet in packets {
+            let .SenderReport(report) = packet else { continue }
+            let .Some(at) = x.streams.index_of_opt(report.ssrc) else { continue }
+            let streams = x.streams.values_view_mut()
+            streams[at].note_sender_report(report.ntp_time, now)
+        }
+    }
+    /// next_deadline returns the time of the next reports.
+    fn next_deadline(x: Self) -> Option<u64> {
+        x.timer.due()
+    }
+    /// on_deadline reports every stream that has started.
+    fn on_deadline(mut x: Self, now: u64, mut out: interceptor.Outbox) {
+        // Keep the interval going.
+        if !x.timer.expire(now) { return }
+        x.timer.arm(now)
+
+        // Fill datagrams with one report each, because a report holds as many blocks as fit any path.
+        let blocks: Vec<rtcp.ReceptionReport> = []
+        for i in 0..x.streams.len() {
+            let ssrc = x.streams.keys_view()[i]
+            let streams = x.streams.values_view_mut()
+            let .Some(block) = streams[i].take_block(ssrc, now) else { continue }
+            blocks.push(block)
+            if blocks.len() == rtcp.MAX_COUNT { out.rtcp.push([.ReceiverReport(rtcp.ReceiverReport { ssrc: x.ssrc, reports: std.mem.take(mut blocks) })]) }
+        }
+        if !blocks.is_empty() { out.rtcp.push([.ReceiverReport(rtcp.ReceiverReport { ssrc: x.ssrc, reports: move blocks })]) }
+    }
+}

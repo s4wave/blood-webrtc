@@ -1,0 +1,60 @@
+/// Jitter estimates how unevenly packets arrive, as RFC 3550 section 6.4.1 describes.
+namespace interceptor
+
+/// Arrival is when a packet arrived and when it was sampled.
+@derive(Copy)
+priv struct Arrival {
+    /// time is the arrival time.
+    priv time: u64
+    /// timestamp is the RTP timestamp.
+    priv timestamp: u32
+}
+
+/// Jitter is the running estimate for one stream.
+@derive(Copy)
+pub struct Jitter {
+    /// clock_rate is the rate of the RTP timestamps in hertz.
+    priv clock_rate: u32
+    /// last is the packet before the next one.
+    priv last: Option<Arrival>
+    /// units is the estimate in units of the RTP timestamp.
+    priv units: f64
+}
+
+/// new returns an estimate of zero.
+pub fn Jitter.new(clock_rate: u32) -> Jitter {
+    Jitter { clock_rate, last: .None, units: 0.0 }
+}
+
+/// record adds a packet to the estimate.
+pub fn Jitter.record(mut j: Jitter, timestamp: u32, now: u64) {
+    // Remember the packet for the next one.
+    let previous = j.last
+    j.last = .Some(Arrival { time: now, timestamp })
+    let .Some(last) = previous else { return }
+
+    // Compare the spacing at the receiver with the spacing at the sender, whose clock wraps.
+    let received = now.saturating_sub(last.time).to_f64() * j.clock_rate.to_f64() / NANOS_PER_SECOND.to_f64()
+    let sent = timestamp.wrapping_sub(last.timestamp).cast_signed().to_f64()
+    let distance = if received > sent { received - sent } else { sent - received }
+    j.units += (distance - j.units) / 16.0
+}
+
+/// units returns the estimate in units of the RTP timestamp.
+pub fn Jitter.units(j: Jitter) -> u32 {
+    j.units.to_u32()
+}
+
+/// seconds returns the estimate in seconds, or zero for a stream without a clock rate.
+pub fn Jitter.seconds(j: Jitter) -> f64 {
+    if j.clock_rate == 0 { return 0.0 }
+    j.units / j.clock_rate.to_f64()
+}
+
+/// clock_units converts a duration to units of an RTP clock and wraps.
+pub fn clock_units(duration: u64, clock_rate: u32) -> u32 {
+    let rate = clock_rate.to_u64()
+    let whole = (duration / NANOS_PER_SECOND).wrapping_mul(rate)
+    let part = duration % NANOS_PER_SECOND * rate / NANOS_PER_SECOND
+    (whole.wrapping_add(part) & 0xffff_ffff).to_u32()
+}

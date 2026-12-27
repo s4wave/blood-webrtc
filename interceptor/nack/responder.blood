@@ -1,0 +1,109 @@
+/// Responder resends the packets that a receiver asks for.
+namespace interceptor.nack
+
+/// RESEND_MARGIN is the time in nanoseconds beyond the round trip before a packet is resent again.
+priv const RESEND_MARGIN: u64 = 5_000_000
+
+/// Sent is what the responder knows about one outgoing stream.
+priv struct Sent {
+    /// history holds the latest packets.
+    priv history: History
+    /// repair is the stream for retransmissions, or none to repeat packets on the original stream.
+    priv repair: Option<interceptor.Repair>
+    /// round_trip is the mean round trip time in nanoseconds.
+    priv round_trip: i64 = 0
+    /// samples is the number of round trip times in the mean.
+    priv samples: i64 = 0
+}
+
+/// Responder keeps the latest packets of the streams that negotiated nack feedback.
+///
+/// Each stream keeps size packets in memory, about 1.2 MB for 1024 full packets.
+pub struct Responder {
+    /// size is the number of packets that each stream keeps.
+    priv size: u64
+    /// streams holds the outgoing streams.
+    priv streams: Map<u32, Sent>
+    /// next_sequences numbers each retransmission stream and outlives it, because SRTP forbids going back.
+    priv next_sequences: Map<u32, u16>
+}
+
+/// new returns a responder without streams, whose size is a power of two up to 32768.
+pub fn Responder.new(size: u64) -> Responder requires size > 0 && size <= 32768 && size & (size - 1) == 0 {
+    Responder { size, streams: Map.new(), next_sequences: Map.new() }
+}
+
+/// resend sends the requested packets that are still in the history.
+priv fn Responder.resend(mut r: Responder, nack: rtcp.Nack, now: u64, mut out: interceptor.Outbox) {
+    // A packet on its way needs a round trip before the peer can miss it again.
+    let .Some(at) = r.streams.index_of_opt(nack.media_ssrc) else { return }
+    let streams = r.streams.values_view_mut()
+    let interval = std.num.max(streams[at].round_trip, 0).to_u64() + RESEND_MARGIN
+    let repair = streams[at].repair
+
+    // Resend each packet in the order of the request.
+    for sequence in nack.sequences() {
+        let .Some(packet) = streams[at].history.take_for_resend(sequence, now, interval) else { continue }
+        if repair is .Some(stream) { wrap_repair(mut packet, stream, mut r.next_sequences) }
+        out.rtp.push(move packet)
+    }
+}
+
+/// wrap_repair turns a packet into a retransmission, which carries the original sequence number before the payload.
+priv fn wrap_repair(mut packet: rtp.Packet, stream: interceptor.Repair, mut next_sequences: Map<u32, u16>) {
+    // Number the retransmission as it leaves, because SRTP counts wraps from the numbers that it sees.
+    let sequence = next_sequences.get_cloned(stream.ssrc) ?? stream.first_sequence
+    next_sequences.insert(stream.ssrc, sequence.wrapping_add(1))
+
+    // Put the original number in front of the payload and drop the padding.
+    let payload = std.bytes.Bytes.with_capacity(packet.payload.len() + 2)
+    payload.push_u16_be(packet.header.sequence_number)
+    payload.push_bytes(packet.payload)
+    packet.payload = payload.into_vec()
+    packet.padding = 0
+
+    // Move the packet to the other stream.
+    packet.header.sequence_number = sequence
+    packet.header.ssrc = stream.ssrc
+    packet.header.payload_type = stream.payload_type
+}
+
+/// measure adds the round trip times of report blocks to the means of their streams.
+priv fn Responder.measure(mut r: Responder, blocks: [rtcp.ReceptionReport], now: u64) {
+    for block in blocks {
+        let .Some(at) = r.streams.index_of_opt(block.ssrc) else { continue }
+        let .Some(sample) = interceptor.round_trip(block, now) else { continue }
+        let streams = r.streams.values_view_mut()
+        streams[at].samples += 1
+        streams[at].round_trip += (sample.to_i64() - streams[at].round_trip) / streams[at].samples
+    }
+}
+
+impl interceptor.Interceptor for Responder {
+    /// bind_local starts to keep the packets of a stream.
+    fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) {
+        if !stream.accepts_feedback("nack", "") { return }
+        x.streams.insert(stream.ssrc, Sent { history: History.new(x.size), repair: stream.repair })
+    }
+    /// unbind_local drops the packets of a stream.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        let _ = x.streams.remove(ssrc)
+    }
+    /// write_rtp stores a packet.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        let .Some(at) = x.streams.index_of_opt(packet.header.ssrc) else { return }
+        let streams = x.streams.values_view_mut()
+        streams[at].history.add(packet)?
+    }
+    /// read_rtcp answers requests and learns round trip times from reports.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: interceptor.Outbox) {
+        for packet in packets {
+            match packet {
+                .Nack(nack) => x.resend(nack, now, mut out),
+                .ReceiverReport(report) => x.measure(report.reports, now),
+                .SenderReport(report) => x.measure(report.reports, now),
+                _ => {},
+            }
+        }
+    }
+}

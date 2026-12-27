@@ -1,0 +1,15 @@
+/// Round trip times follow from the sender report that a reception report answers.
+namespace interceptor
+
+/// short_ntp returns the middle 32 bits of the NTP time, in units of 1/65536 seconds.
+pub fn short_ntp(now: u64) -> u32 {
+    ((rtp.ntp_from_unix_nanos(now) >> 16) & 0xffff_ffff).to_u32()
+}
+
+/// round_trip returns the round trip time in nanoseconds, or none when the block answers no report or the clocks disagree.
+pub fn round_trip(block: rtcp.ReceptionReport, now: u64) -> Option<u64> {
+    if block.last_sender_report == 0 { return .None }
+    let units = short_ntp(now).wrapping_sub(block.last_sender_report).wrapping_sub(block.delay)
+    if units >= 0x8000_0000 { return .None }
+    .Some((units.to_u64() * NANOS_PER_SECOND) >> 16)
+}

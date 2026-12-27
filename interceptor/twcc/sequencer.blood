@@ -1,0 +1,34 @@
+/// Sequencer numbers outgoing packets across all streams, so that the peer can report on each.
+namespace interceptor.twcc
+
+/// Sequencer writes the transport wide sequence number of each packet.
+pub struct Sequencer {
+    /// next is the number of the next packet and wraps.
+    priv next: u16
+    /// extensions holds the extension identifier of each stream that negotiated the number.
+    priv extensions: Map<u32, u8>
+}
+
+/// new returns a sequencer that starts at zero.
+pub fn Sequencer.new() -> Sequencer {
+    Sequencer { next: 0, extensions: Map.new() }
+}
+
+impl interceptor.Interceptor for Sequencer {
+    /// bind_local starts to number a stream and its retransmissions.
+    fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) {
+        let .Some(id) = stream.extension_id(sdp.URI_TRANSPORT_CC) else { return }
+        x.extensions.insert(stream.ssrc, id)
+        if stream.repair is .Some(repair) { x.extensions.insert(repair.ssrc, id) }
+    }
+    /// unbind_local stops numbering a stream.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        let _ = x.extensions.remove(ssrc)
+    }
+    /// write_rtp numbers a packet.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        let .Some(id) = x.extensions.get_cloned(packet.header.ssrc) else { return }
+        packet.header.extensions.set(id, [(x.next >> 8).to_u8(), (x.next & 255).to_u8()])?
+        x.next = x.next.wrapping_add(1)
+    }
+}

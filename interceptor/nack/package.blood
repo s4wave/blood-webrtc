@@ -1,0 +1,10 @@
+/// interceptor.nack asks for lost packets again and resends those that the peer lost.
+Package {
+    name: "interceptor.nack"
+    deps: [
+        Dep { name: "interceptor", source: .Path { path: ".." } }
+        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
+        Dep { name: "rtcp", source: .Path { path: "../../rtcp" } }
+    ]
+    caps: []
+}

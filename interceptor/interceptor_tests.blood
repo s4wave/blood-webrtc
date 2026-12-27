@@ -1,0 +1,105 @@
+namespace interceptor
+
+/// Tag appends a byte to the payload and refuses packets of one stream.
+@derive(Copy)
+priv struct Tag {
+    /// byte is the mark.
+    priv byte: u8
+    /// refused is the stream that write_rtp refuses.
+    priv refused: u32
+    /// seen counts the control datagrams on their way to the wire.
+    priv seen: u64 = 0
+}
+
+impl Interceptor for Tag {
+    /// write_rtp appends the mark.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        if packet.header.ssrc == x.refused { fail .TooLong }
+        packet.payload.push(x.byte)
+    }
+    /// write_rtcp counts a datagram.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) { x.seen += 1 }
+    /// next_deadline is the mark.
+    fn next_deadline(x: Self) -> Option<u64> { .Some(x.byte.to_u64()) }
+    /// on_deadline sends one packet for each of three streams, and one datagram.
+    fn on_deadline(mut x: Self, now: u64, mut out: Outbox) {
+        for ssrc in 1..4u32 { out.rtp.push(packet_of(ssrc)) }
+        out.rtcp.push([.Goodbye(rtcp.Goodbye { sources: [1] })])
+    }
+}
+
+/// packet_of returns an empty packet of a stream.
+priv fn packet_of(ssrc: u32) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { payload_type: 0, sequence_number: 0, timestamp: 0, ssrc }, payload: [] }
+}
+
+test "a link passes outgoing packets from the application to the wire" {
+    let chain = Link { wire: Tag { byte: 1, refused: 9 }, app: Link { wire: Tag { byte: 2, refused: 9 }, app: Tag { byte: 3, refused: 9 } } }
+    let p = packet_of(1)
+    chain.write_rtp(mut p, 0)?
+    assert p.payload == [3, 2, 1]
+    assert chain.next_deadline() == .Some(1)
+}
+
+test "what a stage sends passes only the stages nearer to the wire" {
+    let chain = Link { wire: Tag { byte: 1, refused: 2 }, app: Link { wire: Tag { byte: 2, refused: 9 }, app: Tag { byte: 3, refused: 9 } } }
+    let out = Outbox {}
+    chain.on_deadline(0, mut out)
+
+    // The wire stage refuses stream 2 of the other two stages, but not its own packets.
+    assert out.rtp.map({ p => p.header.ssrc }) == [1, 2, 3, 1, 3, 1, 3]
+    assert out.rtp.map({ p => p.payload.len() }) == [0, 0, 0, 1, 1, 2, 2]
+    assert out.rtp[6].payload == [2, 1]
+    assert out.rtcp.len() == 3 && chain.wire.seen == 2 && chain.app.wire.seen == 1 && chain.app.app.seen == 0
+}
+
+test "the earliest deadline wins" {
+    assert earliest(.None, .None).is_none()
+    assert earliest(.Some(3), .None) == .Some(3)
+    assert earliest(.None, .Some(4)) == .Some(4)
+    assert earliest(.Some(3), .Some(4)) == .Some(3)
+}
+
+test "a late timer expires once" {
+    let t = Timer.new(10)
+    assert !t.expire(1000)
+    t.arm(5)
+    t.arm(9)
+    assert t.due() == .Some(15) && !t.expire(14) && t.expire(99) && !t.expire(99)
+    t.arm(std.u64.MAX - 1)
+    assert t.due() == .Some(std.u64.MAX)
+    t.disarm()
+    assert t.due().is_none()
+}
+
+test "sequence numbers unwrap forwards and backwards" {
+    let u = SequenceUnwrapper.new()
+    let got: Vec<i64> = []
+    for n in [65534u16, 65535, 0, 2, 65535, 3, 32771, 3] { got.push(u.unwrap(n)) }
+    assert got == [65534, 65535, 65536, 65538, 65535, 65539, 98307, 65539]
+    let low = SequenceUnwrapper.new()
+    assert low.unwrap(1) == 1 && low.unwrap(65535) == 65535
+}
+
+test "jitter ignores even spacing and survives a timestamp wrap" {
+    let j = Jitter.new(8000)
+    for i in 0..10u64 { j.record((0xffff_ff00 + i * 160).to_u32(), i * 20 * NANOS_PER_MILLISECOND) }
+    assert j.units() == 0 && j.seconds() == 0.0
+    j.record((0xffff_ff00u64 + 1600).to_u32(), 220 * NANOS_PER_MILLISECOND)
+    assert j.units() == 10
+    assert Jitter.new(0).seconds() == 0.0
+}
+
+test "clock units keep their precision for days" {
+    assert clock_units(NANOS_PER_SECOND / 2, 90000) == 45000
+    assert clock_units(1000000 * NANOS_PER_SECOND + 1, 90000).to_u64() == 90000000000 & 0xffff_ffff
+}
+
+test "the round trip leaves out the delay at the peer" {
+    let sent = 1_700_000_000 * NANOS_PER_SECOND
+    let block = rtcp.ReceptionReport { ssrc: 1, last_sender_report: short_ntp(sent), delay: 32768 }
+    let .Some(time) = round_trip(block, sent + 600 * NANOS_PER_MILLISECOND) else { assert false; return }
+    assert time > 99 * NANOS_PER_MILLISECOND && time < 101 * NANOS_PER_MILLISECOND
+    assert round_trip(block, sent).is_none()
+    assert round_trip(rtcp.ReceptionReport { ssrc: 1 }, sent).is_none()
+}

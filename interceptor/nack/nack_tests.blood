@@ -1,0 +1,184 @@
+namespace interceptor.nack
+
+/// MS is one millisecond.
+priv const MS: u64 = 1_000_000
+
+/// video returns a stream that negotiated nack feedback.
+priv fn video(ssrc: u32, repair: Option<interceptor.Repair>) -> interceptor.Stream {
+    interceptor.Stream { ssrc, repair, clock_rate: 90000, feedback: [interceptor.Feedback { kind: "nack", parameter: "pli" }, interceptor.Feedback { kind: "nack" }] }
+}
+
+/// media returns a packet with its sequence number as payload.
+priv fn media(ssrc: u32, sequence: u16) -> rtp.Packet {
+    let payload: Vec<u8> = [(sequence >> 8).to_u8(), (sequence & 255).to_u8()]
+    rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: sequence, timestamp: 7, ssrc }, payload: move payload }
+}
+
+/// missing_after returns what a log of 64 packets misses after the arrivals.
+priv fn missing_after(arrivals: [u16], skip: u16) -> Vec<u16> {
+    let log = ReceiveLog.new(64)
+    for n in arrivals { log.add(n) }
+    let missing: Vec<u16> = []
+    log.request_missing(skip, .None, mut missing)
+    missing
+}
+
+/// requested lists the packets that a generator asks for.
+priv fn requested(out: interceptor.Outbox) -> Vec<u16> {
+    let all: Vec<u16> = []
+    for datagram in out.rtcp {
+        for p in datagram { if p is .Nack(n) { all.append_copy(n.sequences()) } }
+    }
+    all
+}
+
+test "a log lists the gaps across a wrap" {
+    assert missing_after([10, 11, 12], 0).is_empty()
+    assert missing_after([10, 13, 12, 16], 0) == [11, 14, 15]
+    assert missing_after([65533, 1], 0) == [65534, 65535, 0]
+    assert missing_after([10, 13, 16], 3) == [11, 12]
+    assert missing_after([10, 12], 5).is_empty()
+}
+
+test "a log forgets what leaves its window" {
+    // Packet 0 through 100 leave a window from 37.
+    assert missing_after([0, 36, 100], 0).len() == 63
+    assert missing_after([0, 100], 0)[0] == 37
+    assert missing_after([0, 100, 36], 0).len() == 63
+    assert missing_after([0, 30000], 0).len() == 63
+
+    // A packet of the window before cannot hide a loss in this one.
+    assert missing_after([0, 1, 2, 65, 67, 2], 0).contains(66)
+}
+
+test "a duplicate and an old packet change nothing" {
+    assert missing_after([5, 7, 7, 5, 4], 0) == [6]
+}
+
+test "the generator asks until the packet arrives" {
+    let g = Generator.new(1, GeneratorConfig {})
+    g.bind_remote(video(9, .None), 0)
+    g.read_rtp(media(9, 1), 0)
+    assert g.next_deadline().is_none()
+    g.read_rtp(media(9, 4), 10 * MS)
+    assert g.next_deadline() == .Some(110 * MS)
+
+    // It asks at each deadline for what is missing then.
+    let out = interceptor.Outbox {}
+    g.on_deadline(109 * MS, mut out)
+    assert out.rtcp.is_empty()
+    g.on_deadline(110 * MS, mut out)
+    assert out.rtcp == [[.Nack(rtcp.Nack { sender_ssrc: 1, media_ssrc: 9, pairs: [rtcp.NackPair { packet_id: 2, lost: 1 }] })]]
+    g.recover_rtp(media(9, 2), 120 * MS)
+    out = interceptor.Outbox {}
+    g.on_deadline(210 * MS, mut out)
+    assert requested(out) == [3]
+
+    // It rests when nothing is missing.
+    g.recover_rtp(media(9, 3), 220 * MS)
+    out = interceptor.Outbox {}
+    g.on_deadline(310 * MS, mut out)
+    assert out.rtcp.is_empty() && g.next_deadline().is_none()
+}
+
+test "the generator stops at the limit and for unbound streams" {
+    let g = Generator.new(1, GeneratorConfig { size: 64, limit: .Some(2) })
+    g.bind_remote(video(9, .None), 0)
+    g.bind_remote(interceptor.Stream { ssrc: 8, clock_rate: 90000 }, 0)
+    for ssrc in [8u32, 9] { for n in [1u16, 3] { g.read_rtp(media(ssrc, n), 0) } }
+    let out = interceptor.Outbox {}
+    for i in 1..=4u64 { g.on_deadline(i * 100 * MS, mut out) }
+    assert requested(out) == [2, 2]
+
+    // The place of packet 2 serves packet 66 later, which has requests of its own.
+    g.read_rtp(media(9, 67), 500 * MS)
+    out = interceptor.Outbox {}
+    g.on_deadline(600 * MS, mut out)
+    assert requested(out).contains(66)
+    g.unbind_remote(9)
+    out = interceptor.Outbox {}
+    g.on_deadline(900 * MS, mut out)
+    assert out.rtcp.is_empty()
+}
+
+test "the responder repeats a packet once in a round trip" {
+    let r = Responder.new(8)
+    r.bind_local(video(9, .None), 0)
+    for n in 1..=3u16 { r.write_rtp(mut media(9, n), 0)? }
+    let ask: Vec<rtcp.Packet> = [.Nack(rtcp.Nack.of_sequences(1, 9, [2, 3, 5]))]
+    let out = interceptor.Outbox {}
+    r.read_rtcp(ask, 10 * MS, mut out)
+    assert out.rtp == [media(9, 2), media(9, 3)]
+
+    // A second request waits for the margin.
+    out = interceptor.Outbox {}
+    r.read_rtcp(ask, 14 * MS, mut out)
+    assert out.rtp.is_empty()
+    r.read_rtcp(ask, 15 * MS, mut out)
+    assert out.rtp.len() == 2
+
+    // A measured round trip lengthens the wait.
+    let start = 1_700_000_000_000 * MS
+    let block = rtcp.ReceptionReport { ssrc: 9, last_sender_report: interceptor.short_ntp(start), delay: 1 }
+    r.read_rtcp([.ReceiverReport(rtcp.ReceiverReport { ssrc: 1, reports: [block] })], start + 100 * MS, mut out)
+    out = interceptor.Outbox {}
+    r.read_rtcp(ask, start + 200 * MS, mut out)
+    r.read_rtcp(ask, start + 290 * MS, mut out)
+    assert out.rtp.len() == 2
+    r.read_rtcp(ask, start + 306 * MS, mut out)
+    assert out.rtp.len() == 4
+}
+
+test "the responder forgets skipped and old packets" {
+    let r = Responder.new(8)
+    r.bind_local(video(9, .None), 0)
+    for n in [65534u16, 65535, 3, 1, 60000] { r.write_rtp(mut media(9, n), 0)? }
+    let out = interceptor.Outbox {}
+    r.read_rtcp([.Nack(rtcp.Nack { sender_ssrc: 1, media_ssrc: 9, pairs: [rtcp.NackPair { packet_id: 65530, lost: 0xffff }] })], 0, mut out)
+    assert out.rtp.map({ p => p.header.sequence_number }) == [65534, 65535, 1, 3]
+    r.write_rtp(mut media(9, 6), 0)?
+    out = interceptor.Outbox {}
+    r.read_rtcp([.Nack(rtcp.Nack.of_sequences(1, 9, [60000, 65534, 65535]))], 100 * MS, mut out)
+    assert out.rtp.map({ p => p.header.sequence_number }) == [65535]
+    r.unbind_local(9)
+    out = interceptor.Outbox {}
+    r.read_rtcp([.Nack(rtcp.Nack.of_sequences(1, 9, [6]))], 200 * MS, mut out)
+    assert out.rtp.is_empty()
+}
+
+test "a retransmission stream carries the original number and keeps counting" {
+    let repair = interceptor.Repair { ssrc: 10, payload_type: 97, first_sequence: 65535 }
+    let r = Responder.new(8)
+    r.bind_local(video(9, .Some(repair)), 0)
+    let p = media(9, 2)
+    p.padding = 4
+    p.header.marker = true
+    r.write_rtp(mut p, 0)?
+    let out = interceptor.Outbox {}
+    r.read_rtcp([.Nack(rtcp.Nack.of_sequences(1, 9, [2]))], 0, mut out)
+    assert out.rtp == [rtp.Packet { header: rtp.Header { marker: true, payload_type: 97, sequence_number: 65535, timestamp: 7, ssrc: 10 }, payload: [0, 2, 0, 2] }]
+
+    // The number goes on when the stream is bound again.
+    r.unbind_local(9)
+    r.bind_local(video(9, .Some(repair)), 0)
+    r.write_rtp(mut media(9, 3), 0)?
+    r.read_rtcp([.Nack(rtcp.Nack.of_sequences(1, 9, [3]))], 0, mut out)
+    assert out.rtp[1].header.sequence_number == 0
+}
+
+test "a full history stores packets without allocating" {
+    let r = Responder.new(16)
+    r.bind_local(video(9, .None), 0)
+    let p = media(9, 0)
+    p.payload = Vec.filled(1200, 5)
+    for n in 0..16u16 {
+        p.header.sequence_number = n
+        r.write_rtp(mut p, 0)?
+    }
+    let before = std.perf.heap_allocs()
+    for n in 16..400u16 {
+        p.header.sequence_number = n
+        r.write_rtp(mut p, 0)?
+    }
+    assert std.perf.heap_allocs() == before
+}

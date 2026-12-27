@@ -1,0 +1,119 @@
+/// Incoming measures how one remote stream arrives.
+namespace interceptor.report
+
+/// WINDOW is the number of packets whose arrival a stream remembers.
+priv const WINDOW: u64 = 8192
+
+/// MAX_LOST is the largest loss count of a report block.
+priv const MAX_LOST: u32 = 8388607
+
+/// SenderTime is the latest sender report of a stream.
+@derive(Copy)
+priv struct SenderTime {
+    /// report is the middle 32 bits of its NTP time.
+    priv report: u32
+    /// received_at is when it arrived.
+    priv received_at: u64
+}
+
+/// Progress is the range of sequence numbers of a stream that has started.
+@derive(Copy)
+priv struct Progress {
+    /// cycles counts the wraps of the sequence number.
+    priv cycles: u16
+    /// newest is the newest sequence number.
+    priv newest: u16
+    /// reported is the newest number of the last report, above it the cycles at that time.
+    priv reported: u32
+}
+
+/// extended returns the newest sequence number, above it the count of its wraps.
+priv fn Progress.extended(p: Progress) -> u32 {
+    (p.cycles.to_u32() << 16) | p.newest.to_u32()
+}
+
+/// Incoming is what the reporter knows about one remote stream.
+pub struct Incoming {
+    /// received has one bit for each number of the window.
+    priv received: Vec<u64>
+    /// progress is the range of numbers once a packet has arrived.
+    priv progress: Option<Progress>
+    /// jitter estimates the unevenness of the arrivals.
+    priv jitter: interceptor.Jitter
+    /// sender_time is the latest sender report.
+    priv sender_time: Option<SenderTime>
+    /// arrived is the number of packets that arrived with a number since the last report.
+    priv arrived: u32
+    /// lost is the number of packets that were missing when their report left.
+    priv lost: u32
+}
+
+/// new returns a stream that has not started.
+pub fn Incoming.new(clock_rate: u32) -> Incoming {
+    Incoming { received: Vec.filled(WINDOW / 64, 0), progress: .None, jitter: interceptor.Jitter.new(clock_rate), sender_time: .None, arrived: 0, lost: 0 }
+}
+
+/// record notes the arrival of a packet.
+pub fn Incoming.record(mut s: Incoming, header: rtp.Header, now: u64) {
+    // The first packet starts the range just before itself.
+    s.jitter.record(header.timestamp, now)
+    let sequence = header.sequence_number
+    let p = s.progress ?? Progress { cycles: 0, newest: sequence, reported: sequence.to_u32().wrapping_sub(1) }
+    let ahead = sequence.wrapping_sub(p.newest)
+    if ahead >= interceptor.SEQUENCE_HALF && p.newest.wrapping_sub(sequence).to_u64() >= WINDOW { return }
+
+    // A newer packet opens the numbers up to itself, whose places hold older arrivals.
+    if ahead > 0 && ahead < interceptor.SEQUENCE_HALF {
+        for i in 0..std.num.min(ahead.to_u64(), WINDOW) { s.clear(sequence.wrapping_sub(i.to_u16())) }
+        if sequence < p.newest { p.cycles = p.cycles.wrapping_add(1) }
+        p.newest = sequence
+    }
+    s.progress = .Some(p)
+
+    // Count the first arrival of each number that no report covers yet.
+    let at = sequence.to_u64() % WINDOW
+    let bit = 1u64 << (at % 64)
+    let is_new = s.received[at / 64] & bit == 0
+    if is_new && p.newest.wrapping_sub(sequence).to_u32() < p.extended().wrapping_sub(p.reported) { s.arrived += 1 }
+    s.received[at / 64] |= bit
+}
+
+/// note_sender_report remembers the report that the next block refers to.
+pub fn Incoming.note_sender_report(mut s: Incoming, ntp_time: u64, now: u64) {
+    s.sender_time = .Some(SenderTime { report: ((ntp_time >> 16) & 0xffff_ffff).to_u32(), received_at: now })
+}
+
+/// take_block returns the report block since the last one, or none before the first packet.
+pub fn Incoming.take_block(mut s: Incoming, ssrc: u32, now: u64) -> Option<rtcp.ReceptionReport> {
+    // Whatever did not arrive since the last report counts as lost.
+    let .Some(p) = s.progress else { return .None }
+    let expected = p.extended().wrapping_sub(p.reported)
+    let missing = expected - s.arrived
+    s.lost = std.num.min(s.lost + missing, MAX_LOST)
+    s.arrived = 0
+    s.progress = .Some(Progress { reported: p.extended(), ..p })
+
+    // State the time since the sender report in units of 1/65536 seconds.
+    let fraction = if expected == 0 { 0 } else { std.num.min(missing.to_u64() * 256 / expected.to_u64(), 255) }
+    let report: u32 = 0
+    let delay: u32 = 0
+    if s.sender_time is .Some(sender) {
+        report = sender.report
+        delay = interceptor.clock_units(now.saturating_sub(sender.received_at), 65536)
+    }
+    .Some(rtcp.ReceptionReport {
+        ssrc,
+        fraction_lost: fraction.to_u8(),
+        total_lost: s.lost.cast_signed(),
+        last_sequence: p.extended(),
+        jitter: s.jitter.units(),
+        last_sender_report: report,
+        delay,
+    })
+}
+
+/// clear forgets the arrival of a number.
+priv fn Incoming.clear(mut s: Incoming, sequence: u16) {
+    let at = sequence.to_u64() % WINDOW
+    s.received[at / 64] &= ~(1u64 << (at % 64))
+}

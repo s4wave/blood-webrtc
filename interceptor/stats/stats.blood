@@ -1,0 +1,211 @@
+/// Stats counts the packets of every stream of a connection.
+namespace interceptor.stats
+
+/// KEPT_REPORTS is the number of latest sender reports that a round trip time may refer to.
+priv const KEPT_REPORTS: u64 = 5
+
+/// SentReport is a sender report that left.
+@derive(Copy)
+priv struct SentReport {
+    /// report is the middle 32 bits of its NTP time.
+    priv report: u32
+    /// sent_at is when it left.
+    priv sent_at: u64
+}
+
+/// Range is the sequence numbers that arrived.
+@derive(Copy)
+priv struct Range {
+    /// first is the first unwrapped number.
+    priv first: i64
+    /// newest is the largest unwrapped number.
+    priv newest: i64
+}
+
+/// Counter holds the counters of one stream and what they need to go on.
+priv struct Counter {
+    /// bindings is the number of directions that use the stream.
+    priv bindings: u64
+    /// clock_rate is the rate of the RTP timestamps in hertz.
+    priv clock_rate: u32
+    /// stats holds the counters.
+    priv stats: StreamStats
+    /// unwrapper extends the sequence numbers that arrive.
+    priv unwrapper: interceptor.SequenceUnwrapper
+    /// range is the numbers that arrived.
+    priv range: Option<Range>
+    /// jitter estimates the unevenness of the arrivals.
+    priv jitter: interceptor.Jitter
+    /// first_sent is the first sequence number that left.
+    priv first_sent: Option<u16>
+    /// sent_reports holds the latest sender reports, the newest last.
+    priv sent_reports: std.VecDeque<SentReport>
+}
+
+/// Stats is the interceptor that counts. Put it next to the wire, so that it sees what the others send.
+pub struct Stats {
+    /// counters holds each bound stream.
+    priv counters: Map<u32, Counter>
+}
+
+/// new returns statistics without streams.
+pub fn Stats.new() -> Stats {
+    Stats { counters: Map.new() }
+}
+
+/// get returns the counters of a bound stream.
+pub fn Stats.get(s: Stats, ssrc: u32) -> Option<StreamStats> {
+    let .Some(at) = s.counters.index_of_opt(ssrc) else { return .None }
+    .Some(s.counters.values_view()[at].stats.clone())
+}
+
+/// bind adds a user of a stream.
+priv fn Stats.bind(mut s: Stats, stream: interceptor.Stream) {
+    let at = s.counters.ensure(stream.ssrc, Counter {
+        bindings: 0,
+        clock_rate: stream.clock_rate,
+        stats: StreamStats {},
+        unwrapper: interceptor.SequenceUnwrapper.new(),
+        range: .None,
+        jitter: interceptor.Jitter.new(stream.clock_rate),
+        first_sent: .None,
+        sent_reports: std.VecDeque.new(),
+    })
+    let counters = s.counters.values_view_mut()
+    counters[at].bindings += 1
+}
+
+/// unbind removes a user of a stream and drops the counters with the last one.
+priv fn Stats.unbind(mut s: Stats, ssrc: u32) {
+    let .Some(at) = s.counters.index_of_opt(ssrc) else { return }
+    let counters = s.counters.values_view_mut()
+    counters[at].bindings -= 1
+    if counters[at].bindings == 0 { let _ = s.counters.remove(ssrc) }
+}
+
+/// with_counter changes the counter of a bound stream.
+priv fn Stats.with_counter(mut s: Stats, ssrc: u32, change: |mut Counter| -> ()) {
+    if s.counters.index_of_opt(ssrc) is .Some(at) { s.counters.with_value_mut(at) { mut counter => change(mut counter) } }
+}
+
+/// receive counts a packet that arrived.
+priv fn Counter.receive(mut c: Counter, packet: rtp.Packet, now: u64) {
+    // Compare the numbers that arrived with their range.
+    let number = c.unwrapper.unwrap(packet.header.sequence_number)
+    let range = c.range ?? Range { first: number, newest: number }
+    range.newest = std.num.max(range.newest, number)
+    c.range = .Some(range)
+    c.stats.inbound.packets_received += 1
+    c.stats.inbound.packets_lost = range.newest - range.first + 1 - c.stats.inbound.packets_received.to_i64()
+
+    // Measure the packet.
+    c.jitter.record(packet.header.timestamp, now)
+    c.stats.inbound.jitter = c.jitter.seconds()
+    c.stats.inbound.last_packet_at = .Some(now)
+    c.stats.inbound.header_bytes += packet.header.size() + packet.padding.to_u64()
+    c.stats.inbound.payload_bytes += packet.payload.len()
+}
+
+/// send counts a packet that leaves.
+priv fn Counter.send(mut c: Counter, packet: rtp.Packet) {
+    if c.first_sent.is_none() { c.first_sent = .Some(packet.header.sequence_number) }
+    c.stats.outbound.packets_sent += 1
+    c.stats.outbound.header_bytes += packet.header.size() + packet.padding.to_u64()
+    c.stats.outbound.payload_bytes += packet.payload.len()
+}
+
+/// note_sent_report remembers a sender report until reports on it return.
+priv fn Counter.note_sent_report(mut c: Counter, ntp_time: u64, now: u64) {
+    if c.sent_reports.len() == KEPT_REPORTS { let _ = c.sent_reports.pop_front() }
+    c.sent_reports.push_back(SentReport { report: ((ntp_time >> 16) & 0xffff_ffff).to_u32(), sent_at: now })
+}
+
+/// note_block stores what the peer reports about a stream that this peer sends.
+priv fn Counter.note_block(mut c: Counter, block: rtcp.ReceptionReport, now: u64) {
+    // The peer states the newest number and the loss, which give the packets that arrived.
+    let remote = c.stats.remote_inbound
+    if c.first_sent is .Some(first) {
+        let expected = block.last_sequence.to_i64() - first.to_i64() + 1
+        remote.packets_received = std.num.max(expected - block.total_lost.to_i64(), 0).to_u64()
+    }
+    remote.packets_lost = block.total_lost.to_i64()
+    remote.fraction_lost = block.fraction_lost.to_f64() / 256.0
+    if c.clock_rate > 0 { remote.jitter = block.jitter.to_f64() / c.clock_rate.to_f64() }
+
+    // Only an answer to a report of this stream gives a round trip time.
+    for i in 0..c.sent_reports.len() {
+        let .Some(sent) = c.sent_reports.get(i) else { break }
+        if sent.report != block.last_sender_report || block.delay == 0 { continue }
+        let held = (block.delay.to_u64() * interceptor.NANOS_PER_SECOND) >> 16
+        let round_trip = now.saturating_sub(sent.sent_at).saturating_sub(held)
+        remote.round_trip = .Some(round_trip)
+        remote.total_round_trip += round_trip
+        remote.round_trip_count += 1
+    }
+    c.stats.remote_inbound = remote
+}
+
+/// note_received_report stores what the peer reports about a stream that this peer receives.
+priv fn Counter.note_received_report(mut c: Counter, report: rtcp.SenderReport) {
+    c.stats.remote_outbound = RemoteOutbound {
+        packets_sent: report.packet_count,
+        payload_bytes: report.octet_count,
+        reported_at: .Some(rtp.unix_nanos_from_ntp(report.ntp_time)),
+        report_count: c.stats.remote_outbound.report_count + 1,
+    }
+}
+
+impl interceptor.Interceptor for Stats {
+    /// bind_local starts to count an outgoing stream.
+    fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) {
+        x.bind(stream)
+    }
+    /// unbind_local stops counting an outgoing stream.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        x.unbind(ssrc)
+    }
+    /// bind_remote starts to count an incoming stream.
+    fn bind_remote(mut x: Self, stream: interceptor.Stream, now: u64) {
+        x.bind(stream)
+    }
+    /// unbind_remote stops counting an incoming stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        x.unbind(ssrc)
+    }
+    /// write_rtp counts a packet that leaves.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        x.with_counter(packet.header.ssrc) { mut c => c.send(packet) }
+    }
+    /// read_rtp counts a packet that arrived.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        x.with_counter(packet.header.ssrc) { mut c => c.receive(packet, now) }
+    }
+    /// write_rtcp counts the requests that this peer sends.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) {
+        for packet in packets {
+            match packet {
+                .Nack(n) => x.with_counter(n.media_ssrc) { mut c => c.stats.inbound.nack_count += 1 },
+                .PictureLoss(p) => x.with_counter(p.media_ssrc) { mut c => c.stats.inbound.pli_count += 1 },
+                .FullIntraRequest(f) => for entry in f.entries { x.with_counter(entry.ssrc) { mut c => c.stats.inbound.fir_count += 1 } },
+                .SenderReport(r) => x.with_counter(r.ssrc) { mut c => c.note_sent_report(r.ntp_time, now) },
+                _ => {},
+            }
+        }
+    }
+    /// read_rtcp counts the requests and stores the reports of the peer.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: interceptor.Outbox) {
+        for packet in packets {
+            match packet {
+                .Nack(n) => x.with_counter(n.media_ssrc) { mut c => c.stats.outbound.nack_count += 1 },
+                .PictureLoss(p) => x.with_counter(p.media_ssrc) { mut c => c.stats.outbound.pli_count += 1 },
+                .FullIntraRequest(f) => for entry in f.entries { x.with_counter(entry.ssrc) { mut c => c.stats.outbound.fir_count += 1 } },
+                .SenderReport(r) => {
+                    x.with_counter(r.ssrc) { mut c => c.note_received_report(r) }
+                    for block in r.reports { x.with_counter(block.ssrc) { mut c => c.note_block(block, now) } }
+                },
+                .ReceiverReport(r) => for block in r.reports { x.with_counter(block.ssrc) { mut c => c.note_block(block, now) } },
+                _ => {},
+            }
+        }
+    }
+}

@@ -1,0 +1,87 @@
+/// StreamStats holds the counters of one stream under the names of the WebRTC statistics.
+namespace interceptor.stats
+
+/// Inbound counts a stream that this peer receives.
+@derive(Show)
+pub struct Inbound {
+    /// packets_received is the number of packets that arrived.
+    pub packets_received: u64 = 0
+    /// packets_lost is the number of packets that did not arrive, which duplicates can make negative.
+    pub packets_lost: i64 = 0
+    /// jitter is the unevenness of the arrivals in seconds.
+    pub jitter: f64 = 0.0
+    /// last_packet_at is the arrival time of the latest packet.
+    pub last_packet_at: Option<u64> = .None
+    /// header_bytes is the number of header and padding bytes that arrived.
+    pub header_bytes: u64 = 0
+    /// payload_bytes is the number of payload bytes that arrived.
+    pub payload_bytes: u64 = 0
+    /// nack_count is the number of retransmission requests sent.
+    pub nack_count: u32 = 0
+    /// pli_count is the number of picture loss indications sent.
+    pub pli_count: u32 = 0
+    /// fir_count is the number of full intra requests sent.
+    pub fir_count: u32 = 0
+}
+
+/// Outbound counts a stream that this peer sends.
+@derive(Copy, Show)
+pub struct Outbound {
+    /// packets_sent is the number of packets sent.
+    pub packets_sent: u64 = 0
+    /// header_bytes is the number of header and padding bytes sent.
+    pub header_bytes: u64 = 0
+    /// payload_bytes is the number of payload bytes sent.
+    pub payload_bytes: u64 = 0
+    /// nack_count is the number of retransmission requests received.
+    pub nack_count: u32 = 0
+    /// pli_count is the number of picture loss indications received.
+    pub pli_count: u32 = 0
+    /// fir_count is the number of full intra requests received.
+    pub fir_count: u32 = 0
+}
+
+/// RemoteInbound is what the peer reports about a stream that this peer sends.
+@derive(Copy, Show)
+pub struct RemoteInbound {
+    /// packets_received is the number of packets that reached the peer.
+    pub packets_received: u64 = 0
+    /// packets_lost is the number of packets that did not reach the peer.
+    pub packets_lost: i64 = 0
+    /// jitter is the unevenness of the arrivals at the peer in seconds.
+    pub jitter: f64 = 0.0
+    /// fraction_lost is the share of packets lost since the report before.
+    pub fraction_lost: f64 = 0.0
+    /// round_trip is the latest round trip time in nanoseconds.
+    pub round_trip: Option<u64> = .None
+    /// total_round_trip is the sum of all round trip times in nanoseconds.
+    pub total_round_trip: u64 = 0
+    /// round_trip_count is the number of round trip times.
+    pub round_trip_count: u64 = 0
+}
+
+/// RemoteOutbound is what the peer reports about a stream that this peer receives.
+@derive(Copy, Show)
+pub struct RemoteOutbound {
+    /// packets_sent is the number of packets that the peer sent, modulo 32 bits.
+    pub packets_sent: u32 = 0
+    /// payload_bytes is the number of payload bytes that the peer sent, modulo 32 bits.
+    pub payload_bytes: u32 = 0
+    /// reported_at is the time of the latest report on the clock of the peer.
+    pub reported_at: Option<u64> = .None
+    /// report_count is the number of reports.
+    pub report_count: u64 = 0
+}
+
+/// StreamStats holds both views of one stream.
+@derive(Show)
+pub struct StreamStats {
+    /// inbound counts what this peer receives.
+    pub inbound: Inbound = Inbound {}
+    /// outbound counts what this peer sends.
+    pub outbound: Outbound = Outbound {}
+    /// remote_inbound is what the peer receives.
+    pub remote_inbound: RemoteInbound = RemoteInbound {}
+    /// remote_outbound is what the peer sends.
+    pub remote_outbound: RemoteOutbound = RemoteOutbound {}
+}

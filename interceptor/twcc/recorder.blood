@@ -1,0 +1,104 @@
+/// Recorder turns arrivals into transport feedback.
+namespace interceptor.twcc
+
+/// HISTORY_MICROSECONDS is how long reported packets stay available for a report on reordered ones.
+priv const HISTORY_MICROSECONDS: i64 = 500_000
+
+/// MAX_MISSING is the largest number of missing packets before the first received one of a report.
+priv const MAX_MISSING: i64 = 0x7ffe
+
+/// Recorder collects the arrivals of one transport.
+pub struct Recorder {
+    /// ssrc identifies this participant in the feedback.
+    priv ssrc: u32
+    /// media_ssrc is the stream of the latest packet.
+    priv media_ssrc: u32
+    /// unwrapper extends the sequence numbers.
+    priv unwrapper: interceptor.SequenceUnwrapper
+    /// arrivals holds the arrival times.
+    priv arrivals: Arrivals
+    /// next is the first sequence number of the next report, or none before the first packet.
+    priv next: Option<i64>
+    /// feedback_count numbers the reports and wraps.
+    priv feedback_count: u8
+}
+
+/// new returns a recorder without packets.
+pub fn Recorder.new(ssrc: u32) -> Recorder {
+    Recorder { ssrc, media_ssrc: 0, unwrapper: interceptor.SequenceUnwrapper.new(), arrivals: Arrivals.new(), next: .None, feedback_count: 0 }
+}
+
+/// record notes a packet of a stream that arrived at a time in microseconds.
+pub fn Recorder.record(mut r: Recorder, media_ssrc: u32, sequence: u16, time: i64) {
+    // Drop old packets once everything is reported.
+    r.media_ssrc = media_ssrc
+    let number = r.unwrapper.unwrap(sequence)
+    let next = r.next ?? number
+    if r.next.is_some() && next >= r.arrivals.end && time >= HISTORY_MICROSECONDS { r.arrivals.drop_old(number, time - HISTORY_MICROSECONDS) }
+
+    // A late packet moves the next report back, and only its first arrival counts.
+    next = std.num.min(next, number)
+    if r.arrivals.time_of(number) == MISSING { r.arrivals.add(number, time) }
+    r.next = .Some(std.num.max(next, r.arrivals.begin))
+}
+
+/// take_feedback returns the reports on every packet since the last call.
+pub fn Recorder.take_feedback(mut r: Recorder) -> Vec<rtcp.TransportFeedback> {
+    let reports: Vec<rtcp.TransportFeedback> = []
+    while true {
+        // Find the first packet that arrived.
+        let .Some(begin) = r.next else { break }
+        let first = std.num.max(begin, r.arrivals.begin)
+        while first < r.arrivals.end && r.arrivals.time_of(first) == MISSING { first += 1 }
+        if first >= r.arrivals.end { break }
+
+        // Report on it and on as many packets behind it as fit.
+        reports.push(r.report_from(std.num.max(begin, first - MAX_MISSING), first))
+    }
+    reports
+}
+
+/// report_from builds one report that starts at base, whose first received packet is first.
+priv fn Recorder.report_from(mut r: Recorder, base: i64, first: i64) -> rtcp.TransportFeedback {
+    // Count the times from the last multiple of the reference unit.
+    let reference = r.arrivals.time_of(first) / rtcp.REFERENCE_MICROSECONDS
+    let last = reference * rtcp.REFERENCE_MICROSECONDS
+    let statuses: Vec<rtcp.PacketStatus> = []
+    let next = base
+    for number in first..r.arrivals.end {
+        // Stop at a time that is too far from the last one to encode.
+        let time = r.arrivals.time_of(number)
+        if time == MISSING { continue }
+        let delta = round_delta(time - last)
+        if delta < -32768 || delta > 32767 { break }
+
+        // Report the gap and the packet.
+        while next < number {
+            statuses.push(.NotReceived)
+            next += 1
+        }
+        statuses.push(.Received { delta: delta.to_i16() })
+        last += delta * rtcp.DELTA_MICROSECONDS
+        next = number + 1
+    }
+
+    // The next report starts behind the last received packet.
+    r.next = .Some(next)
+    let feedback_count = r.feedback_count
+    r.feedback_count = feedback_count.wrapping_add(1)
+    rtcp.TransportFeedback {
+        sender_ssrc: r.ssrc,
+        media_ssrc: r.media_ssrc,
+        base_sequence: (base & 0xffff).to_u16(),
+        reference_time: (reference & 0xff_ffff).to_u32(),
+        feedback_count,
+        statuses: move statuses,
+    }
+}
+
+/// round_delta converts microseconds to the nearest delta unit.
+priv fn round_delta(microseconds: i64) -> i64 {
+    let half = rtcp.DELTA_MICROSECONDS / 2
+    if microseconds >= 0 { return (microseconds + half) / rtcp.DELTA_MICROSECONDS }
+    (microseconds - half) / rtcp.DELTA_MICROSECONDS
+}

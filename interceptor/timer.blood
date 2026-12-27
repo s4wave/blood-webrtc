@@ -1,0 +1,46 @@
+/// Timer spaces the periodic work of an interceptor.
+namespace interceptor
+
+/// NANOS_PER_SECOND converts seconds to nanoseconds.
+pub const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// NANOS_PER_MILLISECOND converts milliseconds to nanoseconds.
+pub const NANOS_PER_MILLISECOND: u64 = 1_000_000
+
+/// Timer is idle, or due at one time. An idle timer never wakes the host.
+@derive(Copy)
+pub struct Timer {
+    /// interval is the time from arming to the deadline.
+    priv interval: u64
+    /// due is the deadline while the timer runs.
+    priv due: Option<u64>
+}
+
+/// new returns an idle timer.
+pub fn Timer.new(interval: u64) -> Timer {
+    Timer { interval, due: .None }
+}
+
+/// arm starts the timer unless it runs already.
+pub fn Timer.arm(mut t: Timer, now: u64) {
+    if t.due.is_none() { t.due = .Some(now.saturating_add(t.interval)) }
+}
+
+/// disarm makes the timer idle.
+pub fn Timer.disarm(mut t: Timer) {
+    t.due = .None
+}
+
+/// due returns the deadline of a running timer.
+pub fn Timer.due(t: Timer) -> Option<u64> {
+    t.due
+}
+
+/// expire reports whether the deadline has passed and makes the timer idle if so.
+/// A late host therefore causes one round of work instead of a burst.
+pub fn Timer.expire(mut t: Timer, now: u64) -> bool {
+    let .Some(due) = t.due else { return false }
+    if now < due { return false }
+    t.due = .None
+    true
+}

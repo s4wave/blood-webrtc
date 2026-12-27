@@ -1,0 +1,56 @@
+/// Reporter tells the sender when each of its packets arrived.
+namespace interceptor.twcc
+
+/// DEFAULT_INTERVAL is the time between reports in nanoseconds.
+pub const DEFAULT_INTERVAL: u64 = 100_000_000
+
+/// Reporter watches the incoming streams that negotiated transport wide sequence numbers.
+pub struct Reporter {
+    /// recorder collects the arrivals.
+    priv recorder: Recorder
+    /// extensions holds the extension identifier of each stream.
+    priv extensions: Map<u32, u8>
+    /// epoch is the arrival of the first packet, from which the feedback counts time.
+    priv epoch: Option<u64>
+    /// timer runs while a packet awaits its report.
+    priv timer: interceptor.Timer
+}
+
+/// new returns a reporter without streams.
+pub fn Reporter.new(ssrc: u32, interval: u64) -> Reporter {
+    Reporter { recorder: Recorder.new(ssrc), extensions: Map.new(), epoch: .None, timer: interceptor.Timer.new(interval) }
+}
+
+impl interceptor.Interceptor for Reporter {
+    /// bind_remote starts to watch a stream.
+    fn bind_remote(mut x: Self, stream: interceptor.Stream, now: u64) {
+        if stream.extension_id(sdp.URI_TRANSPORT_CC) is .Some(id) { x.extensions.insert(stream.ssrc, id) }
+    }
+    /// unbind_remote stops watching a stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        let _ = x.extensions.remove(ssrc)
+    }
+    /// read_rtp records the arrival of a numbered packet.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        // Read the number.
+        let .Some(id) = x.extensions.get_cloned(packet.header.ssrc) else { return }
+        let .Some(value) = packet.header.extensions.get_view(id) else { return }
+        let decoded = try rtp.decode_transport_sequence(value)
+        let .Ok(sequence) = decoded else { return }
+
+        // Count the time in microseconds.
+        let epoch = x.epoch ?? now
+        x.epoch = .Some(epoch)
+        x.recorder.record(packet.header.ssrc, sequence, (now.saturating_sub(epoch) / 1000).to_i64())
+        x.timer.arm(now)
+    }
+    /// next_deadline returns the time of the next report.
+    fn next_deadline(x: Self) -> Option<u64> {
+        x.timer.due()
+    }
+    /// on_deadline reports the packets that arrived since the last report.
+    fn on_deadline(mut x: Self, now: u64, mut out: interceptor.Outbox) {
+        if !x.timer.expire(now) { return }
+        for feedback in move x.recorder.take_feedback() { out.rtcp.push([.TransportFeedback(move feedback)]) }
+    }
+}

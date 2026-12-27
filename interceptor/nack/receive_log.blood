@@ -1,0 +1,101 @@
+/// ReceiveLog remembers which of the latest packets of a stream arrived.
+namespace interceptor.nack
+
+/// ReceiveLog covers a window of sequence numbers up to the newest packet.
+pub struct ReceiveLog {
+    /// received has one bit for each number of the window.
+    priv received: Vec<u64>
+    /// requests counts how often each number of the window was requested.
+    priv requests: Vec<u16>
+    /// started reports that a packet arrived.
+    priv started: bool
+    /// newest is the newest sequence number.
+    priv newest: u16
+    /// complete is the number up to which nothing is missing or worth a request.
+    priv complete: u16
+}
+
+/// new returns an empty log for a window whose size is a power of two from 64 through 32768.
+pub fn ReceiveLog.new(size: u64) -> ReceiveLog {
+    ReceiveLog { received: Vec.filled(size / 64, 0), requests: Vec.filled(size, 0), started: false, newest: 0, complete: 0 }
+}
+
+/// add records the arrival of a packet.
+pub fn ReceiveLog.add(mut log: ReceiveLog, sequence: u16) {
+    // The first packet starts the window.
+    if !log.started {
+        log.started = true
+        log.newest = sequence
+        log.complete = sequence
+        log.mark(sequence)
+        return
+    }
+
+    // A newer packet moves the window and an older one has to lie inside it.
+    let size = log.requests.len()
+    let ahead = sequence.wrapping_sub(log.newest)
+    if ahead > 0 && ahead < interceptor.SEQUENCE_HALF {
+        log.advance(sequence, ahead.to_u64())
+    } else if log.newest.wrapping_sub(sequence).to_u64() >= size {
+        return
+    }
+
+    // Skip what is complete now.
+    log.mark(sequence)
+    if log.newest.wrapping_sub(log.complete).to_u64() > size { log.complete = log.newest.wrapping_sub(size.to_u16()) }
+    while log.complete != log.newest && log.has(log.complete.wrapping_add(1)) { log.complete = log.complete.wrapping_add(1) }
+}
+
+/// advance moves the window to a newer packet and forgets the numbers that it now covers.
+priv fn ReceiveLog.advance(mut log: ReceiveLog, sequence: u16, ahead: u64) {
+    let size = log.requests.len()
+    for i in 1..=std.num.min(ahead, size) {
+        let at = log.slot(log.newest.wrapping_add((ahead - std.num.min(ahead, size) + i).to_u16()))
+        log.received[at / 64] &= ~(1u64 << (at % 64))
+        log.requests[at] = 0
+    }
+    log.newest = sequence
+}
+
+/// has_gap reports whether a packet before the newest is missing.
+pub fn ReceiveLog.has_gap(log: ReceiveLog) -> bool {
+    log.complete != log.newest
+}
+
+/// request_missing appends the missing numbers in ascending order, except the newest ones that may still arrive.
+/// It counts each request and leaves out the numbers that reached the limit.
+pub fn ReceiveLog.request_missing(mut log: ReceiveLog, skip_newest: u16, limit: Option<u16>, mut missing: Vec<u16>) {
+    // Without older numbers there is nothing to request.
+    let until = log.newest.wrapping_sub(skip_newest)
+    if until.wrapping_sub(log.complete) >= interceptor.SEQUENCE_HALF { return }
+
+    // Walk the window.
+    let sequence = log.complete
+    while sequence != until {
+        sequence = sequence.wrapping_add(1)
+        if log.has(sequence) { continue }
+        let at = log.slot(sequence)
+        if limit is .Some(most) {
+            if log.requests[at] >= most { continue }
+            log.requests[at] += 1
+        }
+        missing.push(sequence)
+    }
+}
+
+/// has reports whether a number of the window arrived.
+priv fn ReceiveLog.has(log: ReceiveLog, sequence: u16) -> bool {
+    let at = log.slot(sequence)
+    (log.received[at / 64] >> (at % 64)) & 1 != 0
+}
+
+/// mark records that a number of the window arrived.
+priv fn ReceiveLog.mark(mut log: ReceiveLog, sequence: u16) {
+    let at = log.slot(sequence)
+    log.received[at / 64] |= 1u64 << (at % 64)
+}
+
+/// slot returns the place of a number in the window.
+priv fn ReceiveLog.slot(log: ReceiveLog, sequence: u16) -> u64 {
+    sequence.to_u64() & (log.requests.len() - 1)
+}

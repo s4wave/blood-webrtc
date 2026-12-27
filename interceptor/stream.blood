@@ -1,0 +1,66 @@
+/// Stream tells interceptors what the peers negotiated for one RTP stream.
+namespace interceptor
+
+/// HeaderExtension is a negotiated RTP header extension.
+@derive(Eq, Show)
+pub struct HeaderExtension {
+    /// id is the identifier in the packets.
+    pub id: u8
+    /// uri names the extension.
+    pub uri: str
+}
+
+/// Feedback is a kind of RTCP feedback that the receiver of a codec may send.
+@derive(Eq, Show)
+pub struct Feedback {
+    /// kind is the type, such as nack, ccm, goog-remb or transport-cc.
+    pub kind: str
+    /// parameter narrows the type, such as pli, or is empty.
+    pub parameter: str = ""
+}
+
+/// Repair is the stream that carries retransmissions, as RFC 4588 describes.
+@derive(Copy, Eq, Show)
+pub struct Repair {
+    /// ssrc identifies the retransmission stream.
+    pub ssrc: u32
+    /// payload_type is the payload type of the retransmissions.
+    pub payload_type: u8
+    /// first_sequence is the first sequence number, which the caller picks at random.
+    pub first_sequence: u16 = 0
+}
+
+/// Stream describes one RTP stream.
+@derive(Eq, Show)
+pub struct Stream {
+    /// ssrc identifies the stream.
+    pub ssrc: u32
+    /// repair is the retransmission stream of an outgoing stream.
+    pub repair: Option<Repair> = .None
+    /// payload_type names the codec.
+    pub payload_type: u8 = 0
+    /// mime_type is the media type of the codec, such as video/VP8.
+    pub mime_type: str = ""
+    /// clock_rate is the rate of the RTP timestamps in hertz.
+    pub clock_rate: u32
+    /// extensions lists the negotiated header extensions.
+    pub extensions: Vec<HeaderExtension> = []
+    /// feedback lists the negotiated feedback.
+    pub feedback: Vec<Feedback> = []
+}
+
+/// extension_id returns the identifier of a negotiated extension.
+pub fn Stream.extension_id(s: Stream, uri: str) -> Option<u8> {
+    for e in s.extensions {
+        if e.uri == uri { return .Some(e.id) }
+    }
+    .None
+}
+
+/// accepts_feedback reports whether the peers negotiated the feedback.
+pub fn Stream.accepts_feedback(s: Stream, kind: str, parameter: str) -> bool {
+    for f in s.feedback {
+        if f.kind == kind && f.parameter == parameter { return true }
+    }
+    false
+}

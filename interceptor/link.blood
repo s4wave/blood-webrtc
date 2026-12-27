@@ -1,0 +1,104 @@
+/// Link joins two interceptors into one, so that a chain of any length is a single interceptor.
+namespace interceptor
+
+/// Link runs outgoing packets through app and then wire, and incoming packets the other way around.
+///
+/// What app sends on its own also passes wire, so stages that count or mark packets belong near the wire.
+pub struct Link<A, B> {
+    /// wire is the stage closer to the network.
+    pub wire: A
+    /// app is the stage closer to the application.
+    pub app: B
+}
+
+impl<A: Interceptor, B: Interceptor> Interceptor for Link<A, B> {
+    /// bind_local starts an outgoing stream in both stages.
+    fn bind_local(mut x: Self, stream: Stream, now: u64) {
+        x.wire.bind_local(stream, now)
+        x.app.bind_local(stream, now)
+    }
+    /// unbind_local forgets an outgoing stream in both stages.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        x.wire.unbind_local(ssrc)
+        x.app.unbind_local(ssrc)
+    }
+    /// bind_remote starts an incoming stream in both stages.
+    fn bind_remote(mut x: Self, stream: Stream, now: u64) {
+        x.wire.bind_remote(stream, now)
+        x.app.bind_remote(stream, now)
+    }
+    /// unbind_remote forgets an incoming stream in both stages.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        x.wire.unbind_remote(ssrc)
+        x.app.unbind_remote(ssrc)
+    }
+    /// write_rtp passes a packet from app to wire.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        x.app.write_rtp(mut packet, now)?
+        x.wire.write_rtp(mut packet, now)?
+    }
+    /// write_rtcp passes a control datagram from app to wire.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) {
+        x.app.write_rtcp(packets, now)
+        x.wire.write_rtcp(packets, now)
+    }
+    /// read_rtp passes a packet from wire to app.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        x.wire.read_rtp(packet, now)
+        x.app.read_rtp(packet, now)
+    }
+    /// recover_rtp passes a restored packet from wire to app.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        x.wire.recover_rtp(packet, now)
+        x.app.recover_rtp(packet, now)
+    }
+    /// read_rtcp passes a control datagram from wire to app.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: Outbox) {
+        // What wire sends is already past it.
+        x.wire.read_rtcp(packets, now, mut out)
+        let media = out.rtp.len()
+        let control = out.rtcp.len()
+
+        // What app sends has yet to pass wire.
+        x.app.read_rtcp(packets, now, mut out)
+        forward(mut x.wire, mut out, media, control, now)
+    }
+    /// next_deadline returns the earlier deadline of the two stages.
+    fn next_deadline(x: Self) -> Option<u64> {
+        earliest(x.wire.next_deadline(), x.app.next_deadline())
+    }
+    /// on_deadline does the work that is due in both stages.
+    fn on_deadline(mut x: Self, now: u64, mut out: Outbox) {
+        // What wire sends is already past it.
+        x.wire.on_deadline(now, mut out)
+        let media = out.rtp.len()
+        let control = out.rtcp.len()
+
+        // What app sends has yet to pass wire.
+        x.app.on_deadline(now, mut out)
+        forward(mut x.wire, mut out, media, control, now)
+    }
+}
+
+/// earliest returns the earlier of two optional times.
+pub fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(left) = a else { return b }
+    let .Some(right) = b else { return a }
+    .Some(std.num.min(left, right))
+}
+
+/// forward passes the packets behind the given offsets through a stage and drops those that it refuses.
+priv fn forward<A: Interceptor>(mut stage: A, mut out: Outbox, media: u64, control: u64, now: u64) {
+    // Compact the media packets in place.
+    let kept = media
+    for i in media..out.rtp.len() {
+        let accepted = try stage.write_rtp(mut out.rtp[i], now)
+        if accepted.is_err() { continue }
+        if kept != i { out.rtp.swap(kept, i) }
+        kept += 1
+    }
+    out.rtp.truncate(kept)
+
+    // Control datagrams cannot be refused.
+    for i in control..out.rtcp.len() { stage.write_rtcp(out.rtcp[i], now) }
+}

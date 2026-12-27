@@ -1,0 +1,44 @@
+/// SequenceUnwrapper turns wrapping 16-bit sequence numbers into a growing count.
+namespace interceptor
+
+/// SEQUENCE_HALF is half the range of a sequence number: a smaller distance is ahead, a larger one behind.
+pub const SEQUENCE_HALF: u16 = 32768
+
+/// SEQUENCE_RANGE is the number of sequence numbers.
+priv const SEQUENCE_RANGE: i64 = 65536
+
+/// SequenceUnwrapper remembers the last number that it unwrapped.
+@derive(Copy)
+pub struct SequenceUnwrapper {
+    /// last is the last unwrapped number.
+    priv last: Option<i64>
+}
+
+/// new returns an unwrapper that has seen no number.
+pub fn SequenceUnwrapper.new() -> SequenceUnwrapper {
+    SequenceUnwrapper { last: .None }
+}
+
+/// unwrap returns the number closest to the last one, and never a negative one.
+pub fn SequenceUnwrapper.unwrap(mut u: SequenceUnwrapper, sequence: u16) -> i64 {
+    // The first number stands for itself.
+    let .Some(last) = u.last else {
+        u.last = .Some(sequence.to_i64())
+        return sequence.to_i64()
+    }
+
+    // Step forward, or back when the number is older and the count allows it.
+    let previous = (last & 0xffff).to_u16()
+    let delta = sequence.wrapping_sub(previous)
+    let step = delta.to_i64()
+    if !is_newer(sequence, previous) && delta > 0 && last + step >= SEQUENCE_RANGE { step -= SEQUENCE_RANGE }
+    u.last = .Some(last + step)
+    last + step
+}
+
+/// is_newer reports whether a sequence number follows another, where the larger wins at half the range.
+pub fn is_newer(sequence: u16, previous: u16) -> bool {
+    let delta = sequence.wrapping_sub(previous)
+    if delta == SEQUENCE_HALF { return sequence > previous }
+    delta > 0 && delta < SEQUENCE_HALF
+}

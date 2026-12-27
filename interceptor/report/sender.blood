@@ -1,0 +1,112 @@
+/// SenderReports tells receivers what each outgoing stream sent and how its clock maps to wall time.
+namespace interceptor.report
+
+/// DEFAULT_INTERVAL is the time between reports in nanoseconds.
+pub const DEFAULT_INTERVAL: u64 = 1_000_000_000
+
+/// MAX_REPORTS is the largest number of reports in one datagram, which then fits any path.
+priv const MAX_REPORTS: u64 = 31
+
+/// Clock is the moment at which a stream started its latest frame.
+@derive(Copy)
+priv struct Clock {
+    /// sequence is the newest sequence number.
+    priv sequence: u16
+    /// timestamp is the RTP timestamp of the frame.
+    priv timestamp: u32
+    /// time is when the first packet of the frame left.
+    priv time: u64
+}
+
+/// Outgoing counts the packets of one stream.
+@derive(Copy)
+priv struct Outgoing {
+    /// clock_rate is the rate of the RTP timestamps in hertz.
+    priv clock_rate: u32
+    /// clock maps the RTP timestamps to wall time once the stream has sent a packet.
+    priv clock: Option<Clock> = .None
+    /// packets is the number of packets sent and wraps.
+    priv packets: u32 = 0
+    /// octets is the number of payload bytes sent and wraps.
+    priv octets: u32 = 0
+}
+
+/// SenderReports counts what leaves and reports it at an interval.
+pub struct SenderReports {
+    /// streams holds the outgoing streams.
+    priv streams: Map<u32, Outgoing>
+    /// timer runs while streams exist.
+    priv timer: interceptor.Timer
+}
+
+/// new returns a reporter without streams.
+pub fn SenderReports.new(interval: u64) -> SenderReports {
+    SenderReports { streams: Map.new(), timer: interceptor.Timer.new(interval) }
+}
+
+/// record counts a packet.
+priv fn Outgoing.record(mut s: Outgoing, packet: rtp.Packet, now: u64) {
+    // Only the first packet of a new frame moves the clock, so pacing a large frame does not skew it.
+    let header = packet.header
+    let next = Clock { sequence: header.sequence_number, timestamp: header.timestamp, time: now }
+    if s.clock is .Some(clock) {
+        if !interceptor.is_newer(header.sequence_number, clock.sequence) { next = clock }
+        else if header.timestamp == clock.timestamp { next.time = clock.time }
+    }
+    s.clock = .Some(next)
+
+    // Both counts wrap, as RFC 3550 expects.
+    s.packets = s.packets.wrapping_add(1)
+    s.octets = s.octets.wrapping_add(packet.payload.len().to_u32())
+}
+
+/// report returns the report of a stream that has sent a packet.
+priv fn Outgoing.report(s: Outgoing, ssrc: u32, now: u64) -> Option<rtcp.Packet> {
+    let .Some(clock) = s.clock else { return .None }
+    let elapsed = interceptor.clock_units(now.saturating_sub(clock.time), s.clock_rate)
+    .Some(.SenderReport(rtcp.SenderReport {
+        ssrc,
+        ntp_time: rtp.ntp_from_unix_nanos(now),
+        rtp_time: clock.timestamp.wrapping_add(elapsed),
+        packet_count: s.packets,
+        octet_count: s.octets,
+    }))
+}
+
+impl interceptor.Interceptor for SenderReports {
+    /// bind_local starts to count a stream.
+    fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) {
+        x.streams.insert(stream.ssrc, Outgoing { clock_rate: stream.clock_rate })
+        x.timer.arm(now)
+    }
+    /// unbind_local forgets a stream.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        let _ = x.streams.remove(ssrc)
+        if x.streams.is_empty() { x.timer.disarm() }
+    }
+    /// write_rtp counts a packet.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        let .Some(at) = x.streams.index_of_opt(packet.header.ssrc) else { return }
+        let streams = x.streams.values_view_mut()
+        streams[at].record(packet, now)
+    }
+    /// next_deadline returns the time of the next reports.
+    fn next_deadline(x: Self) -> Option<u64> {
+        x.timer.due()
+    }
+    /// on_deadline reports every stream that has sent a packet.
+    fn on_deadline(mut x: Self, now: u64, mut out: interceptor.Outbox) {
+        // Keep the interval going.
+        if !x.timer.expire(now) { return }
+        x.timer.arm(now)
+
+        // Fill datagrams with reports.
+        let reports: Vec<rtcp.Packet> = []
+        for i in 0..x.streams.len() {
+            let .Some(report) = x.streams.values_view()[i].report(x.streams.keys_view()[i], now) else { continue }
+            reports.push(move report)
+            if reports.len() == MAX_REPORTS { out.rtcp.push(std.mem.take(mut reports)) }
+        }
+        if !reports.is_empty() { out.rtcp.push(move reports) }
+    }
+}

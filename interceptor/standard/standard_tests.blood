@@ -1,0 +1,84 @@
+namespace interceptor.standard
+
+/// MS is one millisecond.
+priv const MS: u64 = 1_000_000
+
+/// START is a time in 2023.
+priv const START: u64 = 1_700_000_000_000_000_000
+
+/// stream returns a video stream with everything that the chain can use.
+priv fn stream(ssrc: u32) -> interceptor.Stream {
+    interceptor.Stream {
+        ssrc, clock_rate: 90000,
+        repair: .Some(interceptor.Repair { ssrc: ssrc + 1, payload_type: 97, first_sequence: 100 }),
+        extensions: [interceptor.HeaderExtension { id: 3, uri: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01" }],
+        feedback: [interceptor.Feedback { kind: "nack" }],
+    }
+}
+
+/// media returns a packet with ten payload bytes.
+priv fn media(sequence: u16) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: sequence, timestamp: 3000, ssrc: 9 }, payload: Vec.filled(10, 1) }
+}
+
+/// run_until does all work of a chain that is due by a time.
+priv fn run_until(mut s: Standard, time: u64, mut out: interceptor.Outbox) {
+    while true {
+        let .Some(due) = s.next_deadline() else { return }
+        if due > time { return }
+        s.on_deadline(due, mut out)
+    }
+}
+
+test "two chains repair a loss and measure the path" {
+    let sender = Standard.new(Config { ssrc: 1 })
+    let receiver = Standard.new(Config { ssrc: 2 })
+    sender.bind_local(stream(9), START)
+    receiver.bind_remote(stream(9), START)
+
+    // Packet 2 of 5 is lost.
+    for n in 1..=5u16 {
+        let p = media(n)
+        sender.write_rtp(mut p, START)?
+        assert p.header.extensions.get(3) == .Some([0, (n - 1).to_u8()])
+        if n != 2 { receiver.read_rtp(p, START + 10 * MS) }
+    }
+
+    // The request and the transport feedback leave together.
+    let up = interceptor.Outbox {}
+    run_until(mut receiver, START + 110 * MS, mut up)
+    assert up.rtcp.len() == 2
+    let down = interceptor.Outbox {}
+    for datagram in up.rtcp { sender.read_rtcp(datagram, START + 120 * MS, mut down) }
+    assert down.rtp.len() == 1 && down.rtp[0].header.ssrc == 10 && down.rtp[0].payload[..2] == [0, 2]
+    assert down.rtp[0].header.extensions.get(3) == .Some([0, 5])
+    receiver.recover_rtp(media(2), START + 130 * MS)
+
+    // The reports cross and carry the loss and the round trip time.
+    let reports = interceptor.Outbox {}
+    run_until(mut sender, START + 1000 * MS, mut reports)
+    assert reports.rtcp.len() == 1
+    receiver.read_rtcp(reports.rtcp[0], START + 1010 * MS, mut up)
+    up = interceptor.Outbox {}
+    run_until(mut receiver, START + 2000 * MS, mut up)
+    for datagram in up.rtcp { sender.read_rtcp(datagram, START + 2010 * MS, mut down) }
+
+    // Both sides agree.
+    let .Some(sent) = sender.stats(9) else { assert false; return }
+    let .Some(got) = receiver.stats(9) else { assert false; return }
+    assert sent.outbound.packets_sent == 5 && sent.outbound.payload_bytes == 50 && sent.outbound.nack_count == 1
+    assert got.inbound.packets_received == 4 && got.inbound.packets_lost == 1 && got.inbound.nack_count == 1
+    assert sent.remote_inbound.packets_lost == 1 && sent.remote_inbound.packets_received == 4
+    assert got.remote_outbound.packets_sent == 5 && got.remote_outbound.payload_bytes == 50 && got.remote_outbound.report_count == 1
+    let .Some(trip) = sent.remote_inbound.round_trip else { assert false; return }
+    assert trip > 19 * MS && trip < 21 * MS
+    assert sender.stats(77).is_none()
+}
+
+test "an idle chain has no deadline" {
+    let s = Standard.new(Config { ssrc: 1 })
+    assert s.next_deadline().is_none()
+    s.bind_remote(stream(9), START)
+    s.unbind_remote(9)
+    assert s.next_deadline().is_none() && s.stats(9).is_none()
+}

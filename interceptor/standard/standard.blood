@@ -1,0 +1,80 @@
+/// Standard is the chain that a WebRTC connection normally needs.
+namespace interceptor.standard
+
+/// Config tunes the chain.
+@derive(Copy)
+pub struct Config {
+    /// ssrc identifies this participant in feedback, and the caller picks it at random.
+    pub ssrc: u32
+    /// nack tunes the requests for lost packets.
+    pub nack: interceptor.nack.GeneratorConfig = interceptor.nack.GeneratorConfig {}
+    /// history is the number of packets that each outgoing stream keeps, a power of two up to 32768.
+    pub history: u64 = 1024
+    /// report_interval is the time between sender and receiver reports in nanoseconds.
+    pub report_interval: u64 = interceptor.report.DEFAULT_INTERVAL
+    /// twcc_interval is the time between transport feedback in nanoseconds.
+    pub twcc_interval: u64 = interceptor.twcc.DEFAULT_INTERVAL
+}
+
+/// Standard counts packets, numbers and reports them, repairs losses and exchanges reports.
+///
+/// From the wire to the application it runs the statistics, the transport wide numbers and their reports, the
+/// retransmissions, the requests, and the reports. Retransmissions thus get a new transport wide number and count as
+/// sent, but do not count in the sender reports of the original stream.
+pub struct Standard {
+    /// chain holds the stages.
+    priv chain: interceptor.Link<
+        interceptor.stats.Stats,
+        interceptor.Link<
+            interceptor.Link<interceptor.twcc.Sequencer, interceptor.twcc.Reporter>,
+            interceptor.Link<
+                interceptor.Link<interceptor.nack.Responder, interceptor.nack.Generator>,
+                interceptor.Link<interceptor.report.ReceiverReports, interceptor.report.SenderReports>,
+            >,
+        >,
+    >
+}
+
+/// new returns the chain without streams.
+pub fn Standard.new(config: Config) -> Standard {
+    // Build the pairs.
+    let numbers = interceptor.Link { wire: interceptor.twcc.Sequencer.new(), app: interceptor.twcc.Reporter.new(config.ssrc, config.twcc_interval) }
+    let repairs = interceptor.Link { wire: interceptor.nack.Responder.new(config.history), app: interceptor.nack.Generator.new(config.ssrc, config.nack) }
+    let receiver = interceptor.report.ReceiverReports.new(config.ssrc, config.report_interval)
+    let reports = interceptor.Link { wire: move receiver, app: interceptor.report.SenderReports.new(config.report_interval) }
+
+    // Join them from the application to the wire.
+    let streams = interceptor.Link { wire: move repairs, app: move reports }
+    let transport = interceptor.Link { wire: move numbers, app: move streams }
+    Standard { chain: interceptor.Link { wire: interceptor.stats.Stats.new(), app: move transport } }
+}
+
+/// stats returns the counters of a bound stream.
+pub fn Standard.stats(s: Standard, ssrc: u32) -> Option<interceptor.stats.StreamStats> {
+    s.chain.wire.get(ssrc)
+}
+
+impl interceptor.Interceptor for Standard {
+    /// bind_local starts an outgoing stream.
+    fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) { x.chain.bind_local(stream, now) }
+    /// unbind_local forgets an outgoing stream.
+    fn unbind_local(mut x: Self, ssrc: u32) { x.chain.unbind_local(ssrc) }
+    /// bind_remote starts an incoming stream.
+    fn bind_remote(mut x: Self, stream: interceptor.Stream, now: u64) { x.chain.bind_remote(stream, now) }
+    /// unbind_remote forgets an incoming stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) { x.chain.unbind_remote(ssrc) }
+    /// write_rtp handles a packet on its way to the wire.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } { x.chain.write_rtp(mut packet, now)? }
+    /// write_rtcp handles a control datagram on its way to the wire.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) { x.chain.write_rtcp(packets, now) }
+    /// read_rtp handles a packet from the wire.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) { x.chain.read_rtp(packet, now) }
+    /// recover_rtp handles a packet that a retransmission restored.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) { x.chain.recover_rtp(packet, now) }
+    /// read_rtcp handles a control datagram from the wire.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: interceptor.Outbox) { x.chain.read_rtcp(packets, now, mut out) }
+    /// next_deadline returns the time at which on_deadline has work, or none.
+    fn next_deadline(x: Self) -> Option<u64> { x.chain.next_deadline() }
+    /// on_deadline does the work that is due.
+    fn on_deadline(mut x: Self, now: u64, mut out: interceptor.Outbox) { x.chain.on_deadline(now, mut out) }
+}

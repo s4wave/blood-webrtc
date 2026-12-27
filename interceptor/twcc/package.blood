@@ -1,0 +1,11 @@
+/// interceptor.twcc numbers packets across all streams of a transport and reports when each arrived.
+Package {
+    name: "interceptor.twcc"
+    deps: [
+        Dep { name: "interceptor", source: .Path { path: ".." } }
+        Dep { name: "rtp", source: .Path { path: "../../rtp" } }
+        Dep { name: "rtcp", source: .Path { path: "../../rtcp" } }
+        Dep { name: "sdp", source: .Path { path: "../../sdp" } }
+    ]
+    caps: []
+}

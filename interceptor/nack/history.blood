@@ -1,0 +1,75 @@
+/// History keeps the latest packets of an outgoing stream for retransmission.
+namespace interceptor.nack
+
+/// Slot is the place of one packet. It keeps its buffer, so a full history stores packets without allocating.
+priv struct Slot {
+    /// used reports that the slot holds a packet.
+    priv used: bool = false
+    /// sequence is the sequence number of the packet.
+    priv sequence: u16 = 0
+    /// resent_at is the time of the last retransmission.
+    priv resent_at: Option<u64> = .None
+    /// bytes is the packet on the wire.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// History covers a window of sequence numbers up to the newest packet.
+pub struct History {
+    /// slots holds the packets by the low bits of their numbers.
+    priv slots: Vec<Slot>
+    /// newest is the newest sequence number, or none before the first packet.
+    priv newest: Option<u16>
+}
+
+/// new returns an empty history whose size is a power of two up to 32768.
+pub fn History.new(size: u64) -> History {
+    let slots: Vec<Slot> = Vec.with_capacity(size)
+    for _ in 0..size { slots.push(Slot {}) }
+    History { slots: move slots, newest: .None }
+}
+
+/// add stores a packet unless it is a duplicate or older than the window.
+pub fn History.add(mut h: History, packet: rtp.Packet) fails { rtp.Error } {
+    // Find out how the packet moves the window.
+    let sequence = packet.header.sequence_number
+    let size = h.slots.len()
+    let newest = h.newest ?? sequence.wrapping_sub(1)
+    let ahead = sequence.wrapping_sub(newest)
+    if ahead == 0 || (ahead >= interceptor.SEQUENCE_HALF && newest.wrapping_sub(sequence).to_u64() >= size) { return }
+
+    // Forget the numbers that the stream skipped, because their slots hold older packets.
+    if ahead < interceptor.SEQUENCE_HALF {
+        for i in 1..std.num.min(ahead.to_u64(), size) { h.slots[h.slot(sequence.wrapping_sub(i.to_u16()))].used = false }
+        h.newest = .Some(sequence)
+    }
+
+    // Reuse the buffer of the packet that the new one replaces.
+    let at = h.slot(sequence)
+    h.slots[at].used = false
+    h.slots[at].bytes.clear()
+    packet.marshal_into(mut h.slots[at].bytes)?
+    h.slots[at].sequence = sequence
+    h.slots[at].resent_at = .None
+    h.slots[at].used = true
+}
+
+/// take_for_resend returns a stored packet unless it was resent less than interval ago, and notes the time.
+pub fn History.take_for_resend(mut h: History, sequence: u16, now: u64, interval: u64) -> Option<rtp.Packet> {
+    // Look for the packet, whose slot may hold another one by now.
+    let at = h.slot(sequence)
+    if !h.slots[at].used || h.slots[at].sequence != sequence { return .None }
+    if h.slots[at].resent_at is .Some(last) {
+        if now < last.saturating_add(interval) { return .None }
+    }
+
+    // Read back what add wrote.
+    let parsed = try rtp.Packet.unmarshal(h.slots[at].bytes.view_of())
+    let .Ok(packet) = move parsed else { return .None }
+    h.slots[at].resent_at = .Some(now)
+    .Some(move packet)
+}
+
+/// slot returns the place of a sequence number.
+priv fn History.slot(h: History, sequence: u16) -> u64 {
+    sequence.to_u64() & (h.slots.len() - 1)
+}

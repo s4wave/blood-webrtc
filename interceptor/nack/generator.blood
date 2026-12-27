@@ -1,0 +1,82 @@
+/// Generator asks the sender for packets that did not arrive.
+namespace interceptor.nack
+
+/// GeneratorConfig tunes the requests.
+@derive(Copy)
+pub struct GeneratorConfig {
+    /// size is the number of packets to watch, a power of two from 64 through 32768.
+    pub size: u64 = 512
+    /// skip_newest is the number of newest packets that may still arrive out of order.
+    pub skip_newest: u16 = 0
+    /// limit is the largest number of requests for one packet, or none to ask until it leaves the window.
+    pub limit: Option<u16> = .None
+    /// interval is the time between requests in nanoseconds.
+    pub interval: u64 = 100_000_000
+}
+
+/// Generator watches the incoming streams that negotiated nack feedback.
+pub struct Generator {
+    /// config tunes the requests.
+    priv config: GeneratorConfig
+    /// ssrc identifies this participant in the requests.
+    priv ssrc: u32
+    /// logs holds the arrivals of each stream.
+    priv logs: Map<u32, ReceiveLog>
+    /// timer runs while a packet is missing.
+    priv timer: interceptor.Timer
+    /// missing is a buffer for the numbers of one request.
+    priv missing: Vec<u16>
+}
+
+/// new returns a generator without streams.
+pub fn Generator.new(ssrc: u32, config: GeneratorConfig) -> Generator requires config.size >= 64 && config.size <= 32768 && config.size & (config.size - 1) == 0 {
+    Generator { config, ssrc, logs: Map.new(), timer: interceptor.Timer.new(config.interval), missing: [] }
+}
+
+/// record notes the arrival of a packet and starts the timer when one before it is missing.
+priv fn Generator.record(mut g: Generator, header: rtp.Header, now: u64) {
+    let .Some(at) = g.logs.index_of_opt(header.ssrc) else { return }
+    let logs = g.logs.values_view_mut()
+    logs[at].add(header.sequence_number)
+    if g.logs.values_view()[at].has_gap() { g.timer.arm(now) }
+}
+
+impl interceptor.Interceptor for Generator {
+    /// bind_remote starts to watch a stream.
+    fn bind_remote(mut x: Self, stream: interceptor.Stream, now: u64) {
+        if stream.accepts_feedback("nack", "") { x.logs.insert(stream.ssrc, ReceiveLog.new(x.config.size)) }
+    }
+    /// unbind_remote stops watching a stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        let _ = x.logs.remove(ssrc)
+    }
+    /// read_rtp records an arrival.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        x.record(packet.header, now)
+    }
+    /// recover_rtp records a restored packet, so that nobody asks for it again.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        x.record(packet.header, now)
+    }
+    /// next_deadline returns the time of the next request.
+    fn next_deadline(x: Self) -> Option<u64> {
+        x.timer.due()
+    }
+    /// on_deadline sends one request for each stream with missing packets.
+    fn on_deadline(mut x: Self, now: u64, mut out: interceptor.Outbox) {
+        // The timer keeps running while a packet is missing.
+        if !x.timer.expire(now) { return }
+        for i in 0..x.logs.len() {
+            if x.logs.values_view()[i].has_gap() { x.timer.arm(now) }
+        }
+
+        // Ask for each stream on its own.
+        for i in 0..x.logs.len() {
+            x.missing.clear()
+            let logs = x.logs.values_view_mut()
+            logs[i].request_missing(x.config.skip_newest, x.config.limit, mut x.missing)
+            if x.missing.is_empty() { continue }
+            out.rtcp.push([.Nack(rtcp.Nack.of_sequences(x.ssrc, x.logs.keys_view()[i], x.missing))])
+        }
+    }
+}

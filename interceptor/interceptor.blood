@@ -1,0 +1,39 @@
+/// Interceptor watches every packet of a connection and may change it or send its own.
+namespace interceptor
+
+/// Outbox collects the packets that interceptors send on their own.
+pub struct Outbox {
+    /// rtp holds media packets, such as retransmissions.
+    pub rtp: Vec<rtp.Packet> = []
+    /// rtcp holds control datagrams, each a list of packets.
+    pub rtcp: Vec<Vec<rtcp.Packet>> = []
+}
+
+/// Interceptor is one stage between the application and the wire.
+///
+/// Every time is in nanoseconds since the Unix epoch, because reports carry wall clock times.
+/// A stage that needs no part of the interface keeps the default, which does nothing.
+pub trait Interceptor {
+    /// bind_local starts an outgoing stream.
+    fn bind_local(mut x: Self, stream: Stream, now: u64) {}
+    /// unbind_local forgets an outgoing stream.
+    fn unbind_local(mut x: Self, ssrc: u32) {}
+    /// bind_remote starts an incoming stream.
+    fn bind_remote(mut x: Self, stream: Stream, now: u64) {}
+    /// unbind_remote forgets an incoming stream.
+    fn unbind_remote(mut x: Self, ssrc: u32) {}
+    /// write_rtp handles a packet on its way to the wire.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {}
+    /// write_rtcp handles a control datagram on its way to the wire.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) {}
+    /// read_rtp handles a packet from the wire.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {}
+    /// recover_rtp handles a packet that a retransmission restored, under its original number.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) {}
+    /// read_rtcp handles a control datagram from the wire.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: Outbox) {}
+    /// next_deadline returns the time at which on_deadline has work, or none.
+    fn next_deadline(x: Self) -> Option<u64> { .None }
+    /// on_deadline does the work that is due.
+    fn on_deadline(mut x: Self, now: u64, mut out: Outbox) {}
+}

@@ -1,0 +1,9 @@
+/// interceptor observes and repairs RTP streams through composable state machines.
+Package {
+    name: "interceptor"
+    deps: [
+        Dep { name: "rtp", source: .Path { path: "../rtp" } }
+        Dep { name: "rtcp", source: .Path { path: "../rtcp" } }
+    ]
+    caps: []
+}

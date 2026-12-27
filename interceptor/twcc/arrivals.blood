@@ -1,0 +1,93 @@
+/// Arrivals remembers when the latest packets of a transport arrived.
+namespace interceptor.twcc
+
+/// MIN_CAPACITY is the smallest number of slots.
+priv const MIN_CAPACITY: i64 = 128
+
+/// MAX_PACKETS is the largest range of sequence numbers.
+priv const MAX_PACKETS: i64 = 32768
+
+/// MISSING marks a packet that did not arrive.
+priv const MISSING: i64 = -1
+
+/// Arrivals maps a range of unwrapped sequence numbers to arrival times in microseconds.
+pub struct Arrivals {
+    /// times holds the time of packet n in slot n modulo its length, which is a power of two.
+    priv times: Vec<i64>
+    /// begin is the first number of the range.
+    priv begin: i64
+    /// end is the number after the range.
+    priv end: i64
+}
+
+/// new returns an empty range.
+pub fn Arrivals.new() -> Arrivals {
+    Arrivals { times: [], begin: 0, end: 0 }
+}
+
+/// add records an arrival and grows the range to include it, unless that would push out newer packets.
+pub fn Arrivals.add(mut a: Arrivals, sequence: i64, time: i64) {
+    if a.times.is_empty() {
+        // The first packet starts the range.
+        a.times = Vec.filled(MIN_CAPACITY.to_u64(), MISSING)
+        a.begin = sequence
+        a.end = sequence + 1
+    } else if sequence < a.begin {
+        // An older packet extends the range backwards.
+        if a.end - sequence > MAX_PACKETS { return }
+        a.resize(a.end - sequence)
+        a.clear(sequence + 1, a.begin)
+        a.begin = sequence
+    } else if sequence >= a.end + MAX_PACKETS - 1 {
+        // A jump leaves nothing of the old range.
+        a.begin = sequence
+        a.end = sequence + 1
+    } else if sequence >= a.end {
+        // A newer packet extends the range forwards and may push out the oldest.
+        a.begin = std.num.max(a.begin, sequence + 1 - MAX_PACKETS)
+        a.resize(sequence + 1 - a.begin)
+        a.clear(a.end, sequence)
+        a.end = sequence + 1
+    }
+    a.times[a.slot(sequence)] = time
+}
+
+/// time_of returns when a packet arrived, or MISSING.
+pub fn Arrivals.time_of(a: Arrivals, sequence: i64) -> i64 {
+    if sequence < a.begin || sequence >= a.end { return MISSING }
+    a.times[a.slot(sequence)]
+}
+
+/// drop_old removes the oldest packets before a sequence number that arrived no later than the limit.
+pub fn Arrivals.drop_old(mut a: Arrivals, before: i64, limit: i64) {
+    let stop = std.num.min(before, a.end)
+    while a.begin < stop && a.time_of(a.begin) <= limit { a.begin += 1 }
+    a.resize(a.end - a.begin)
+}
+
+/// clear marks a range of slots as missing.
+priv fn Arrivals.clear(mut a: Arrivals, from: i64, to: i64) {
+    for sequence in from..to { a.times[a.slot(sequence)] = MISSING }
+}
+
+/// resize gives the slots room for a count of packets and returns memory after a burst.
+priv fn Arrivals.resize(mut a: Arrivals, count: i64) {
+    // Keep the capacity between the count and four times the count.
+    let capacity = a.times.len().to_i64()
+    let wanted = capacity
+    while wanted < count { wanted *= 2 }
+    if wanted > std.num.max(MIN_CAPACITY, count * 4) {
+        while wanted >= 2 * std.num.max(count, MIN_CAPACITY) { wanted /= 2 }
+    }
+    if wanted == capacity { return }
+
+    // Move the times to their new slots.
+    let times: Vec<i64> = Vec.filled(wanted.to_u64(), MISSING)
+    for sequence in a.begin..a.end { times[(sequence & (wanted - 1)).to_u64()] = a.time_of(sequence) }
+    a.times = move times
+}
+
+/// slot returns the place of a sequence number.
+priv fn Arrivals.slot(a: Arrivals, sequence: i64) -> u64 {
+    sequence.to_u64() & (a.times.len() - 1)
+}

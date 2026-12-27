@@ -83,6 +83,32 @@ test "a remote description names its transport" {
     assert !session.media[1].is_rejected() && data_section(session) == .Some(2) && section_named(session, "3") == .None
 }
 
+test "a remote description cannot name endless sections or candidates" {
+    // Copies do not count towards the limit.
+    let session = parse_as(.Offer, sample_offer())?.session
+    let known = read_transport(session)?.candidates.len()
+    for i in 0..3 * ice.MAX_REMOTES {
+        for _ in 0..2 { session.media[0].add_value(sdp.ATTR_CANDIDATE, "1 1 udp 1 192.0.2.1 ${1000 + i} typ host") }
+    }
+    let read = read_transport(session)?.candidates
+    assert read.len() == ice.MAX_REMOTES && read[known].port == 1000 && read[known + 1].port == 1001
+
+    // The last allowed section passes.
+    let many = parse_as(.Offer, sample_offer())?.session
+    while many.media.len() < MAX_SECTIONS {
+        let media = new_rejected_section(many.media[0])
+        media.attributes.clear()
+        media.add_value(sdp.ATTR_MID, "x${many.media.len()}")
+        many.media.push(move media)
+    }
+    check_sections(many)?
+    let last = many.media[MAX_SECTIONS - 1].clone()
+    last.attributes.clear()
+    last.add_value(sdp.ATTR_MID, "last")
+    many.media.push(move last)
+    assert error_name(try check_sections(many)) == "OperationError"
+}
+
 test "a broken remote description is refused with its reason" {
     // Each case breaks one thing.
     let cases: Vec<(str, str, str)> = [

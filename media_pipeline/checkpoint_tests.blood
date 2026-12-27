@@ -37,6 +37,41 @@ test "a restored checkpoint forgets a remote offer and keeps what the applicatio
     assert p.transceivers[3].is_receive_allowed()
 }
 
+test "offers that come and go leave nothing behind" {
+    // One transceiver belongs to the application, which may also stop one of the peer.
+    let p = new_plain()
+    let audio = p.add_transceiver(.Audio, .SendRecv)
+    let offer = sdp.Session.unmarshal(sections())?
+    for round in 0..200u64 {
+        let before = p.checkpoint()
+        assert p.apply_remote(offer)? == [.Some(audio), .Some(1)]
+        if round % 2 == 1 { p.stop(1)? }
+        p.restore(before)
+        assert p.transceivers.len() == 1 && p.incoming.len() == 0
+    }
+
+    // The offer can still be accepted.
+    let _ = p.apply_remote(offer)?
+    p.settle(1)
+    assert p.transceivers.len() == 2 && p.transceivers[1].is_receive_allowed()
+}
+
+test "a peer that renames its sections runs out of transceivers" {
+    let p = new_plain()
+    for round in 0..MAX_ANNOUNCED {
+        let renamed = sections().replace("mid:a", "mid:a$round").replace("mid:v", "mid:v$round")
+        let numbers = p.apply_remote(sdp.Session.unmarshal(renamed)?)?
+        p.settle(1)
+        assert numbers[0].is_some() == (round < MAX_ANNOUNCED / 2)
+    }
+    assert p.transceivers.len() == MAX_ANNOUNCED
+
+    // The application and the known sections go on.
+    assert p.add_transceiver(.Audio, .SendRecv) == MAX_ANNOUNCED
+    let known = sections().replace("mid:a", "mid:a0").replace("mid:v", "mid:v0")
+    assert p.apply_remote(sdp.Session.unmarshal(known)?)? == [.Some(0), .Some(1)]
+}
+
 test "a restored checkpoint returns to the streams of the last exchange" {
     // The first exchange stands.
     let p = new_plain()

@@ -36,12 +36,13 @@ pub fn read_transport(session: sdp.Session) -> RemoteTransport fails { rtcerr.Er
     let credentials = ice.Credentials { ufrag: move ufrag, password: move password }
     if (try credentials.check()).is_err() { fail .Syntax("the description has invalid ICE credentials") }
 
-    // Kinds of candidates that this peer does not know are no reason to refuse the others.
+    // Kinds of candidates that this peer does not know are no reason to refuse the others. ICE would ignore those over its limit.
     let candidates: Vec<ice.Candidate> = []
     for a in media.attributes {
         if a.key != sdp.ATTR_CANDIDATE { continue }
         let parsed = try ice.Candidate.parse(a.value)
-        if parsed is .Ok(candidate) { if candidate.component == 1 { candidates.push(candidate.clone()) } }
+        if parsed is .Ok(candidate) { if candidate.component == 1 && !candidates.contains(candidate) { candidates.push(candidate.clone()) } }
+        if candidates.len() == ice.MAX_REMOTES { break }
     }
 
     // Without a certificate anybody could be the peer.

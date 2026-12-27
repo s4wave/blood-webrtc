@@ -120,7 +120,7 @@ pub fn Connection.can_trickle(c: Connection) -> Option<bool> {
     transport.map { move t => t.can_trickle }
 }
 
-/// transceivers returns the media transceivers by their numbers. Stopped ones keep their place.
+/// transceivers returns the media transceivers by their numbers. Stopped ones keep their place, but a rollback removes those of the offer.
 pub fn Connection.transceivers(c: Connection) -> [media_pipeline.Transceiver] { c.pipeline.transceivers() }
 
 /// take_effects returns the actions for the host and empties the queue.

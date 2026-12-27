@@ -106,7 +106,7 @@ test "a rollback takes an offer back on either side" {
 
             // It may even take the remote offer back and accept it later.
             a.c.set_remote_description(undo, now)?
-            assert a.c.signaling().state() == .Stable && a.c.transceivers()[1].is_stopped() && !a.c.transceivers()[0].is_stopped()
+            assert a.c.signaling().state() == .Stable && a.c.transceivers().len() == 1 && !a.c.transceivers()[0].is_stopped()
             a.c.set_remote_description(right, now)?
             let answer = a.c.create_answer(random(mut a, ice.RANDOM_BYTES))?
             a.c.set_local_description(answer, now)?
@@ -237,6 +237,34 @@ test "an exchange can reject everything" {
             negotiate(mut a, mut b, OfferOptions {}, now)?
             run(mut a, mut b, mut now, now + SECOND)
             assert a.c.state() == .Connected && b.c.state() == .Connected && !is_waiting(a) && !is_waiting(b) && a.starts == 1
+        }?
+    }
+}
+
+test "an open offer holds a limited number of candidates and transceivers" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // Offers that come and go leave no transceivers.
+            let _ = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(offer, now)?
+            for _ in 0..100 {
+                b.c.set_remote_description(offer, now)?
+                assert b.c.transceivers().len() == 1
+                b.c.set_remote_description(jsep.SessionDescription { kind: .Rollback }, now)?
+                assert b.c.transceivers().is_empty()
+            }
+
+            // Candidates wait for the answer, but copies and those over the limit do not.
+            b.c.set_remote_description(offer, now)?
+            for i in 0..3 * ice.MAX_REMOTES {
+                for _ in 0..2 { b.c.add_ice_candidate(IceCandidate { candidate: "candidate:1 1 udp 1 192.0.2.1 ${1000 + i} typ host" })? }
+                assert b.c.ice.waiting.len() == std.num.min(i + 1, ice.MAX_REMOTES)
+            }
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(answer, now)?
+            let _ = host(mut b)
+            assert b.offered.len() == ice.MAX_REMOTES && b.c.ice.waiting.is_empty()
         }?
     }
 }

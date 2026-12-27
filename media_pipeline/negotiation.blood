@@ -1,6 +1,9 @@
 /// Negotiation connects the transceivers with the media sections of session descriptions.
 namespace media_pipeline
 
+/// MAX_ANNOUNCED bounds the transceivers that the remote peer adds during the whole connection, because their numbers stay taken.
+priv const MAX_ANNOUNCED: u64 = 1024
+
 /// Role tells which half of an exchange a description is.
 @derive(Copy, Eq, Show)
 pub enum Role {
@@ -12,7 +15,7 @@ pub enum Role {
 
 /// apply_remote reads a remote description and returns the transceiver of each media section, or none for other media.
 ///
-/// A section without a transceiver gets a new one, unless the peer rejects it. Media flows after settle.
+/// A section without a transceiver gets a new one, unless the peer rejects it or has added MAX_ANNOUNCED. Media flows after settle.
 pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, session: sdp.Session) -> Vec<Option<u64>> fails { media_engine.Error } {
     p.engine.apply_remote(session)?
     let numbers: Vec<Option<u64>> = []
@@ -26,7 +29,10 @@ pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, ses
             numbers.push(.None)
             continue
         }
-        let index = p.transceiver_for(media, kind, numbers)
+        let .Some(index) = p.transceiver_for(media, kind, numbers) else {
+            numbers.push(.None)
+            continue
+        }
         numbers.push(.Some(index))
         if p.transceivers[index].is_stopped { continue }
 
@@ -45,14 +51,14 @@ priv fn has_section<I>(p: Pipeline<I>, media: sdp.Media, kind: media_engine.Medi
     mid.is_some() && p.transceivers.any({ t => t.mid == mid && t.kind == kind })
 }
 
-/// transceiver_for finds the transceiver of a section by its name, then an unused one, and otherwise adds one.
+/// transceiver_for finds the transceiver of a section by its name, then an unused one, and otherwise adds one within the limit.
 ///
 /// Transceivers that earlier sections of the description have are taken.
-priv fn Pipeline.transceiver_for<I>(mut p: Pipeline<I>, media: sdp.Media, kind: media_engine.MediaKind, taken: [Option<u64>]) -> u64 {
+priv fn Pipeline.transceiver_for<I>(mut p: Pipeline<I>, media: sdp.Media, kind: media_engine.MediaKind, taken: [Option<u64>]) -> Option<u64> {
     // The name is certain.
     let mid = media.attribute(sdp.ATTR_MID)
     if mid.is_some() {
-        for i in 0..p.transceivers.len() { if p.transceivers[i].mid == mid && p.transceivers[i].kind == kind { return i } }
+        for i in 0..p.transceivers.len() { if p.transceivers[i].mid == mid && p.transceivers[i].kind == kind { return .Some(i) } }
     }
 
     // A new transceiver only takes what the peer offers.
@@ -61,10 +67,11 @@ priv fn Pipeline.transceiver_for<I>(mut p: Pipeline<I>, media: sdp.Media, kind: 
     for i in 0..p.transceivers.len() {
         if found.is_none() && fits_section(p.transceivers[i], kind, remote) && !taken.any({ n => n == .Some(i) }) { found = .Some(i) }
     }
+    if found.is_none() && (p.transceivers.count { t => t.is_announced }) >= MAX_ANNOUNCED { return .None }
     let index = found ?? p.add_transceiver(kind, direction_of(remote == .RecvOnly, sends(remote)))
     if found.is_none() { p.transceivers[index].is_announced = true }
     p.transceivers[index].mid = move mid
-    index
+    .Some(index)
 }
 
 /// expect_tracks prepares the receiver for the announced tracks and keeps the streams that continue.

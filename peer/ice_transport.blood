@@ -68,6 +68,11 @@ priv fn start_ice(mut t: IceTransport, remote: ice.Credentials, controlling: boo
     next.is_some()
 }
 
+/// hold_candidate keeps a remote candidate until the exchange ends. It ignores copies and what is over the limit of ICE.
+priv fn hold_candidate(mut t: IceTransport, move candidate: ice.Candidate) {
+    if t.waiting.len() < ice.MAX_REMOTES && !t.waiting.contains(candidate) { t.waiting.push(move candidate) }
+}
+
 /// release_candidates passes on the remote candidates that waited for the end of the exchange.
 priv fn release_candidates(mut t: IceTransport, mut effects: Vec<Effect>) {
     for candidate in move std.mem.take(mut t.waiting) { effects.push(.AddCandidate { candidate }) }

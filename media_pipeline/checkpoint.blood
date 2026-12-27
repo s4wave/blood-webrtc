@@ -36,7 +36,8 @@ pub fn Pipeline.checkpoint<I>(p: Pipeline<I>) -> Checkpoint {
 
 /// restore takes back every description since a checkpoint, and keeps what the application did meanwhile.
 ///
-/// It stops the transceivers that only the remote peer asked for. Media that a description did not touch flows on.
+/// It removes the transceivers that only the remote peer asked for, so their numbers can serve again. One before a transceiver
+/// of the application stays and is stopped, because numbers never change. Media that a description did not touch flows on.
 pub fn Pipeline.restore<I: interceptor.Interceptor>(mut p: Pipeline<I>, move c: Checkpoint) {
     // Numbers never change, so the saved transceivers come first.
     let Checkpoint { engine, transceivers: saved } = move c
@@ -59,12 +60,18 @@ pub fn Pipeline.restore<I: interceptor.Interceptor>(mut p: Pipeline<I>, move c: 
         p.transceivers[i].stated = .None
         p.transceivers[i].remote_direction = .None
         p.transceivers[i].accepted = .None
-        if p.transceivers[i].is_announced && p.transceivers[i].sender.encodings.is_empty() {
+        if is_unwanted(p.transceivers[i]) {
             p.transceivers[i].is_stopped = true
             p.transceivers[i].current = .Some(.Inactive)
         }
     }
+
+    // Repeated offers must not pile up.
+    while p.transceivers.len() > saved.len() && is_unwanted(p.transceivers[p.transceivers.len() - 1]) { p.transceivers.truncate(p.transceivers.len() - 1) }
 }
+
+/// is_unwanted reports a transceiver that only a remote offer asked for and that the application does not send with.
+priv fn is_unwanted(t: Transceiver) -> bool { t.is_announced && t.sender.encodings.is_empty() }
 
 /// has_same_streams reports whether two states of a receiver announce the same tracks.
 priv fn has_same_streams(a: Receiver, b: Receiver) -> bool {

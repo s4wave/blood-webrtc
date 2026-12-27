@@ -4,6 +4,9 @@ namespace jsep
 /// KIND_DATA is the media type of the section that carries data channels.
 pub const KIND_DATA: str = "application"
 
+/// MAX_SECTIONS bounds the sections of a remote description, because each of them can cost a transceiver.
+pub const MAX_SECTIONS: u64 = 256
+
 /// BUNDLE is the semantic of a group that shares one transport.
 priv const BUNDLE: str = "BUNDLE"
 
@@ -40,8 +43,10 @@ pub fn transport_section(session: sdp.Session) -> Option<u64> {
     if session.media.is_empty() { .None } else { .Some(0) }
 }
 
-/// check_sections fails unless every section has a name of its own and all media shares its port with RTCP.
+/// check_sections fails unless there are at most MAX_SECTIONS, each has a name of its own, and all media shares its port with RTCP.
 pub fn check_sections(session: sdp.Session) fails { rtcerr.Error } {
+    // A large description must not cost more than this check.
+    if session.media.len() > MAX_SECTIONS { fail .Operation("the description has more than $MAX_SECTIONS media sections") }
     let seen: Set<str> = Set.new()
     for media in session.media {
         let mid = mid_of(media)

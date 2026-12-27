@@ -58,7 +58,7 @@ pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescr
             c.pipeline.restore(move before)
             fail e
         }
-        c.ice.waiting.append_cloned(transport.candidates)
+        for candidate in transport.candidates { hold_candidate(mut c.ice, candidate.clone()) }
         connect(mut c, transport, true, jsep.data_section(description.session).is_some(), now)
     } else {
         c.pipeline.settle(now + c.unix_offset)
@@ -86,7 +86,7 @@ pub fn Connection.add_ice_candidate(mut c: Connection, candidate: IceCandidate) 
     if c.exchange.remote is .Some(open) {
         let is_new = c.ice.remote != .Some(open.credentials.clone())
         if is_new && (named.is_none() || named == .Some(open.credentials.ufrag.clone())) {
-            c.ice.waiting.push(move found)
+            hold_candidate(mut c.ice, move found)
             return
         }
     }

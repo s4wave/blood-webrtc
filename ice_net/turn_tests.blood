@@ -1,0 +1,146 @@
+/// Tests for bounded TURN TryAlternate retry and TLS 1.3 TURN framing in ice_net.
+namespace ice_net
+
+/// redirect builds a 300 Try Alternate response for request pointing at target.
+priv fn redirect(request: [u8], target: std.sys.SocketAddr) -> Vec<u8> fails { stun.Error } {
+    let asked = stun.Message.decode(request)?
+    let id = [0u8; 12]
+    for at in 0..12u64 { id[at] = asked.transaction_id()[at] }
+    let message = stun.Message.new(stun.MessageType { method: asked.kind().method, class: .Failure }, id)
+    message.add_error_code(stun.ErrorCode { code: stun.CODE_TRY_ALTERNATE, reason: "Try Alternate" })?
+    message.add_address(stun.ATTR_ALTERNATE_SERVER, target)?
+    message.into_vec()
+}
+
+/// alt_addr returns a distinct test TURN server IPv4 address.
+priv fn alt_addr(last: u8) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, last]), 3478)
+}
+
+test "TryAlternate redirects to an alternate TURN server and completes gathering" {
+    provide { blood_crypto.Native, turn.DefaultPasswordHash } {
+        let alt = alt_addr(2)
+        let account = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s = new_test_session(Config { turn_servers: [move account], relay_only: true })?
+        step(mut s, .Gather, 0)
+        let first = hear(mut s)
+        assert first.sent.len() == 1 && first.sent[0].1 == SERVER
+
+        // Redirect from SERVER to alt; gathering must remain open and send a fresh Allocate to alt.
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: redirect(first.sent[0].2, alt)? }, 1)
+        let redirected = hear(mut s)
+        assert redirected.events.is_empty()
+        assert redirected.sent.len() == 1 && redirected.sent[0].1 == alt
+
+        // Spoofed packets from the old server are ignored; grant from alt completes gathering.
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: grant(redirected.sent[0].2)? }, 2)
+        assert hear(mut s).events.is_empty()
+        step(mut s, .Packet { link: .Server { index: 0 }, from: alt, packet: grant(redirected.sent[0].2)? }, 3)
+        let done = hear(mut s)
+        assert kinds(done.events) == [ice.CandidateType.Relay]
+        assert done.events[done.events.len() - 1] == .GatheringDone
+    }
+}
+
+test "TryAlternate stops on loops and after MAX_ALTERNATE_HOPS" {
+    provide { blood_crypto.Native, turn.DefaultPasswordHash } {
+        // Cycle SERVER -> alt2 -> SERVER settles on the loop back to SERVER.
+        let account = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s_loop = new_test_session(Config { turn_servers: [move account], relay_only: true })?
+        step(mut s_loop, .Gather, 0)
+        let p0 = hear(mut s_loop).sent[0].2
+        step(mut s_loop, .Packet { link: .Server { index: 0 }, from: SERVER, packet: redirect(p0, alt_addr(2))? }, 1)
+        let p1 = hear(mut s_loop).sent[0].2
+        step(mut s_loop, .Packet { link: .Server { index: 0 }, from: alt_addr(2), packet: redirect(p1, SERVER)? }, 2)
+        assert hear(mut s_loop).events == [Event.GatheringDone]
+
+        // Chain of 4 redirects stops after MAX_ALTERNATE_HOPS (3).
+        let account2 = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s_cap = new_test_session(Config { turn_servers: [move account2], relay_only: true })?
+        step(mut s_cap, .Gather, 0)
+        let current = SERVER
+        let req = hear(mut s_cap).sent[0].2.clone()
+        for hop in 0..turn.MAX_ALTERNATE_HOPS {
+            let next = alt_addr((10 + hop).to_u8())
+            step(mut s_cap, .Packet { link: .Server { index: 0 }, from: current, packet: redirect(req, next)? }, 1 + hop)
+            let h = hear(mut s_cap)
+            assert h.events.is_empty() && h.sent.len() == 1 && h.sent[0].1 == next
+            current = next
+            req = h.sent[0].2.clone()
+        }
+        step(mut s_cap, .Packet { link: .Server { index: 0 }, from: current, packet: redirect(req, alt_addr(99))? }, 20)
+        assert hear(mut s_cap).events == [Event.GatheringDone]
+    }
+}
+
+test "TryAlternate refuses cross-family redirect on UDP" {
+    provide { blood_crypto.Native, turn.DefaultPasswordHash } {
+        let v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 3478)
+        let account = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s = new_test_session(Config { turn_servers: [move account], relay_only: true })?
+        step(mut s, .Gather, 0)
+        let req = hear(mut s).sent[0].2
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: redirect(req, v6)? }, 1)
+        assert hear(mut s).events == [Event.GatheringDone]
+    }
+}
+
+/// serve_one_tls_turn accepts one TLS 1.3 connection and echoes one TURN ChannelData frame.
+priv fn serve_one_tls_turn(listener: std.os.Fd, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> bool needs { std.sys.Net, blood_crypto.Native } {
+    let .Ok(cfg) = try blood_crypto.TlsServerConfig.new(cert_pem, key_pem) else { return false }
+    let accepted = (try cfg.accept()).ok()
+    cfg.free()
+    let .Some(tls) = move accepted else { return false }
+    let .Ok(fd) = try std.sys.Net.accept(listener) else {
+        tls.free()
+        return false
+    }
+    let ok = tls_handshake(fd, mut tls)
+    if ok {
+        let buf = std.bytes.Bytes.new()
+        if tls_recv_frame(fd, mut tls, mut buf, .Server { index: 0 }) is .Some(frame) {
+            ok = tls_send_frame(fd, mut tls, frame)
+        } else {
+            ok = false
+        }
+    }
+    let _ = try tls.shutdown()
+    let _ = tls_flush(fd, mut tls)
+    tls.free()
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+test "dial_turn_tls exchanges TURN ChannelData over TLS 1.3 loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_crypto.Native } {
+        let seed: Vec<u8> = Vec.filled(32, 42u8)
+        let cert = blood_crypto.tls_self_signed(seed, "localhost", 7)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let address = std.sys.SocketAddr.localhost(port)
+        let cert_pem = cert.certificate_pem.clone()
+        let key_pem = cert.key_pem.clone()
+        let settings = TlsClientSettings { server_name: "localhost", roots_pem: cert.certificate_pem }
+        let payload = turn.encode_channel_data(turn.MIN_CHANNEL, [1, 2, 3, 4, 5])
+        let ok = false
+        scope {
+            let server = fork { serve_one_tls_turn(listener, cert_pem, key_pem) }
+            let dialed = dial_turn_tls(address, settings)
+            if move dialed is .Some((fd, tls)) {
+                let sent_ok = tls_send_frame(fd, mut tls, payload)
+                let buf = std.bytes.Bytes.new()
+                let echoed = tls_recv_frame(fd, mut tls, mut buf, .Server { index: 0 })
+                let _ = try tls.shutdown()
+                let _ = tls_flush(fd, mut tls)
+                tls.free()
+                std.sys.Net.close_quiet(move fd)
+                ok = sent_ok && echoed == .Some(payload)
+            }
+            let server_ok = std.tasks.Task.join_ok(move server)
+            ok = ok && server_ok
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert ok
+    }
+}

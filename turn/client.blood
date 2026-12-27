@@ -13,12 +13,28 @@ priv const CHANNEL_REFRESH: u64 = 300 * SECOND
 /// MAX_QUEUED bounds the datagrams that wait for one permission.
 pub const MAX_QUEUED: u64 = 32
 
+/// MAX_ALTERNATE_HOPS bounds sequential 300 Try Alternate redirects for one allocation.
+pub const MAX_ALTERNATE_HOPS: u64 = 3
+
+/// OAuthConfig holds decoded RFC 7635 third-party authorization credentials for a TURN server.
+@derive(Eq)
+pub struct OAuthConfig {
+    /// kid is the key identifier sent in USERNAME.
+    pub kid: str
+    /// mac_key is the decoded key used to compute MESSAGE-INTEGRITY.
+    pub mac_key: Vec<u8>
+    /// access_token is the decoded opaque token sent in ACCESS-TOKEN.
+    pub access_token: Vec<u8>
+}
+
 /// Config describes the account and the allocation to request.
 pub struct Config {
     /// username names the account.
     pub username: str
     /// password proves the account.
     pub password: str
+    /// oauth enables RFC 7635 third-party authorization instead of MD5 password credentials when present.
+    pub oauth: Option<OAuthConfig> = .None
     /// ipv6 asks for a relayed IPv6 address instead of an IPv4 one.
     pub ipv6: bool = false
     /// initial_rto is the time before the first retransmission, which doubles up to 1.6 seconds.
@@ -120,6 +136,10 @@ pub struct Client {
     priv refresh_at: u64
     /// expires_at is the time when the server drops the allocation.
     priv expires_at: u64
+    /// alternate_hops counts 300 Try Alternate retries already performed.
+    priv alternate_hops: u64
+    /// visited_servers records servers already attempted to prevent redirect loops.
+    priv visited_servers: Vec<std.sys.SocketAddr>
     /// effects queues the actions for the host.
     priv effects: Vec<Effect>
 }
@@ -128,8 +148,39 @@ pub struct Client {
 pub fn Client.new(move config: Config, move seed: Vec<u8>) -> Client requires seed.len() >= stun.MIN_SEED_BYTES {
     Client {
         config: move config, ids: stun.TransactionIds.new(move seed), phase: .Idle, auth: .None, requests: [], permissions: [], channels: [],
-        refresh_at: std.u64.MAX, expires_at: std.u64.MAX, effects: [],
+        refresh_at: std.u64.MAX, expires_at: std.u64.MAX, alternate_hops: 0, visited_servers: [], effects: [],
     }
+}
+
+/// alternate_hops returns how many Try Alternate redirects this client has followed.
+pub fn Client.alternate_hops(c: Client) -> u64 {
+    c.alternate_hops
+}
+
+/// retry_alternate restarts allocation against an alternate server unless the hop limit is reached or the server forms a loop.
+pub fn Client.retry_alternate(mut c: Client, current: std.sys.SocketAddr, server: std.sys.SocketAddr, now: u64) -> bool needs { blood_crypto.Native } {
+    // Reject hops past the limit or back to any server already tried.
+    if c.alternate_hops >= MAX_ALTERNATE_HOPS { return false }
+    if !c.visited_servers.contains(current) { c.visited_servers.push(current) }
+    if c.visited_servers.contains(server) { return false }
+
+    // Record the new server and clear per-server state.
+    c.visited_servers.push(server)
+    c.alternate_hops += 1
+    c.phase = .Allocating
+    c.auth = .None
+    c.requests.clear()
+    c.permissions.clear()
+    c.channels.clear()
+
+    // Reset renewal timers and send a fresh unauthenticated Allocate request.
+    c.refresh_at = std.u64.MAX
+    c.expires_at = std.u64.MAX
+    if (try send_request(mut c, .Allocate, 0, now)).is_err() {
+        finish(mut c, .CryptoUnavailable)
+        return false
+    }
+    true
 }
 
 /// is_active reports whether the client has a relayed address.

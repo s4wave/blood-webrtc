@@ -47,6 +47,12 @@ pub fn serve(api: std.sync.Mutex<Api>)
     release_ports(move ports)
 }
 
+/// serve_default runs serve with turn.DefaultPasswordHash so callers do not need to supply a TURN MD5 layer.
+pub fn serve_default(api: std.sync.Mutex<Api>)
+    needs { std.sys.Net, std.sys.Clock, ice_net.Native, std.tasks.Tasks, blood_crypto.Native } {
+    provide { turn.DefaultPasswordHash } { serve(api) }
+}
+
 /// stop closes every connection and makes serve return.
 pub fn stop(api: std.sync.Mutex<Api>) needs { std.sys.Clock, blood_crypto.Native } {
     let jobs = api.with { mut a => a.jobs.with { queue => queue.sink() } }

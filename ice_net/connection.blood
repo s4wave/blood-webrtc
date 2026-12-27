@@ -167,3 +167,93 @@ priv fn peer_address(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { Native
     if (try Native.getpeername(fd.borrow().raw_fd(), mut name, mut size)).is_err() { return .None }
     if (try std.os.sockaddr_decode(name, size.len)) is .Ok(address) { .Some(address) } else { .None }
 }
+
+/// TlsClientSettings configures a TLS 1.3 client connection to a STUNS or TURNS server.
+///
+/// blood_crypto.TlsClientConfig currently enforces TLS 1.3 only, requires explicit PEM root certificates
+/// (no system CA bundle loader exists yet), and rejects IPv6 literal hostnames containing ':'.
+pub struct TlsClientSettings {
+    /// server_name is the DNS name or IPv4 address verified in the server certificate and sent in SNI.
+    pub server_name: str
+    /// roots_pem holds the trusted PEM root certificates.
+    pub roots_pem: Vec<u8>
+}
+
+/// tls_flush writes all pending encrypted bytes queued by tls to fd.
+priv fn tls_flush(fd: std.os.Fd, mut tls: blood_crypto.TlsConnection) -> bool needs { std.sys.Net, blood_crypto.Native } {
+    let .Ok(wire) = try tls.drain() else { return false }
+    if wire.is_empty() { return true }
+    (try std.sys.Net.send(fd, wire)).is_ok()
+}
+
+/// tls_handshake completes the TLS 1.3 handshake over fd.
+priv fn tls_handshake(fd: std.os.Fd, mut tls: blood_crypto.TlsConnection) -> bool needs { std.sys.Net, blood_crypto.Native } {
+    let wire = std.bytes.Bytes.new()
+    loop {
+        let .Ok(step) = try tls.handshake() else { return false }
+        if !tls_flush(fd, mut tls) { return false }
+        match step {
+            .Ready => return true,
+            .Closed => return false,
+            .WantInput => {
+                wire.clear()
+                let .Ok(count) = try std.sys.Net.recv_upto(fd, mut wire, READ_BYTES) else { return false }
+                if count == 0 { return false }
+                if (try tls.feed(wire.view_of())).is_err() { return false }
+            }
+        }
+    }
+}
+
+/// tls_send_frame encrypts one STUN/TURN frame and sends the resulting TLS records on fd.
+pub fn tls_send_frame(fd: std.os.Fd, mut tls: blood_crypto.TlsConnection, frame: [u8]) -> bool needs { std.sys.Net, blood_crypto.Native } {
+    if frame.len() > MAX_DATAGRAM { return false }
+    let .Ok(step) = try tls.write(frame) else { return false }
+    if step != .Ready { return false }
+    tls_flush(fd, mut tls)
+}
+
+/// tls_recv_frame reads and decrypts bytes from fd until one complete TURN frame is available.
+pub fn tls_recv_frame(fd: std.os.Fd, mut tls: blood_crypto.TlsConnection, mut plaintext: std.bytes.Bytes, link: Link) -> Option<Vec<u8>>
+    needs { std.sys.Net, blood_crypto.Native } {
+    let wire = std.bytes.Bytes.new()
+    loop {
+        match move (try next_frame(mut plaintext, link)) {
+            .Ok(.Some(frame)) => return .Some(move frame),
+            .Ok(.None) => {}
+            .Err(_) => return .None,
+        }
+        let .Ok((step, chunk)) = try tls.read(READ_BYTES) else { return .None }
+        if !chunk.is_empty() {
+            plaintext.push_bytes(chunk)
+            continue
+        }
+        if step == .Closed { return .None }
+        wire.clear()
+        let .Ok(count) = try std.sys.Net.recv_upto(fd, mut wire, READ_BYTES) else { return .None }
+        if count == 0 { return .None }
+        if (try tls.feed(wire.view_of())).is_err() { return .None }
+    }
+}
+
+/// dial_turn_tls opens a TCP connection, performs a TLS 1.3 handshake, and returns the connected socket and TLS session.
+pub fn dial_turn_tls(to: std.sys.SocketAddr, settings: TlsClientSettings) -> Option<(std.os.Fd, blood_crypto.TlsConnection)>
+    needs { std.sys.Net, blood_crypto.Native } {
+    // Build the TLS client context before opening a socket so invalid configs fail fast.
+    let .Ok(config) = try blood_crypto.TlsClientConfig.new(settings.roots_pem) else { return .None }
+    let tls_opt = (try config.connect(settings.server_name)).ok()
+    config.free()
+    let .Some(tls) = move tls_opt else { return .None }
+
+    // Connect over TCP and complete the TLS 1.3 handshake.
+    let .Ok(fd) = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: DIAL_SECONDS, nsec: 0 })) else {
+        tls.free()
+        return .None
+    }
+    if !tls_handshake(fd, mut tls) {
+        tls.free()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, move tls))
+}

@@ -1,0 +1,29 @@
+/// RFC 7635 third-party authorization attributes for OAuth-authenticated STUN and TURN.
+namespace stun
+
+/// add_access_token appends the RFC 7635 ACCESS-TOKEN attribute.
+pub fn Message.add_access_token(mut m: Message, token: [u8]) fails { Error } {
+    if token.is_empty() { fail .InvalidAttribute { kind: ATTR_ACCESS_TOKEN } }
+    m.add(ATTR_ACCESS_TOKEN, token)?
+}
+
+/// access_token reads the RFC 7635 ACCESS-TOKEN attribute.
+pub fn Message.access_token(m: Message) -> [u8] fails { Error } {
+    let value = m.get(ATTR_ACCESS_TOKEN)?
+    if value.is_empty() { fail .InvalidAttribute { kind: ATTR_ACCESS_TOKEN } }
+    value
+}
+
+/// add_third_party_authorization appends the RFC 7635 THIRD-PARTY-AUTHORIZATION server name attribute.
+pub fn Message.add_third_party_authorization(mut m: Message, server_name: str) fails { Error } {
+    if server_name.is_empty() { fail .InvalidAttribute { kind: ATTR_THIRD_PARTY_AUTHORIZATION } }
+    if server_name.len() > MAX_TEXT_BYTES { fail .TooLong { kind: ATTR_THIRD_PARTY_AUTHORIZATION } }
+    m.add(ATTR_THIRD_PARTY_AUTHORIZATION, std.bytes.of_str(server_name))?
+}
+
+/// third_party_authorization reads the RFC 7635 THIRD-PARTY-AUTHORIZATION server name attribute.
+pub fn Message.third_party_authorization(m: Message) -> str fails { Error } {
+    let text = m.text(ATTR_THIRD_PARTY_AUTHORIZATION)?
+    if text.is_empty() { fail .InvalidAttribute { kind: ATTR_THIRD_PARTY_AUTHORIZATION } }
+    text
+}

@@ -4,11 +4,75 @@ namespace blood_webrtc
 /// DEFAULT_PORT is the port of a server whose address names none.
 priv const DEFAULT_PORT: u16 = 3478
 
+/// DEFAULT_TLS_PORT is the port of a stuns: or turns: server whose address names none (RFC 7064, RFC 7065).
+priv const DEFAULT_TLS_PORT: u16 = 5349
+
+/// IceCredentialType identifies the credential mechanism used for a TURN server.
+@derive(Copy, Eq, Show)
+pub enum IceCredentialType {
+    /// Password uses RFC 8489 username and password long-term credentials.
+    Password
+    /// OAuth uses RFC 7635 third-party authorization credentials.
+    OAuth
+}
+
+/// OAuthCredential holds RFC 7635 OAuth credentials matching Pion WebRTC v4.
+/// The key identifier (kid) lives in IceServer.username.
+@derive(Eq)
+pub struct OAuthCredential {
+    /// mac_key is the base64-url encoded key used for STUN MESSAGE-INTEGRITY.
+    pub mac_key: str
+    /// access_token is the base64 encoded opaque token sent in ACCESS-TOKEN.
+    pub access_token: str
+}
+
+/// validate checks that both OAuth fields are non-empty and valid base64.
+pub fn OAuthCredential.validate(c: OAuthCredential) fails { rtcerr.Error } {
+    let _ = decode_mac_key(c.mac_key)?
+    let _ = decode_access_token(c.access_token)?
+}
+
+/// to_turn_oauth decodes OAuthCredential into a turn.OAuthConfig for the given key identifier.
+pub fn OAuthCredential.to_turn_oauth(c: OAuthCredential, kid: str) -> turn.OAuthConfig fails { rtcerr.Error } {
+    if kid.is_empty() { fail .InvalidAccess("the OAuth TURN server needs a username (kid)") }
+    turn.OAuthConfig {
+        kid: kid.clone(),
+        mac_key: decode_mac_key(c.mac_key)?,
+        access_token: decode_access_token(c.access_token)?,
+    }
+}
+
+/// decode_mac_key decodes a base64-url MAC key (padded or unpadded).
+priv fn decode_mac_key(encoded: str) -> Vec<u8> fails { rtcerr.Error } {
+    // Reject empty or malformed base64url input.
+    if encoded.is_empty() { fail .InvalidAccess("the OAuth credential needs a mac_key") }
+    let bytes = std.bytes.of_str(encoded)
+    let decoded = (try std.enc.base64_decode_vec_with(bytes, .Url, .Strict)).ok()
+        ?? (try std.enc.base64_decode_vec_with(bytes, .UrlNoPad, .Strict)).ok()
+        ?? fail .InvalidAccess("the OAuth mac_key is not valid base64url")
+    if decoded.is_empty() { fail .InvalidAccess("the OAuth credential needs a mac_key") }
+    decoded
+}
+
+/// decode_access_token decodes a standard base64 access token (padded or unpadded).
+priv fn decode_access_token(encoded: str) -> Vec<u8> fails { rtcerr.Error } {
+    // Reject empty or malformed standard base64 input.
+    if encoded.is_empty() { fail .InvalidAccess("the OAuth credential needs an access_token") }
+    let bytes = std.bytes.of_str(encoded)
+    let decoded = (try std.enc.base64_decode_vec_with(bytes, .Standard, .Strict)).ok()
+        ?? (try std.enc.base64_decode_vec_with(bytes, .StandardNoPad, .Strict)).ok()
+        ?? fail .InvalidAccess("the OAuth access_token is not valid base64")
+    if decoded.is_empty() { fail .InvalidAccess("the OAuth credential needs an access_token") }
+    decoded
+}
+
 /// ServerUrl is one way to reach a server, as RFC 7064 and RFC 7065 describe.
 @derive(Eq, Show)
 priv struct ServerUrl {
     /// is_turn reports a server that relays.
     priv is_turn: bool
+    /// use_tls reports a stuns: or turns: URL that requires TLS transport.
+    priv use_tls: bool
     /// host is its name or address.
     priv host: str
     /// port is where it listens.
@@ -27,34 +91,52 @@ priv struct Servers {
     priv unresolved: Vec<str> = []
 }
 
-/// read_server_url reads one URL of a server and checks its account.
+/// read_server_url reads one URL of a server and checks its password account.
 priv fn read_server_url(server: IceServer, text: str) -> ServerUrl fails { rtcerr.Error } {
+    let url = parse_server_url(text)?
+    if url.is_turn && (server.username.is_empty() || server.credential.is_empty()) { fail .InvalidAccess("the TURN server needs an account: $text") }
+    url
+}
+
+/// read_server_url_oauth reads one URL of a server and checks its OAuth credential.
+pub fn read_server_url_oauth(username: str, oauth: OAuthCredential, text: str) -> ServerUrl fails { rtcerr.Error } {
+    let url = parse_server_url(text)?
+    if url.is_turn {
+        if username.is_empty() { fail .InvalidAccess("the OAuth TURN server needs a username (kid): $text") }
+        oauth.validate()?
+    }
+    url
+}
+
+/// parse_server_url parses a STUN, STUNS, TURN, or TURNS URL without checking credentials.
+priv fn parse_server_url(text: str) -> ServerUrl fails { rtcerr.Error } {
     // The scheme comes before the first colon, and there are no slashes.
     let colon = text.find(":") ?? fail .Syntax("the server URL has no scheme: $text")
     let scheme = text[..colon].clone().ascii_lower_str().clone()
     let is_turn = scheme == "turn" || scheme == "turns"
     if !is_turn && scheme != "stun" && scheme != "stuns" { fail .Syntax("the server URL has an unknown scheme: $text") }
-    if scheme.ends_with("s") { fail .NotSupported("the server URL needs TLS: $text") }
+    let use_tls = scheme == "stuns" || scheme == "turns"
 
-    // Only TURN has a choice of transports.
+    // Only TURN has a choice of transports; stuns: and turns: default to TCP (RFC 7064, RFC 7065).
     let rest = text[colon + 1..].clone()
     let mark = rest.find("?") ?? rest.len()
-    let transport: ice.Transport = .Udp
+    let transport: ice.Transport = if use_tls { .Tcp } else { .Udp }
     if mark < rest.len() {
         let option = rest[mark + 1..].clone().ascii_lower_str().clone()
         match option {
-            "transport=udp" if is_turn => {}
+            "transport=udp" if is_turn && !use_tls => {}
+            "transport=udp" if is_turn && use_tls => { fail .NotSupported("TURNS over UDP (DTLS) is not supported: $text") }
             "transport=tcp" if is_turn => transport = .Tcp,
             _ => { fail .Syntax("the server URL has an unknown option: $text") }
         }
     }
-    let (host, port) = split_host(rest[..mark]) ?? fail .Syntax("the server URL has no valid host and port: $text")
-    if is_turn && (server.username.is_empty() || server.credential.is_empty()) { fail .InvalidAccess("the TURN server needs an account: $text") }
-    ServerUrl { is_turn, host: move host, port, transport }
+    let default_port = if use_tls { DEFAULT_TLS_PORT } else { DEFAULT_PORT }
+    let (host, port) = split_host(rest[..mark], default_port) ?? fail .Syntax("the server URL has no valid host and port: $text")
+    ServerUrl { is_turn, use_tls, host: move host, port, transport }
 }
 
 /// split_host separates a host from its port. Brackets enclose an IPv6 address.
-priv fn split_host(text: str) -> Option<(str, u16)> {
+priv fn split_host(text: str, default_port: u16) -> Option<(str, u16)> {
     // A colon belongs to the port, unless brackets enclose it.
     let end = text.len()
     let first: u64 = 0
@@ -67,7 +149,7 @@ priv fn split_host(text: str) -> Option<(str, u16)> {
     let after = if first == 1 { end + 1 } else { end }
     if end <= first { return .None }
     let host = text[first..end].clone()
-    if after == text.len() { return .Some((move host, DEFAULT_PORT)) }
+    if after == text.len() { return .Some((move host, default_port)) }
 
     // Port zero reaches nobody.
     if text.byte(after) != ':' { return .None }
@@ -81,8 +163,9 @@ priv fn resolve_servers(servers: [IceServer]) -> Servers needs { std.sys.Dns } f
     let found = Servers {}
     for server in servers {
         for text in server.urls {
-            // A name may stand for several machines, and one of them is enough.
+            // Never silently downgrade a stuns: or turns: URL to plaintext while ice_net.TurnServer lacks a TLS config field.
             let url = read_server_url(server, text)?
+            if url.use_tls { fail .NotSupported("TLS STUN/TURN transport is not yet wired into ice_net.TurnServer: $text") }
             let addresses: Option<Vec<std.sys.SocketAddr>> = try {
                 let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(url.host, url.port)
                 if parsed is .Some(address) { [address] } else { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(url.host)?, url.port)? }

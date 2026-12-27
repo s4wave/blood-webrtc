@@ -105,7 +105,18 @@ priv fn carry_relay_effect(mut s: Session, index: u64, move effect: turn.Effect,
             return is_news
         }
         .PeerRefused { .. } => {}
-        .Closed(_) => {
+        .Closed(reason) => {
+            // Retry 300 Try Alternate redirects within the client's hop and loop bounds.
+            if reason is .TryAlternate { server } {
+                let current = s.relays[index].server
+                let same_family = s.relays[index].transport != .Udp || server.family() == current.family()
+                if same_family && s.relays[index].client.retry_alternate(current, server, now) {
+                    s.relays[index].server = server
+                    s.relays[index].is_settled = false
+                    return true
+                }
+            }
+
             // The candidate is gone with its allocation, so a restart must not offer it.
             s.relays[index].is_settled = true
             s.offers.retain { entry => entry.link != Link.Relay { index } }

@@ -1,0 +1,68 @@
+/// Tests for stuns:/turns: URL parsing, OAuthCredential validation, and serve_default.
+namespace blood_webrtc
+
+test "stuns and turns URLs default to port 5349 and TCP" {
+    let account = IceServer { urls: [], username: "user", credential: "secret" }
+    assert read_server_url(account, "stuns:stun.example.org")? ==
+        ServerUrl { is_turn: false, use_tls: true, host: "stun.example.org", port: 5349, transport: .Tcp }
+    assert read_server_url(account, "STUNS:[2001:db8::2]:6000")? ==
+        ServerUrl { is_turn: false, use_tls: true, host: "2001:db8::2", port: 6000, transport: .Tcp }
+    assert read_server_url(account, "turns:turn.example.org")? ==
+        ServerUrl { is_turn: true, use_tls: true, host: "turn.example.org", port: 5349, transport: .Tcp }
+    assert read_server_url(account, "turns:turn.example.org:5350?transport=tcp")? ==
+        ServerUrl { is_turn: true, use_tls: true, host: "turn.example.org", port: 5350, transport: .Tcp }
+
+    // Reject unsupported query options on stuns: and turns:.
+    for (text, name) in [
+        ("stuns:host?transport=tcp", "SyntaxError"),
+        ("stuns:host?transport=udp", "SyntaxError"),
+        ("turns:host?transport=udp", "NotSupportedError"),
+    ] {
+        let parsed = try read_server_url(account, text)
+        assert if parsed is .Err(e) { e.name() == name } else { false }
+    }
+}
+
+test "resolve_servers refuses TLS URLs rather than downgrading to plaintext" {
+    provide { std.sys.Host } {
+        let stuns = [IceServer { urls: ["stuns:127.0.0.1:5349"] }]
+        let r1 = try resolve_servers(stuns)
+        assert if r1 is .Err(e) { e.name() == "NotSupportedError" } else { false }
+        let turns = [IceServer { urls: ["turns:127.0.0.1:5349"], username: "u", credential: "p" }]
+        let r2 = try resolve_servers(turns)
+        assert if r2 is .Err(e) { e.name() == "NotSupportedError" } else { false }
+    }
+}
+
+test "OAuthCredential validates base64url mac_key and base64 access_token" {
+    let mac_raw: Vec<u8> = [0xfb, 0xff, 0x00, 0x11, 0x22]
+    let tok_raw: Vec<u8> = [0x01, 0x02, 0x03, 0x04]
+    let mac_url = std.enc.base64_str(mac_raw, .UrlNoPad)
+    let tok_std = std.enc.base64_str(tok_raw, .Standard)
+    let oauth = OAuthCredential { mac_key: mac_url.clone(), access_token: tok_std.clone() }
+    oauth.validate()?
+    let decoded = oauth.to_turn_oauth("kid-42")?
+    assert decoded.kid == "kid-42" && decoded.mac_key == mac_raw && decoded.access_token == tok_raw
+
+    // URL validation requires non-empty kid and valid OAuth credentials for TURN.
+    assert read_server_url_oauth("kid-42", oauth, "turns:turn.example.org")? ==
+        ServerUrl { is_turn: true, use_tls: true, host: "turn.example.org", port: 5349, transport: .Tcp }
+    assert (try read_server_url_oauth("", oauth, "turn:turn.example.org")).is_err()
+    assert (try oauth.to_turn_oauth("")).is_err()
+    assert (try OAuthCredential { mac_key: "", access_token: tok_std.clone() }.validate()).is_err()
+    assert (try OAuthCredential { mac_key: "%%%bad%%%", access_token: tok_std }.validate()).is_err()
+    assert (try OAuthCredential { mac_key: mac_url.clone(), access_token: "" }.validate()).is_err()
+    assert (try OAuthCredential { mac_key: mac_url, access_token: "%%%bad%%%" }.validate()).is_err()
+}
+
+test "serve_default runs without an application-supplied PasswordHash layer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native } {
+        let api = open(ApiConfig { settings: SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false } })?
+        scope {
+            let task = fork { serve_default(api) }
+            stop(api)
+            std.tasks.Task.join_ok(move task)
+        }
+        close(move api)
+    }
+}

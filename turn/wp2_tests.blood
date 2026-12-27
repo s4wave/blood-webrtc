@@ -1,0 +1,104 @@
+/// Tests for DefaultPasswordHash, OAuth credentials, and bounded TryAlternate retries.
+namespace turn
+
+/// NoHash returns a sentinel digest so OAuth tests fail integrity checks if MD5 derivation is ever called.
+priv layer NoHash: PasswordHash {
+    fn md5(_text: [u8]) -> Vec<u8> { [0xffu8] }
+}
+
+/// redirect_reply builds a 300 Try Alternate response pointing to target.
+priv fn redirect_reply(request: stun.Message, target: std.sys.SocketAddr) -> Vec<u8> fails { stun.Error } {
+    let message = reply(request, .Failure)
+    message.add_error_code(stun.ErrorCode { code: stun.CODE_TRY_ALTERNATE, reason: "Try Alternate" })?
+    message.add_address(stun.ATTR_ALTERNATE_SERVER, target)?
+    message.into_vec()
+}
+
+test "DefaultPasswordHash matches RFC 8489 MD5 key derivation" {
+    provide { DefaultPasswordHash } {
+        let input = std.bytes.of_str(stun.long_term_key_text("alice", REALM, "secret"))
+        let got = PasswordHash.md5(input)
+        assert got.len() == 16
+        assert got == server_key()
+    }
+}
+
+test "OAuth allocation signs with mac_key and sends ACCESS-TOKEN without MD5" {
+    provide { blood_crypto.Native, NoHash } {
+        let mac_key: Vec<u8> = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+        let token: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x01]
+        let oauth = OAuthConfig { kid: "kid-1", mac_key: mac_key.clone(), access_token: token.clone() }
+        let c = Client.new(Config { username: "kid-1", password: "", oauth: .Some(move oauth) }, Vec.filled(16, 9u8))
+
+        // Respond to the initial unauthenticated Allocate with a 401 challenge.
+        c.apply(.Allocate, 0)
+        let first = sent(mut c)?
+        assert first.len() == 1
+        c.apply(.Packet { packet: failure(first[0], 401, "n-oauth", .None)? }, 1)
+
+        // The retried Allocate must carry kid, ACCESS-TOKEN, and HMAC-SHA1 keyed by mac_key.
+        let second = sent(mut c)?
+        assert second.len() == 1
+        assert second[0].text(stun.ATTR_USERNAME)? == "kid-1"
+        assert second[0].access_token()?.to_vec() == token
+        assert second[0].text(stun.ATTR_NONCE)? == "n-oauth"
+        second[0].check_integrity(mac_key)?
+        second[0].check_fingerprint()?
+
+        // A stale nonce must re-send ACCESS-TOKEN signed with the same mac_key.
+        c.apply(.Packet { packet: failure(second[0], 438, "n-oauth-2", .None)? }, 2)
+        let third = sent(mut c)?
+        assert third.len() == 1
+        assert third[0].access_token()?.to_vec() == token
+        assert third[0].text(stun.ATTR_NONCE)? == "n-oauth-2"
+        third[0].check_integrity(mac_key)?
+    }
+}
+
+test "OAuth with empty mac_key refuses to sign a challenge" {
+    provide { blood_crypto.Native, NoHash } {
+        let oauth = OAuthConfig { kid: "kid-empty", mac_key: [], access_token: [1, 2, 3] }
+        let c = Client.new(Config { username: "kid-empty", password: "", oauth: .Some(move oauth) }, Vec.filled(16, 3u8))
+        c.apply(.Allocate, 0)
+        let first = sent(mut c)?
+        c.apply(.Packet { packet: failure(first[0], 401, "n1", .None)? }, 1)
+        assert c.take_effects() == [.Closed { reason: .Unauthorized }]
+    }
+}
+
+test "retry_alternate enforces hop bounds and prevents loops" {
+    provide { blood_crypto.Native, DefaultPasswordHash } {
+        let c = client()
+        c.apply(.Allocate, 0)
+        let first = sent(mut c)?[0]
+        let s0 = peer(10, 3478)
+        let s1 = peer(11, 3478)
+        let s2 = peer(12, 3478)
+        let s3 = peer(13, 3478)
+        let s4 = peer(14, 3478)
+
+        // Redirects to self are rejected immediately.
+        c.apply(.Packet { packet: redirect_reply(first, s0)? }, 1)
+        assert c.take_effects() == [.Closed { reason: .TryAlternate { server: s0 } }]
+        assert !c.retry_alternate(s0, s0, 2)
+        assert c.alternate_hops() == 0
+
+        // Up to MAX_ALTERNATE_HOPS distinct servers succeed, emitting a fresh Allocate each time.
+        assert c.retry_alternate(s0, s1, 3)
+        assert c.alternate_hops() == 1
+        assert sent(mut c)?[0].kind().method == stun.METHOD_ALLOCATE
+        assert !c.retry_alternate(s1, s0, 4)
+
+        assert c.retry_alternate(s1, s2, 5)
+        assert c.alternate_hops() == 2
+        let _ = sent(mut c)?
+
+        assert c.retry_alternate(s2, s3, 6)
+        assert c.alternate_hops() == 3
+        let _ = sent(mut c)?
+
+        // A fourth hop exceeds MAX_ALTERNATE_HOPS.
+        assert !c.retry_alternate(s3, s4, 7)
+        assert c.alternate_hops() == 3
+    }
+}

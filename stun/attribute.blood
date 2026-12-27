@@ -49,6 +49,9 @@ pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019
 /// ATTR_DONT_FRAGMENT asks a TURN server to set the DF bit.
 pub const ATTR_DONT_FRAGMENT: u16 = 0x001a
 
+/// ATTR_ACCESS_TOKEN carries an OAuth access token for RFC 7635 third-party authorization.
+pub const ATTR_ACCESS_TOKEN: u16 = 0x001b
+
 /// ATTR_MESSAGE_INTEGRITY_SHA256 carries an HMAC-SHA256 of the message.
 pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001c
 
@@ -100,6 +103,9 @@ pub const ATTR_RESPONSE_ORIGIN: u16 = 0x802b
 /// ATTR_OTHER_ADDRESS states the alternate address of a server.
 pub const ATTR_OTHER_ADDRESS: u16 = 0x802c
 
+/// ATTR_THIRD_PARTY_AUTHORIZATION names the authorization server for RFC 7635 OAuth.
+pub const ATTR_THIRD_PARTY_AUTHORIZATION: u16 = 0x802e
+
 /// attribute_name returns the registered name of an attribute type.
 pub fn attribute_name(kind: u16) -> Option<str> {
     match kind {
@@ -119,6 +125,7 @@ pub fn attribute_name(kind: u16) -> Option<str> {
         0x0018 => .Some("EVEN-PORT"),
         0x0019 => .Some("REQUESTED-TRANSPORT"),
         0x001a => .Some("DONT-FRAGMENT"),
+        0x001b => .Some("ACCESS-TOKEN"),
         0x001c => .Some("MESSAGE-INTEGRITY-SHA256"),
         0x001d => .Some("PASSWORD-ALGORITHM"),
         0x001e => .Some("USERHASH"),
@@ -136,6 +143,7 @@ pub fn attribute_name(kind: u16) -> Option<str> {
         0x802a => .Some("ICE-CONTROLLING"),
         0x802b => .Some("RESPONSE-ORIGIN"),
         0x802c => .Some("OTHER-ADDRESS"),
+        0x802e => .Some("THIRD-PARTY-AUTHORIZATION"),
         _ => .None,
     }
 }

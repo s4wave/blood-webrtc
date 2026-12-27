@@ -235,12 +235,14 @@ test "media, a renegotiation, a rollback and an ICE restart work over real socke
 test "a configuration names servers and refuses what cannot work" {
     // Every way to write a server.
     let account = IceServer { urls: [], username: "user", credential: "secret" }
-    assert read_server_url(account, "stun:example.org")? == ServerUrl { is_turn: false, host: "example.org", port: 3478, transport: .Udp }
-    assert read_server_url(account, "TURN:[2001:db8::1]:99?transport=tcp")? == ServerUrl { is_turn: true, host: "2001:db8::1", port: 99, transport: .Tcp }
+    assert read_server_url(account, "stun:example.org")? == ServerUrl { is_turn: false, use_tls: false, host: "example.org", port: 3478, transport: .Udp }
+    assert read_server_url(account, "TURN:[2001:db8::1]:99?transport=tcp")? == ServerUrl { is_turn: true, use_tls: false, host: "2001:db8::1", port: 99, transport: .Tcp }
+    assert read_server_url(account, "stuns:example.org")? == ServerUrl { is_turn: false, use_tls: true, host: "example.org", port: 5349, transport: .Tcp }
+    assert read_server_url(account, "turns:host")? == ServerUrl { is_turn: true, use_tls: true, host: "host", port: 5349, transport: .Tcp }
     for (text, name) in [
         ("example.org", "SyntaxError"), ("http://example.org", "SyntaxError"), ("stun:", "SyntaxError"), ("stun:host:0", "SyntaxError"),
         ("stun:host:70000", "SyntaxError"), ("stun:[::1", "SyntaxError"), ("stun:[::1]x", "SyntaxError"), ("stun:host?transport=udp", "SyntaxError"),
-        ("turn:host?transport=sctp", "SyntaxError"), ("turns:host", "NotSupportedError"),
+        ("turn:host?transport=sctp", "SyntaxError"), ("turns:host?transport=udp", "NotSupportedError"),
     ] {
         let read = try read_server_url(account, text)
         assert if read is .Err(e) { e.name() == name } else { false }

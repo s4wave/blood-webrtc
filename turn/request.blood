@@ -102,14 +102,23 @@ priv fn Client.add_attributes(c: Client, mut message: stun.Message, purpose: Pur
 
 /// sign adds the credentials and reports whether the server has asked for them.
 priv fn Client.sign(c: Client, mut message: stun.Message) -> bool needs { blood_crypto.Native } fails { stun.Error } {
-    if c.auth is .Some(auth) {
-        message.add_text(stun.ATTR_USERNAME, c.config.username)?
+    // Unauthenticated requests omit credential attributes until challenged.
+    let .Some(auth) = c.auth else { return false }
+    if c.config.oauth is .Some(oauth) {
+        message.add_text(stun.ATTR_USERNAME, oauth.kid)?
+        message.add_access_token(oauth.access_token)?
         message.add_text(stun.ATTR_REALM, auth.realm)?
         message.add(stun.ATTR_NONCE, auth.nonce)?
-        message.add_integrity(auth.key)?
+        message.add_integrity(oauth.mac_key)?
         return true
     }
-    false
+
+    // Sign password-based long-term requests with the MD5-derived key.
+    message.add_text(stun.ATTR_USERNAME, c.config.username)?
+    message.add_text(stun.ATTR_REALM, auth.realm)?
+    message.add(stun.ATTR_NONCE, auth.nonce)?
+    message.add_integrity(auth.key)?
+    true
 }
 
 /// retransmit repeats the requests whose time has come and gives up on those that were sent often enough.

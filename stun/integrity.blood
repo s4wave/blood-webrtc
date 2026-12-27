@@ -7,10 +7,40 @@ pub const INTEGRITY_CODE_SIZE: u64 = 20
 /// INTEGRITY_SIZE is the size of the whole attribute.
 priv const INTEGRITY_SIZE: u64 = 24
 
+/// INTEGRITY_SHA256_CODE_SIZE is the size of an HMAC-SHA256 code.
+pub const INTEGRITY_SHA256_CODE_SIZE: u64 = 32
+
+/// INTEGRITY_SHA256_SIZE is the size of the whole MESSAGE-INTEGRITY-SHA256 attribute.
+priv const INTEGRITY_SHA256_SIZE: u64 = 36
+
+/// USERHASH_SIZE is the size of an RFC 8489 USERHASH value (SHA-256 digest).
+pub const USERHASH_SIZE: u64 = 32
+
+/// PASSWORD_ALGO_MD5 identifies MD5 in PASSWORD-ALGORITHM and PASSWORD-ALGORITHMS (RFC 8489).
+pub const PASSWORD_ALGO_MD5: u16 = 0x0001
+
+/// PASSWORD_ALGO_SHA256 identifies SHA-256 in PASSWORD-ALGORITHM and PASSWORD-ALGORITHMS (RFC 8489).
+pub const PASSWORD_ALGO_SHA256: u16 = 0x0002
+
 /// long_term_key_text returns the text whose MD5 digest is the key of a long term credential.
 /// The key of a short term credential is the password itself.
 pub fn long_term_key_text(username: str, realm: str, password: str) -> str {
     "$username:$realm:$password"
+}
+
+/// long_term_key_sha256 returns the RFC 8489 SHA-256 long term credential key.
+pub fn long_term_key_sha256(username: str, realm: str, password: str) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    blood_crypto.sha256(std.bytes.of_str(long_term_key_text(username, realm, password))) ?? fail .IntegrityUnavailable
+}
+
+/// userhash_text returns the text hashed for RFC 8489 USERHASH.
+pub fn userhash_text(username: str, realm: str) -> str {
+    "$username:$realm"
+}
+
+/// compute_userhash returns the 32-byte RFC 8489 USERHASH for username and realm.
+pub fn compute_userhash(username: str, realm: str) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    blood_crypto.sha256(std.bytes.of_str(userhash_text(username, realm))) ?? fail .IntegrityUnavailable
 }
 
 /// add_integrity appends the MESSAGE-INTEGRITY attribute, after which only a FINGERPRINT may follow.
@@ -35,6 +65,92 @@ pub fn Message.check_integrity(m: Message, key: [u8]) needs { blood_crypto.Nativ
 /// integrity_code returns the HMAC-SHA1 code of the bytes, or fails when the key is empty or no native library is installed.
 priv fn integrity_code(key: [u8], covered: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     blood_crypto.hmac_sha1(key, covered) ?? fail .IntegrityUnavailable
+}
+
+/// add_integrity_sha256 appends the RFC 8489 MESSAGE-INTEGRITY-SHA256 attribute, after which only a FINGERPRINT may follow.
+pub fn Message.add_integrity_sha256(mut m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
+    let covered = covered_bytes(m, ATTR_MESSAGE_INTEGRITY_SHA256, m.bytes().len(), INTEGRITY_SHA256_SIZE)?
+    let code = integrity_sha256_code(key, covered)?
+    m.add(ATTR_MESSAGE_INTEGRITY_SHA256, code)?
+}
+
+/// check_integrity_sha256 fails unless the key produced the MESSAGE-INTEGRITY-SHA256 attribute.
+pub fn Message.check_integrity_sha256(m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
+    // The code covers the bytes before the attribute.
+    let value = m.get(ATTR_MESSAGE_INTEGRITY_SHA256)?
+    if value.len() != INTEGRITY_SHA256_CODE_SIZE { fail .InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY_SHA256 } }
+    let start = attribute_start(m, ATTR_MESSAGE_INTEGRITY_SHA256)?
+
+    // Compare without revealing how many bytes match.
+    let expected = integrity_sha256_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY_SHA256, start, INTEGRITY_SHA256_SIZE)?)?
+    if !blood_crypto.constant_time_eq(value, expected) { fail .IntegrityMismatch }
+}
+
+/// add_userhash appends the RFC 8489 USERHASH attribute, which must be 32 bytes long.
+pub fn Message.add_userhash(mut m: Message, hash: [u8]) fails { Error } {
+    if hash.len() != USERHASH_SIZE { fail .InvalidAttribute { kind: ATTR_USERHASH } }
+    m.add(ATTR_USERHASH, hash)?
+}
+
+/// userhash reads the 32-byte RFC 8489 USERHASH attribute.
+pub fn Message.userhash(m: Message) -> [u8] fails { Error } {
+    let value = m.get(ATTR_USERHASH)?
+    if value.len() != USERHASH_SIZE { fail .InvalidAttribute { kind: ATTR_USERHASH } }
+    value
+}
+
+/// add_password_algorithm appends an RFC 8489 PASSWORD-ALGORITHM attribute.
+pub fn Message.add_password_algorithm(mut m: Message, algorithm: u16, params: [u8]) fails { Error } {
+    // Reject parameter payloads that cannot fit with the 4-byte header.
+    if params.len() > MAX_BODY_SIZE - 8 { fail .TooLong { kind: ATTR_PASSWORD_ALGORITHM } }
+    let value = std.bytes.Bytes.with_capacity(4 + params.len())
+    value.push_u16_be(algorithm)
+    value.push_u16_be(params.len().to_u16())
+    value.push_bytes(params)
+    m.add(ATTR_PASSWORD_ALGORITHM, value.view_of())?
+}
+
+/// password_algorithm reads an RFC 8489 PASSWORD-ALGORITHM attribute as (algorithm, params).
+pub fn Message.password_algorithm(m: Message) -> (u16, [u8]) fails { Error } {
+    // Reject truncated headers or lengths that run past the attribute value.
+    let value = m.get(ATTR_PASSWORD_ALGORITHM)?
+    if value.len() < 4 { fail .InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHM } }
+    let algorithm = std.bytes.load_u16_be(value, 0)
+    let param_len = std.bytes.load_u16_be(value, 2).to_u64()
+    if 4 + param_len > value.len() { fail .InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHM } }
+    (algorithm, value[4..4 + param_len])
+}
+
+/// add_password_algorithms appends an RFC 8489 PASSWORD-ALGORITHMS attribute listing algorithms with empty parameters.
+pub fn Message.add_password_algorithms(mut m: Message, algorithms: [u16]) fails { Error } {
+    let value = std.bytes.Bytes.with_capacity(algorithms.len() * 4)
+    for algorithm in algorithms {
+        value.push_u16_be(algorithm)
+        value.push_u16_be(0)
+    }
+    m.add(ATTR_PASSWORD_ALGORITHMS, value.view_of())?
+}
+
+/// password_algorithms reads the algorithm identifiers from an RFC 8489 PASSWORD-ALGORITHMS attribute.
+pub fn Message.password_algorithms(m: Message) -> Vec<u16> fails { Error } {
+    // Walk algorithm entries, skipping each entry's padded parameter payload.
+    let value = m.get(ATTR_PASSWORD_ALGORITHMS)?
+    let algorithms: Vec<u16> = []
+    let at: u64 = 0
+    while at < value.len() {
+        if value.len() - at < 4 { fail .InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHMS } }
+        algorithms.push(std.bytes.load_u16_be(value, at))
+        let param_len = std.bytes.load_u16_be(value, at + 2).to_u64()
+        let next = at + 4 + padded(param_len)
+        if next > value.len() { fail .InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHMS } }
+        at = next
+    }
+    algorithms
+}
+
+/// integrity_sha256_code returns the HMAC-SHA256 code of the bytes, or fails when the key is empty or no native library is installed.
+priv fn integrity_sha256_code(key: [u8], covered: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    blood_crypto.hmac_sha256(key, covered) ?? fail .IntegrityUnavailable
 }
 
 /// covered_bytes copies the message up to the offset under a header that counts one more attribute and nothing behind it.

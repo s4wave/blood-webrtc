@@ -1,0 +1,101 @@
+/// Tests for RFC 8489 SHA-256 integrity, USERHASH, PASSWORD-ALGORITHM, and RFC 7635 OAuth attributes.
+namespace stun
+
+/// sha256_message returns a Binding request with a fixed transaction identifier.
+priv fn sha256_message(class: Class) -> Message {
+    Message.new(MessageType { method: METHOD_BINDING, class }, [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24])
+}
+
+test "MESSAGE-INTEGRITY-SHA256 verifies and detects tampering" {
+    provide { blood_crypto.Native } {
+        // Compute a long-term SHA-256 key and sign a message carrying USERNAME and FINGERPRINT.
+        let key = long_term_key_sha256("alice", "example.org", "secret")?
+        assert key.len() == 32
+        let m = sha256_message(.Request)
+        m.add_text(ATTR_USERNAME, "alice")?
+        m.add_integrity_sha256(key)?
+        m.add_fingerprint()?
+        let decoded = Message.decode(m.bytes())?
+        decoded.check_integrity_sha256(key)?
+        decoded.check_fingerprint()?
+
+        // Wrong keys and flipped bits must fail verification.
+        assert (try decoded.check_integrity_sha256([1, 2, 3])).err() == .Some(.IntegrityMismatch)
+        let bytes = m.into_vec()
+        bytes[bytes.len() - 12] = bytes[bytes.len() - 12] ^ 1u8
+        assert (try Message.decode(bytes)?.check_integrity_sha256(key)).err() == .Some(.IntegrityMismatch)
+    }
+}
+
+test "MESSAGE-INTEGRITY-SHA256 validates key, presence, and length" {
+    provide { blood_crypto.Native } {
+        let m = sha256_message(.Request)
+        assert (try m.check_integrity_sha256([9])).err() == .Some(.MissingAttribute { kind: ATTR_MESSAGE_INTEGRITY_SHA256 })
+        assert (try m.add_integrity_sha256([])).err() == .Some(.IntegrityUnavailable)
+        m.add(ATTR_MESSAGE_INTEGRITY_SHA256, [1, 2, 3])?
+        assert (try m.check_integrity_sha256([9])).err() == .Some(.InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY_SHA256 })
+    }
+}
+
+test "MESSAGE-INTEGRITY-SHA256 follows MESSAGE-INTEGRITY and precedes FINGERPRINT" {
+    provide { blood_crypto.Native } {
+        let m = sha256_message(.Request)
+        m.add_integrity([1, 2, 3, 4])?
+        m.add_integrity_sha256([5, 6, 7, 8])?
+        m.add_fingerprint()?
+        let decoded = Message.decode(m.bytes())?
+        decoded.check_integrity([1, 2, 3, 4])?
+        decoded.check_integrity_sha256([5, 6, 7, 8])?
+        decoded.check_fingerprint()?
+    }
+}
+
+test "USERHASH roundtrips and rejects invalid lengths" {
+    provide { blood_crypto.Native } {
+        let hash = compute_userhash("alice", "example.org")?
+        assert hash.len() == USERHASH_SIZE
+        let expected = blood_crypto.sha256(std.bytes.of_str("alice:example.org"))?
+        assert hash == expected
+        let m = sha256_message(.Request)
+        m.add_userhash(hash)?
+        assert Message.decode(m.bytes())?.userhash()?.to_vec() == expected
+        assert (try m.add_userhash([1, 2, 3])).err() == .Some(.InvalidAttribute { kind: ATTR_USERHASH })
+    }
+}
+
+test "PASSWORD-ALGORITHM and PASSWORD-ALGORITHMS roundtrip" {
+    let m = sha256_message(.Failure)
+    m.add_password_algorithm(PASSWORD_ALGO_SHA256, [0xaa, 0xbb])?
+    m.add_password_algorithms([PASSWORD_ALGO_SHA256, PASSWORD_ALGO_MD5])?
+    let decoded = Message.decode(m.bytes())?
+    let (algo, params) = decoded.password_algorithm()?
+    assert algo == PASSWORD_ALGO_SHA256 && params == [0xaa, 0xbb]
+    assert decoded.password_algorithms()? == [PASSWORD_ALGO_SHA256, PASSWORD_ALGO_MD5]
+
+    // Truncated algorithm headers must fail.
+    let bad = sha256_message(.Failure)
+    bad.add(ATTR_PASSWORD_ALGORITHM, [0, 1])?
+    assert (try bad.password_algorithm()).err() == .Some(.InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHM })
+    let bad_list = sha256_message(.Failure)
+    bad_list.add(ATTR_PASSWORD_ALGORITHMS, [0, 2, 0, 4])?
+    assert (try bad_list.password_algorithms()).err() == .Some(.InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHMS })
+}
+
+test "RFC 7635 OAuth attributes roundtrip and reject empty values" {
+    assert attribute_name(ATTR_ACCESS_TOKEN) == .Some("ACCESS-TOKEN")
+    assert attribute_name(ATTR_THIRD_PARTY_AUTHORIZATION) == .Some("THIRD-PARTY-AUTHORIZATION")
+    assert is_required(ATTR_ACCESS_TOKEN)
+    assert !is_required(ATTR_THIRD_PARTY_AUTHORIZATION)
+
+    let m = sha256_message(.Request)
+    let token: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
+    m.add_access_token(token)?
+    m.add_third_party_authorization("auth.example.org")?
+    let decoded = Message.decode(m.bytes())?
+    assert decoded.access_token()?.to_vec() == token
+    assert decoded.third_party_authorization()? == "auth.example.org"
+
+    let empty = sha256_message(.Request)
+    assert (try empty.add_access_token([])).err() == .Some(.InvalidAttribute { kind: ATTR_ACCESS_TOKEN })
+    assert (try empty.add_third_party_authorization("")).err() == .Some(.InvalidAttribute { kind: ATTR_THIRD_PARTY_AUTHORIZATION })
+}

@@ -81,9 +81,15 @@ priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { 
     let realm = message.text(stun.ATTR_REALM) ?? known
     if realm.is_empty() || nonce.is_empty() { return false }
 
-    // Hash the password with the realm.
-    let text = stun.long_term_key_text(c.config.username, realm, c.config.password)
-    c.auth = .Some(Auth { nonce: nonce.to_vec(), key: PasswordHash.md5(std.bytes.of_str(text)), realm: move realm })
+    // Use the OAuth MAC key directly when configured; otherwise derive the RFC 8489 MD5 long-term key.
+    let key = if c.config.oauth is .Some(oauth) {
+        if oauth.mac_key.is_empty() { return false }
+        oauth.mac_key.clone()
+    } else {
+        let text = stun.long_term_key_text(c.config.username, realm, c.config.password)
+        PasswordHash.md5(std.bytes.of_str(text))
+    }
+    c.auth = .Some(Auth { nonce: nonce.to_vec(), key: move key, realm: move realm })
     true
 }
 

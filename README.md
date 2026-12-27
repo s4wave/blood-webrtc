@@ -47,6 +47,7 @@ Package {
             source: .Git {
                 url: "https://github.com/s4wave/blood-webrtc",
                 rev: "<commit>",
+                path: "webrtc",
             },
             allow_ffi: true,
         }
@@ -237,7 +238,7 @@ I/O and FFI adapters so each layer stays testable and sandboxed.
 | `interop/media/` | Media interop tests against Pion, run with `go test ./...` in `interop/media/pion` |
 | `mux/` | Single-socket demultiplexing for STUN, DTLS, RTP, and RTCP packets |
 | `media/` | Media container readers and writers (H.264, H.265, IVF, Ogg, RTPDump) and `SampleBuilder` |
-| `.` (`blood_webrtc`) | Peer connections over real sockets (`Api`, `Configuration`, `SettingEngine`, `PeerConnection`) |
+| `webrtc/` (`blood_webrtc`) | Peer connections over real sockets (`Api`, `Configuration`, `SettingEngine`, `PeerConnection`) |
 
 ## License
 

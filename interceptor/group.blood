@@ -35,19 +35,19 @@ pub fn Group.stages<I>(g: Group<I>) -> [I] {
 impl<I: Interceptor> Interceptor for Group<I> {
     /// bind_local starts an outgoing stream in every stage.
     fn bind_local(mut x: Self, stream: Stream, now: u64) {
-        for i in 0..x.stages.len() { x.stages[i].bind_local(stream, now) }
+        for elem in mut x.stages { elem.bind_local(stream, now) }
     }
     /// unbind_local forgets an outgoing stream in every stage.
     fn unbind_local(mut x: Self, ssrc: u32) {
-        for i in 0..x.stages.len() { x.stages[i].unbind_local(ssrc) }
+        for elem in mut x.stages { elem.unbind_local(ssrc) }
     }
     /// bind_remote starts an incoming stream in every stage.
     fn bind_remote(mut x: Self, stream: Stream, now: u64) {
-        for i in 0..x.stages.len() { x.stages[i].bind_remote(stream, now) }
+        for elem in mut x.stages { elem.bind_remote(stream, now) }
     }
     /// unbind_remote forgets an incoming stream in every stage.
     fn unbind_remote(mut x: Self, ssrc: u32) {
-        for i in 0..x.stages.len() { x.stages[i].unbind_remote(ssrc) }
+        for elem in mut x.stages { elem.unbind_remote(ssrc) }
     }
     /// write_rtp passes an outgoing packet from the application stage toward the wire stage.
     fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
@@ -67,11 +67,11 @@ impl<I: Interceptor> Interceptor for Group<I> {
     }
     /// read_rtp passes an incoming packet from the wire stage toward the application stage.
     fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
-        for i in 0..x.stages.len() { x.stages[i].read_rtp(packet, now) }
+        for elem in mut x.stages { elem.read_rtp(packet, now) }
     }
     /// recover_rtp passes a restored packet from the wire stage toward the application stage.
     fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
-        for i in 0..x.stages.len() { x.stages[i].recover_rtp(packet, now) }
+        for elem in mut x.stages { elem.recover_rtp(packet, now) }
     }
     /// read_rtcp passes incoming control packets from wire to app and forwards generated packets toward the wire.
     fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: Outbox) {

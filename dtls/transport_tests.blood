@@ -1,0 +1,227 @@
+namespace dtls
+
+/// MTU is a typical datagram limit.
+priv const MTU: u32 = 1200
+
+/// Outcome collects what a transport told its host, apart from datagrams.
+priv struct Outcome {
+    /// connected counts the Connected effects.
+    priv connected: u64 = 0
+    /// srtp holds the media keys.
+    priv srtp: Option<SrtpKeys> = .None
+    /// messages holds the delivered messages.
+    priv messages: Vec<Vec<u8>> = []
+    /// closed holds the reasons of the Closed effects.
+    priv closed: Vec<CloseReason> = []
+}
+
+/// all_profiles lists the profiles, strongest first.
+priv fn all_profiles() -> Vec<blood_crypto.SrtpProfile> { [.AeadAes256Gcm, .AeadAes128Gcm, .Aes128CmHmacSha1_80, .Aes128CmHmacSha1_32] }
+
+/// config returns a configuration with the certificate.
+priv fn config(
+    cert: blood_crypto.SelfSignedCert, profiles: [blood_crypto.SrtpProfile]
+) -> blood_crypto.DtlsConfig needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    blood_crypto.DtlsConfig.new(cert.certificate_pem, cert.key_pem, profiles)?
+}
+
+/// collect files the effects and returns the datagrams.
+priv fn collect(mut t: Transport, mut o: Outcome) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    for effect in move t.take_effects() {
+        match move effect {
+            .Transmit(packet) => packets.push(move packet),
+            .Connected(srtp) => {
+                o.connected += 1
+                o.srtp = move srtp
+            }
+            .Message(data) => o.messages.push(move data),
+            .Closed(reason) => o.closed.push(reason),
+        }
+    }
+    packets
+}
+
+/// pump moves datagrams between the two sides until both are quiet.
+priv fn pump(mut a: Transport, mut b: Transport, mut to_a: Outcome, mut to_b: Outcome) needs { blood_crypto.Native } {
+    loop {
+        let from_a = collect(mut a, mut to_a)
+        let from_b = collect(mut b, mut to_b)
+        if from_a.is_empty() && from_b.is_empty() { break }
+        for packet in from_a { b.receive(packet) }
+        for packet in from_b { a.receive(packet) }
+    }
+}
+
+test "fingerprints follow RFC 8122" {
+    let hex = "8D:9B:27:74:9C:DC:76:8E:F9:57:AE:02:A5:03:FC:76:97:B9:AA:CF:5D:A6:6D:09:D9:29:F1:0F:29:67:B5:CF"
+    let f = Fingerprint.parse("SHA-256 ${std.text.ascii_lower_str(hex)}")?
+    assert f.to_value() == "sha-256 $hex"
+    assert Fingerprint.parse(f.to_value())? == f
+    assert (try Fingerprint.parse("sha-1 $hex")).err() == .Some(.UnsupportedAlgorithm)
+    for bad in ["", "sha-256", "sha-256 8D:9B", "sha-256 ${hex}:00", "sha-256 ${hex.replace("8D", "XY")}", "sha-256 $hex x"] {
+        assert (try Fingerprint.parse(bad)).err() == .Some(.InvalidFingerprint)
+    }
+    provide { blood_crypto.Native } {
+        assert (try Fingerprint.of_certificate([1u8, 2, 3])).err() == .Some(.InvalidCertificate)
+    }
+}
+
+test "peers verify each other, share media keys and exchange messages" {
+    provide { blood_crypto.Native } {
+        for profile in all_profiles() {
+            let client_cert = blood_crypto.ecdsa_self_signed(1)?
+            let server_cert = blood_crypto.ecdsa_self_signed(1)?
+            let client_config = config(client_cert, [profile])?
+            defer blood_crypto.DtlsConfig.free(move client_config)
+            let server_config = config(server_cert, all_profiles())?
+            defer blood_crypto.DtlsConfig.free(move server_config)
+            let client = Transport.new(client_config, .Client, [Fingerprint.of_certificate(server_cert.certificate_pem)?], MTU)?
+            defer Transport.free(move client)
+
+            // Signaling may name several certificates.
+            let named: Vec<Fingerprint> = [Fingerprint.of_certificate(server_cert.certificate_pem)?, Fingerprint.of_certificate(client_cert.certificate_pem)?]
+            let server = Transport.new(server_config, .Server, move named, MTU)?
+            defer Transport.free(move server)
+            assert (try client.send([1u8])).err() == .Some(.NotConnected) && client.max_message() == 0
+            assert client.next_deadline(5) == .None
+
+            // Each side sends with the keys that the other side opens with.
+            let c = Outcome {}
+            let s = Outcome {}
+            server.start()
+            client.start()
+            let .Some(deadline) = client.next_deadline(5) else { assert false; return }
+            assert deadline > 5 && deadline <= 5 + 1_000_000_000
+            pump(mut client, mut server, mut c, mut s)
+            assert c.connected == 1 && s.connected == 1 && client.next_deadline(5) == .None
+            let .Some(ck) = c.srtp else { assert false; return }
+            let .Some(sk) = s.srtp else { assert false; return }
+            assert ck.profile == profile && sk.profile == profile && ck.local == sk.remote && ck.remote == sk.local && ck.local != ck.remote
+            assert ck.local.key.len() == profile.key_length() && ck.local.salt.len() == profile.salt_length()
+
+            // Messages of every size arrive whole.
+            let largest: Vec<u8> = Vec.filled(client.max_message(), 9u8)
+            client.send([1u8])?
+            client.send(largest)?
+            server.send([2u8, 3])?
+            assert (try client.send([])).err() == .Some(.InvalidMessage)
+            assert (try client.send(Vec.filled(largest.len() + 1, 0u8))).err() == .Some(.InvalidMessage)
+            pump(mut client, mut server, mut c, mut s)
+            assert s.messages == [[1u8], largest] && c.messages == [[2u8, 3]]
+
+            // A goodbye ends both sides once.
+            client.close()
+            client.close()
+            pump(mut client, mut server, mut c, mut s)
+            assert c.closed == [.Requested] && s.closed == [.PeerClosed]
+            assert (try server.send([1u8])).err() == .Some(.NotConnected)
+        }
+    }
+}
+
+test "a peer with another certificate gets neither keys nor messages" {
+    provide { blood_crypto.Native } {
+        let cert = blood_crypto.ecdsa_self_signed(1)?
+        let other = blood_crypto.ecdsa_self_signed(1)?
+        let shared = config(cert, all_profiles())?
+        defer blood_crypto.DtlsConfig.free(move shared)
+        let right = Fingerprint.of_certificate(cert.certificate_pem)?
+        let wrong = Fingerprint.of_certificate(other.certificate_pem)?
+
+        // First the client expects another certificate, then the server does, then the client names none.
+        let cases: Vec<(Vec<Fingerprint>, Vec<Fingerprint>)> = [([wrong.clone()], [right.clone()]), ([right.clone()], [wrong.clone()]), ([], [right.clone()])]
+        for i in 0..cases.len() {
+            let client = Transport.new(shared, .Client, cases[i].0.clone(), MTU)?
+            defer Transport.free(move client)
+            let server = Transport.new(shared, .Server, cases[i].1.clone(), MTU)?
+            defer Transport.free(move server)
+            let c = Outcome {}
+            let s = Outcome {}
+            client.start()
+            server.start()
+            loop {
+                // The side that trusts its peer sends as soon as it can.
+                let from_client = collect(mut client, mut c)
+                let from_server = collect(mut server, mut s)
+                if from_client.is_empty() && from_server.is_empty() { break }
+                for packet in from_client { server.receive(packet) }
+                let _ = try server.send([7u8])
+                for packet in from_server { client.receive(packet) }
+                let _ = try client.send([7u8])
+            }
+            let deceived = if i == 1 { s } else { c }
+            assert deceived.connected == 0 && deceived.srtp.is_none() && deceived.messages.is_empty()
+            assert deceived.closed == [.FingerprintMismatch]
+        }
+    }
+}
+
+test "lost, repeated and forged datagrams do not break a connection" {
+    provide { blood_crypto.Native } {
+        let cert = blood_crypto.ecdsa_self_signed(1)?
+        let shared = config(cert, [])?
+        defer blood_crypto.DtlsConfig.free(move shared)
+        let named = Fingerprint.of_certificate(cert.certificate_pem)?
+        let client = Transport.new(shared, .Client, [named.clone()], MTU)?
+        defer Transport.free(move client)
+        let server = Transport.new(shared, .Server, [named.clone()], MTU)?
+        defer Transport.free(move server)
+        let c = Outcome {}
+        let s = Outcome {}
+
+        // Lose the first message, and wait for the real clock of the library until it goes out again.
+        client.start()
+        server.start()
+        assert collect(mut client, mut c).len() == 1
+        let again: Vec<Vec<u8>> = []
+        while again.is_empty() {
+            client.tick()
+            again = collect(mut client, mut c)
+        }
+
+        // Deliver everything twice and mix in noise.
+        for packet in again { server.receive(packet) }
+        loop {
+            let from_client = collect(mut client, mut c)
+            let from_server = collect(mut server, mut s)
+            if from_client.is_empty() && from_server.is_empty() { break }
+            for packet in from_client {
+                server.receive([22u8, 254, 253, 0])
+                server.receive(packet)
+                server.receive(packet)
+            }
+            for packet in from_server {
+                client.receive([])
+                client.receive(packet)
+                client.receive(packet)
+            }
+        }
+        assert c.connected == 1 && s.connected == 1 && c.srtp.is_none()
+
+        // A replayed or changed message is ignored.
+        client.send([5u8])?
+        let sent = collect(mut client, mut c)
+        let changed = sent[0].clone()
+        changed[changed.len() - 1] = changed[changed.len() - 1] ^ 1
+        server.receive(changed)
+        server.receive(sent[0])
+        server.receive(sent[0])
+        let _ = collect(mut server, mut s)
+        assert s.messages == [[5u8]] && s.closed.is_empty()
+    }
+}
+
+test "the datagram limit has bounds" {
+    provide { blood_crypto.Native } {
+        let cert = blood_crypto.ecdsa_self_signed(1)?
+        let shared = config(cert, [])?
+        defer blood_crypto.DtlsConfig.free(move shared)
+        for mtu in [0u32, 255, 4097] {
+            match try Transport.new(shared, .Client, [], mtu) {
+                .Ok(t) => { t.free(); assert false }
+                .Err(e) => { assert e == .InvalidConfig }
+            }
+        }
+    }
+}

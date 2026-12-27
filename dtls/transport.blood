@@ -1,0 +1,232 @@
+/// Transport runs one DTLS connection over datagrams that the host moves.
+namespace dtls
+
+/// NANOS_PER_MICRO converts the timer of the native library.
+priv const NANOS_PER_MICRO: u64 = 1000
+
+/// Role is the side of the handshake, which signaling chooses with the setup attribute.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Client sends the first message.
+    Client
+    /// Server waits for it.
+    Server
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq)
+pub enum Effect {
+    /// Transmit sends a datagram to the peer.
+    Transmit { packet: Vec<u8> }
+    /// Connected reports that the peer owns the signaled certificate, with the media keys if the peers agreed on a profile.
+    Connected { srtp: Option<SrtpKeys> }
+    /// Message delivers what the peer sent.
+    Message { data: Vec<u8> }
+    /// Closed is the last effect and says why the connection ended.
+    Closed { reason: CloseReason }
+}
+
+/// CloseReason says why a connection ended.
+@derive(Copy, Eq, Show)
+pub enum CloseReason {
+    /// Requested means that the host closed the connection.
+    Requested
+    /// PeerClosed means that the peer said goodbye.
+    PeerClosed
+    /// FingerprintMismatch means that the peer has another certificate than signaling named.
+    FingerprintMismatch
+    /// HandshakeFailed means that the peers could not agree or that one refused the other.
+    HandshakeFailed
+    /// TimedOut means that the peer left too many handshake messages unanswered.
+    TimedOut
+    /// Failed means that the connection broke after the handshake.
+    Failed
+}
+
+/// Phase is the position in the life of the connection.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Idle has not started.
+    Idle
+    /// Handshaking has not verified the peer.
+    Handshaking
+    /// Connected carries messages.
+    Connected
+    /// Ended ignores every input.
+    Ended
+}
+
+/// Transport is the state machine of one connection.
+///
+/// It exposes neither keys nor messages before the peer's certificate matched a signaled fingerprint. The native
+/// library reads its own clock for retransmissions, so next_deadline is relative to the time that the host passes.
+pub linear struct Transport {
+    /// conn is the native connection.
+    priv conn: blood_crypto.DtlsConnection
+    /// role decides which exported keys belong to this side.
+    priv role: Role
+    /// expected lists the fingerprints that signaling named.
+    priv expected: Vec<Fingerprint>
+    /// phase is the position in the life of the connection.
+    priv phase: Phase
+    /// largest is the size of the largest datagram that may still wait in conn, which bounds the next message.
+    priv largest: u64
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new prepares a connection that accepts a peer with one of the expected fingerprints and sends datagrams up to the mtu.
+pub fn Transport.new(
+    config: blood_crypto.DtlsConfig, role: Role, move expected: Vec<Fingerprint>, mtu: u32
+) -> Transport needs { blood_crypto.Native } fails { Error } {
+    let conn = if role == .Client { config.connect(mtu) ?? fail .InvalidConfig } else { config.accept(mtu) ?? fail .InvalidConfig }
+    Transport { conn: move conn, role, expected: move expected, phase: .Idle, largest: 0, effects: [] }
+}
+
+/// free releases the native connection.
+pub fn Transport.free(move t: Transport) needs { blood_crypto.Native } {
+    let Transport { conn, .. } = move t
+    conn.free()
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Transport.take_effects(mut t: Transport) -> Vec<Effect> {
+    std.mem.take(mut t.effects)
+}
+
+/// is_connected reports whether the peer is verified and the connection is open.
+pub fn Transport.is_connected(t: Transport) -> bool {
+    t.phase == .Connected
+}
+
+/// max_message returns the size of the largest message that fits one datagram, or 0 without a connection.
+pub fn Transport.max_message(t: Transport) -> u64 needs { blood_crypto.Native } {
+    if t.phase == .Connected { t.conn.max_write() } else { 0 }
+}
+
+/// next_deadline returns when tick has work, or none when no flight waits for an answer.
+pub fn Transport.next_deadline(t: Transport, now: u64) -> Option<u64> needs { blood_crypto.Native } {
+    if t.phase == .Idle || t.phase == .Ended { return .None }
+    let wait = t.conn.timeout()
+    if wait == std.u64.MAX { .None } else { .Some(now + wait * NANOS_PER_MICRO) }
+}
+
+/// start begins the handshake and counts only once.
+pub fn Transport.start(mut t: Transport) needs { blood_crypto.Native } {
+    if t.phase != .Idle { return }
+    t.phase = .Handshaking
+    advance(mut t)
+}
+
+/// receive takes one datagram from the peer. The connection ignores a datagram that is forged, repeated or malformed.
+pub fn Transport.receive(mut t: Transport, packet: [u8]) needs { blood_crypto.Native } {
+    // A datagram that comes before start waits for it.
+    if t.phase == .Ended || (try t.conn.feed(packet)).is_err() { return }
+    t.largest = std.num.max(t.largest, packet.len())
+    advance(mut t)
+}
+
+/// send encrypts one message into one datagram.
+pub fn Transport.send(mut t: Transport, message: [u8]) needs { blood_crypto.Native } fails { Error } {
+    // Only a verified peer gets data.
+    if t.phase != .Connected { fail .NotConnected }
+    if message.is_empty() || message.len() > t.conn.max_write() { fail .InvalidMessage }
+
+    // The size was the only thing left to refuse, so another failure ends the connection.
+    let step = try t.conn.write(message)
+    flush(mut t)
+    if step != .Ok(.Ready) { finish(mut t, .Failed) }
+}
+
+/// tick repeats the last handshake messages when the peer did not answer in time.
+pub fn Transport.tick(mut t: Transport) needs { blood_crypto.Native } {
+    if t.phase == .Idle || t.phase == .Ended { return }
+    let alive = try t.conn.tick()
+    flush(mut t)
+    if alive.is_err() { finish(mut t, .TimedOut) }
+}
+
+/// close says goodbye to the peer and ends the connection.
+pub fn Transport.close(mut t: Transport) needs { blood_crypto.Native } {
+    if t.phase == .Ended { return }
+    say_goodbye(mut t)
+    finish(mut t, .Requested)
+}
+
+/// advance does what the queued datagrams allow.
+priv fn advance(mut t: Transport) needs { blood_crypto.Native } {
+    // The library queues its answers, and an alert when it fails.
+    if t.phase == .Handshaking {
+        let step = try t.conn.handshake()
+        flush(mut t)
+        match step {
+            .Ok(.Ready) => verify_peer(mut t),
+            .Ok(.WantInput) => {},
+            .Ok(.Closed) | .Err(_) => finish(mut t, .HandshakeFailed),
+        }
+    }
+    if t.phase == .Connected { read_messages(mut t) }
+}
+
+/// verify_peer accepts the peer only with a signaled certificate, because the library accepts any.
+priv fn verify_peer(mut t: Transport) needs { blood_crypto.Native } {
+    // Without a match nothing about the connection may be used.
+    let digest = t.conn.peer_fingerprint() ?? []
+    if !(t.expected.any { fingerprint => fingerprint.digest == digest }) {
+        say_goodbye(mut t)
+        finish(mut t, .FingerprintMismatch)
+        return
+    }
+
+    // The keys of an agreed profile must exist.
+    let exported = try export_srtp_keys(t.conn, t.role)
+    match move exported {
+        .Ok(srtp) => {
+            t.phase = .Connected
+            t.effects.push(.Connected { srtp: move srtp })
+        }
+        .Err(_) => finish(mut t, .HandshakeFailed),
+    }
+}
+
+/// read_messages delivers every waiting message. Reading also answers a peer that lost the last handshake message.
+priv fn read_messages(mut t: Transport) needs { blood_crypto.Native } {
+    // No message is longer than the datagram that carried it.
+    while t.phase == .Connected {
+        let result = try t.conn.read(std.num.max(t.largest, 1))
+        flush(mut t)
+        match move result {
+            .Ok((step, data)) => {
+                if step == .WantInput { break }
+                if step == .Closed {
+                    say_goodbye(mut t)
+                    finish(mut t, .PeerClosed)
+                    break
+                }
+                t.effects.push(.Message { data: move data })
+            }
+            .Err(_) => finish(mut t, .Failed),
+        }
+    }
+    t.largest = 0
+}
+
+/// say_goodbye queues a closing alert, which the library refuses before the handshake is done.
+priv fn say_goodbye(mut t: Transport) needs { blood_crypto.Native } {
+    if (try t.conn.shutdown()).is_ok() { flush(mut t) }
+}
+
+/// flush moves the datagrams of the library to the host.
+priv fn flush(mut t: Transport) needs { blood_crypto.Native } {
+    loop {
+        let drained = t.conn.drain() ?? .None
+        let .Some(packet) = move drained else { break }
+        t.effects.push(.Transmit { packet: move packet })
+    }
+}
+
+/// finish ends the connection and reports why.
+priv fn finish(mut t: Transport, reason: CloseReason) {
+    t.phase = .Ended
+    t.effects.push(.Closed { reason })
+}

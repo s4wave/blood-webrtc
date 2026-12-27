@@ -1,0 +1,46 @@
+/// Fingerprint names a certificate in a session description, as RFC 8122 describes.
+namespace dtls
+
+/// ALGORITHM is the only hash that this package accepts, because WebRTC requires it of every peer.
+pub const ALGORITHM: str = "sha-256"
+
+/// Fingerprint is the SHA-256 hash of a DER certificate.
+@derive(Eq, Show)
+pub struct Fingerprint {
+    /// digest holds the 32 bytes of the hash.
+    priv digest: Vec<u8>
+}
+
+/// of_certificate returns the fingerprint of a PEM certificate, to send to the peer.
+pub fn Fingerprint.of_certificate(certificate_pem: [u8]) -> Fingerprint needs { blood_crypto.Native } fails { Error } {
+    let digest = blood_crypto.certificate_fingerprint(certificate_pem) ?? fail .InvalidCertificate
+    Fingerprint { digest: move digest }
+}
+
+/// parse reads the value of a fingerprint attribute, such as "sha-256 AB:CD:...".
+pub fn Fingerprint.parse(value: str) -> Fingerprint fails { Error } {
+    // The name of the hash is not case sensitive.
+    let fields = value.split_whitespace()
+    if fields.len() != 2 { fail .InvalidFingerprint }
+    if std.text.ascii_lower_str(fields[0]) != ALGORITHM { fail .UnsupportedAlgorithm }
+
+    // The hash has two digits for each byte.
+    let digest: Vec<u8> = []
+    for pair in fields[1].split(":") {
+        if pair.len() != 2 { fail .InvalidFingerprint }
+        let byte = std.enc.hex_decode_vec(pair) ?? fail .InvalidFingerprint
+        digest.push(byte[0])
+    }
+    if digest.len() != blood_crypto.SHA256_LENGTH { fail .InvalidFingerprint }
+    Fingerprint { digest: move digest }
+}
+
+/// to_value returns the value of the fingerprint attribute.
+pub fn Fingerprint.to_value(f: Fingerprint) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..f.digest.len() {
+        if i > 0 { out.push_byte(':') }
+        out.push_hex(f.digest[i].to_u64(), 2, .Upper)
+    }
+    "$ALGORITHM ${out.into_str_lossy()}"
+}

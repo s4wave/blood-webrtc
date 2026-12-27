@@ -1,0 +1,19 @@
+/// Error reports why a call was refused.
+namespace dtls
+
+/// Error is a failure that leaves the connection as it was.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// InvalidFingerprint reports text that is not a fingerprint.
+    InvalidFingerprint
+    /// UnsupportedAlgorithm reports a fingerprint of another hash than SHA-256.
+    UnsupportedAlgorithm
+    /// InvalidCertificate reports a certificate that is not PEM, or that no native library could hash.
+    InvalidCertificate
+    /// InvalidConfig reports a datagram limit outside 256 through 4096 bytes, or a missing native library.
+    InvalidConfig
+    /// NotConnected reports a message before the connection was verified or after it ended.
+    NotConnected
+    /// InvalidMessage reports a message that is empty or longer than max_message.
+    InvalidMessage
+}

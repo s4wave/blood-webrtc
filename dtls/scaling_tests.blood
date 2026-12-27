@@ -1,0 +1,39 @@
+namespace dtls
+
+/// allocations returns how often a number of messages of the size allocates on both sides together.
+priv fn allocations(count: u64, size: u64) -> u64 needs { blood_crypto.Native } fails { Error, blood_crypto.CryptoError } {
+    // Connect two sides.
+    let cert = blood_crypto.ecdsa_self_signed(1)?
+    let shared = config(cert, [.AeadAes128Gcm])?
+    defer blood_crypto.DtlsConfig.free(move shared)
+    let client = Transport.new(shared, .Client, [Fingerprint.of_certificate(cert.certificate_pem)?], MTU)?
+    defer Transport.free(move client)
+    let server = Transport.new(shared, .Server, [Fingerprint.of_certificate(cert.certificate_pem)?], MTU)?
+    defer Transport.free(move server)
+    client.start()
+    server.start()
+    let at_client = Outcome {}
+    let at_server = Outcome {}
+    pump(mut client, mut server, mut at_client, mut at_server)
+
+    // Send one message at a time, as SCTP does.
+    let message = Vec.filled(size, 7u8)
+    let start = std.perf.heap_allocs()
+    for _ in 0..count {
+        client.send(message)?
+        pump(mut client, mut server, mut at_client, mut at_server)
+    }
+    let used = std.perf.heap_allocs() - start
+    assert at_server.messages.len() == count
+    used
+}
+
+test "allocations grow with the messages and not with their size" {
+    provide { blood_crypto.Native } {
+        let few = allocations(100, 100)?
+        let many = allocations(1000, 100)?
+        let large = allocations(100, 1100)?
+        let _ = dbg("allocations few=$few many=$many large=$large")
+        assert many <= few * 10 + 10 && large <= few + 100
+    }
+}

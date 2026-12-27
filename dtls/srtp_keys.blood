@@ -1,0 +1,41 @@
+/// SrtpKeys come out of the DTLS handshake, as RFC 5764 describes.
+namespace dtls
+
+/// MasterKey protects the media of one direction.
+@derive(Eq)
+pub struct MasterKey {
+    /// key is the SRTP master key.
+    pub key: Vec<u8>
+    /// salt is the SRTP master salt.
+    pub salt: Vec<u8>
+}
+
+/// SrtpKeys holds the keys of both directions.
+@derive(Eq)
+pub struct SrtpKeys {
+    /// profile names the ciphers that the peers agreed on.
+    pub profile: blood_crypto.SrtpProfile
+    /// local protects what this side sends.
+    pub local: MasterKey
+    /// remote opens what the peer sends.
+    pub remote: MasterKey
+}
+
+/// export_srtp_keys returns the media keys, or none when the peers agreed on no profile.
+priv fn export_srtp_keys(conn: blood_crypto.DtlsConnection, role: Role) -> Option<SrtpKeys> needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // The bytes hold the client key, the server key, the client salt and the server salt.
+    let .Some(profile) = conn.srtp_profile() else { return .None }
+    let key_size = profile.key_length()
+    let salt_size = profile.salt_length()
+    let bytes = conn.export_keying_material(blood_crypto.SRTP_EXPORT_LABEL, 2 * (key_size + salt_size))?
+
+    // Each side sends with the keys of its own role.
+    let salts = 2 * key_size
+    let client = MasterKey { key: bytes[..key_size].to_vec(), salt: bytes[salts..salts + salt_size].to_vec() }
+    let server = MasterKey { key: bytes[key_size..salts].to_vec(), salt: bytes[salts + salt_size..].to_vec() }
+    if role == .Client {
+        .Some(SrtpKeys { profile, local: move client, remote: move server })
+    } else {
+        .Some(SrtpKeys { profile, local: move server, remote: move client })
+    }
+}

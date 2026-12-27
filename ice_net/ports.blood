@@ -1,0 +1,189 @@
+/// Ports holds the UDP sockets and TCP listeners that all agents of a process share.
+namespace ice_net
+
+/// MAX_DATAGRAM is the largest datagram, and the largest frame on a TCP connection.
+priv const MAX_DATAGRAM: u64 = 65535
+
+/// PortsConfig lists the addresses to bind. Port 0 picks a free port.
+pub struct PortsConfig {
+    /// udp lists the addresses of UDP sockets.
+    pub udp: Vec<std.sys.SocketAddr> = []
+    /// tcp lists the addresses of TCP listeners.
+    pub tcp: Vec<std.sys.SocketAddr> = []
+}
+
+/// Socket is a shared socket with the address that it is bound to.
+priv linear struct Socket {
+    /// fd is the descriptor, which stays open while a task uses it.
+    priv fd: std.sync.Shared<std.os.Fd>
+    /// address is where it receives.
+    priv address: std.sys.SocketAddr
+}
+
+/// Member is an agent that receives from the shared sockets.
+priv linear struct Member {
+    /// id names the agent in the router.
+    priv id: u64
+    /// ufrag is its current username fragment.
+    priv ufrag: str
+    /// inbox takes its packets.
+    priv inbox: std.sync.Sink<Mail>
+}
+
+/// Ports is the state that the socket tasks and the agents share behind one lock.
+///
+/// Every datagram takes the lock once on its way in, to find its agent. Sending does not take it, except for the first packet to
+/// a new address.
+pub linear struct Ports {
+    /// udp lists the UDP sockets.
+    priv udp: Vec<Socket>
+    /// tcp lists the TCP listeners.
+    priv tcp: Vec<Socket>
+    /// router finds the agent of a packet.
+    priv router: ice.Router
+    /// members lists the agents.
+    priv members: Vec<Member>
+    /// places maps the id of an agent to its place in members.
+    priv places: Map<u64, u64>
+    /// next_id is the id for the next agent.
+    priv next_id: u64
+    /// strangers counts the accepted connections that have not named an agent.
+    priv strangers: u64
+    /// jobs takes the work for serve.
+    priv jobs: std.sync.Sink<Job>
+    /// queue holds that work until serve takes it.
+    priv queue: std.sync.Shared<std.sync.Channel<Job>>
+}
+
+/// open binds the sockets. Peers learn the addresses, so each of them must belong to an interface and not stand for all of them.
+pub fn open(config: PortsConfig) -> std.sync.Mutex<Ports> needs { std.sys.Net } fails { std.sys.IoError } {
+    // On a failure, the sockets that are already open close again.
+    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let ports = Ports {
+        udp: Vec.new_linear(), tcp: Vec.new_linear(), router: ice.Router.new(), members: Vec.new_linear(), places: Map.new(), next_id: 1, strangers: 0,
+        jobs: queue.sink(), queue: std.sync.Shared.new(move queue),
+    }
+    errdefer discard_ports(move ports)
+    for address in config.udp { ports.udp.push_linear(bind(address, .Udp)?) }
+    for address in config.tcp { ports.tcp.push_linear(bind(address, .Tcp)?) }
+
+    // Each socket has a task of its own as soon as serve runs.
+    for index in 0..ports.udp.len_linear() { pass_job(ports.jobs, .ReadShared { fd: ports.udp[index].fd.share(), index }) }
+    for index in 0..ports.tcp.len_linear() { pass_job(ports.jobs, .Accept { fd: ports.tcp[index].fd.share(), index }) }
+    std.sync.Mutex.new(move ports)
+}
+
+/// close closes the sockets. Call it after serve has returned.
+pub fn close(move ports: std.sync.Mutex<Ports>) needs { std.sys.Net } {
+    discard_ports(ports.into_inner())
+}
+
+/// stop makes serve end all agents and return.
+pub fn stop(ports: std.sync.Mutex<Ports>) needs { std.sys.Net } {
+    ports.with { mut p => pass_job(p.jobs, .Stop) }
+}
+
+/// udp_addresses returns the addresses of the UDP sockets with their real ports.
+pub fn udp_addresses(ports: std.sync.Mutex<Ports>) -> Vec<std.sys.SocketAddr> {
+    ports.with { mut p => p.udp.map { socket => socket.address } }
+}
+
+/// tcp_addresses returns the addresses of the TCP listeners with their real ports.
+pub fn tcp_addresses(ports: std.sync.Mutex<Ports>) -> Vec<std.sys.SocketAddr> {
+    ports.with { mut p => p.tcp.map { socket => socket.address } }
+}
+
+/// host_addresses returns the IPv4 addresses of this machine without the loopback, each with port 0, as input for open.
+pub fn host_addresses() -> Vec<std.sys.SocketAddr> needs { std.sys.Net } fails { std.sys.IoError } {
+    let found: Vec<std.sys.SocketAddr> = []
+    for ip in std.sys.Net.local_addrs()? {
+        if ip.octets()[0] != 127 { found.push(std.sys.SocketAddr.v4(ip, 0)) }
+    }
+    found
+}
+
+/// bind opens one shared socket.
+priv fn bind(address: std.sys.SocketAddr, transport: ice.Transport) -> Socket needs { std.sys.Net } fails { std.sys.IoError } {
+    // A candidate with the address of all interfaces would reach nobody.
+    let ip = address.ip()
+    if ip == std.sys.SocketAddr.unspecified(0).ip() || ip == std.sys.SocketAddr.unspecified_v6(0).ip() { fail std.sys.io_of(std.os.EINVAL, address.text()) }
+    let fd = if transport == .Udp { std.sys.bind_udp(address)? } else { std.sys.Net.listen(address, std.sys.ListenOptions {})? }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    Socket { fd: std.sync.Shared.new(move fd), address: address.with_port(port) }
+}
+
+/// join adds an agent, whose checks wait in the inbox until its driver runs, and returns its id.
+///
+/// An agent that hides its addresses stays unknown to the router, so that no answer of a shared socket gives it away.
+priv fn join(mut p: Ports, ufrag: str, inbox: std.sync.Channel<Mail>, is_hidden: bool) -> u64 {
+    // The router knows the name before the peer can learn it.
+    let id = p.next_id
+    p.next_id += 1
+    if !is_hidden { p.router.register(ufrag, id) }
+    p.places.insert(id, p.members.len_linear())
+    p.members.push_linear(Member { id, ufrag: ufrag.clone(), inbox: inbox.sink() })
+    id
+}
+
+/// rename replaces the username fragment of an agent after a restart.
+priv fn rename(mut p: Ports, id: u64, ufrag: str) {
+    let .Some(at) = p.places.lookup(id) else { return }
+    p.router.forget(p.members[at].ufrag)
+    p.router.register(ufrag, id)
+    p.members[at].ufrag = ufrag.clone()
+}
+
+/// leave removes an agent.
+priv fn leave(mut p: Ports, id: u64) {
+    // The last member takes the free place.
+    let .Some(at) = p.places.remove(id) else { return }
+    let .Ok(member) = try p.members.swap_remove(at) else { return }
+    if at < p.members.len_linear() { p.places.insert(p.members[at].id, at) }
+    p.router.unregister(member.ufrag, id)
+    discard_member(move member)
+}
+
+/// deliver copies a datagram to every agent that expects it. An agent whose inbox is full loses it, as on a network.
+priv fn deliver(p: Ports, link: Link, from: std.sys.SocketAddr, packet: [u8]) {
+    for id in p.router.receivers(from, packet) {
+        if p.places.lookup(id) is .Some(at) { offer_mail(p.members[at].inbox, .Input { input: .Packet { link, from, packet: packet.to_vec() } }) }
+    }
+}
+
+/// inbox_of returns the inbox of the agent that a check names, or none.
+priv fn inbox_of(p: Ports, packet: [u8]) -> Option<std.sync.Sink<Mail>> {
+    let .Some(_) = ice.request_ufrag(packet) else { return .None }
+    for id in p.router.receivers(std.sys.SocketAddr.unspecified(0), packet) {
+        if p.places.lookup(id) is .Some(at) { return .Some(p.members[at].inbox.share()) }
+    }
+    .None
+}
+
+/// discard_member releases the inbox of an agent.
+priv fn discard_member(move member: Member) {
+    let Member { id: _, ufrag: _, inbox } = move member
+    inbox.release()
+}
+
+/// discard_ports releases everything that the ports own.
+priv fn discard_ports(move ports: Ports) needs { std.sys.Net } {
+    // Jobs may hold descriptors of their own.
+    let Ports { udp, tcp, router: _, members, places: _, next_id: _, strangers: _, jobs, queue } = move ports
+    jobs.release()
+    queue.release_with { move left => left.close_drain { move job => discard_job(move job) } }
+    members.drain_with { move member => discard_member(move member) }
+    udp.drain_with { move socket => discard_socket(move socket) }
+    tcp.drain_with { move socket => discard_socket(move socket) }
+}
+
+/// discard_socket closes a shared socket once no task uses it.
+priv fn discard_socket(move socket: Socket) needs { std.sys.Net } {
+    let Socket { fd, address: _ } = move socket
+    release_fd(move fd)
+}
+
+/// release_fd gives up one use of a descriptor and closes it after the last one.
+priv fn release_fd(move fd: std.sync.Shared<std.os.Fd>) needs { std.sys.Net } {
+    fd.release_with { move raw => std.sys.Net.close_quiet(move raw) }
+}

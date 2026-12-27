@@ -1,0 +1,166 @@
+/// Endpoint is the user's side of one agent that runs on shared ports.
+namespace ice_net
+
+/// TurnServer is a TURN server with an account on it.
+pub struct TurnServer {
+    /// address is where the server listens.
+    pub address: std.sys.SocketAddr
+    /// transport is how we reach the server. The relayed address is always UDP.
+    pub transport: ice.Transport = ice.Transport.Udp
+    /// username names the account.
+    pub username: str
+    /// password proves the account.
+    pub password: str
+    /// ipv6 asks for a relayed IPv6 address.
+    pub ipv6: bool = false
+}
+
+/// Config describes one agent.
+pub struct Config {
+    /// agent holds the timing and the kind of nomination.
+    pub agent: ice.Config = ice.Config {}
+    /// stun_servers lists the servers that tell us our public address.
+    pub stun_servers: Vec<std.sys.SocketAddr> = []
+    /// turn_servers lists the servers that relay for us.
+    pub turn_servers: Vec<TurnServer> = []
+    /// relay_only offers and uses nothing but relayed addresses, which hides our own from the peer. It turns mdns off.
+    pub relay_only: bool = false
+    /// mdns allows us to ask the local network for the .local names of the peer.
+    pub mdns: bool = true
+    /// active_tcp allows us to open TCP connections to the peer, if the ports have a TCP listener.
+    pub active_tcp: bool = true
+}
+
+/// Event is what an agent reports to its user.
+@derive(Eq, Show)
+pub enum Event {
+    /// Candidate gives a local candidate to be signaled to the peer.
+    Candidate { candidate: ice.Candidate }
+    /// GatheringDone reports that no more candidates follow until a restart.
+    GatheringDone
+    /// State reports the progress of the connection. After Closed, no event follows.
+    State { state: ice.State }
+    /// Selected reports the pair that carries the data from now on.
+    Selected { local: ice.Candidate, remote: ice.Candidate }
+    /// Data delivers a datagram from the peer. New datagrams are lost while too many events are unread.
+    Data { packet: Vec<u8> }
+}
+
+/// Error says why an agent could not do what its user asked for.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// RandomUnavailable means that the system gave no random bytes.
+    RandomUnavailable
+    /// CryptoUnavailable means that the cryptography failed.
+    CryptoUnavailable
+    /// InvalidCredentials means that the credentials of the peer break the rules of ICE.
+    InvalidCredentials
+    /// Closed means that the agent has ended and takes no more commands.
+    Closed
+}
+
+/// Endpoint is a handle to a running agent. Each method takes a short time, except for a wait while the agent is busy.
+pub linear struct Endpoint {
+    /// credentials are ours, to be signaled to the peer.
+    priv credentials: ice.Credentials
+    /// commands takes what the user wants.
+    priv commands: std.sync.Sink<Mail>
+    /// events holds what the agent reports.
+    priv events: std.sync.Shared<std.sync.Channel<Event>>
+}
+
+/// connect creates an agent on shared ports, which begins to gather its candidates as soon as serve runs.
+pub fn connect(ports: std.sync.Mutex<Ports>, move config: Config) -> Endpoint needs { std.sys.Net, std.sys.Random, blood_crypto.Native } fails { Error } {
+    // Everything that can fail comes first.
+    let credentials = random_credentials()?
+    let seed = (try std.sys.Random.bytes(seed_bytes(config))).ok() ?? fail .RandomUnavailable
+    let sockets = ports.with { mut p => local_sockets(p) }
+    let is_hidden = config.relay_only
+    let session = (try new_session(move config, move sockets, credentials, seed)).ok() ?? fail .CryptoUnavailable
+
+    // From here on nothing can fail, so no agent is left without its handle.
+    let events: std.sync.Shared<std.sync.Channel<Event>> = std.sync.Shared.new(std.sync.Channel.unbounded())
+    let inbox: std.sync.Channel<Mail> = std.sync.Channel.new(MAX_MAIL)
+    let commands = inbox.sink()
+    let id = ports.with { mut p => join(mut p, credentials.ufrag, inbox, is_hidden) }
+    let jobs = ports.with { mut p => p.jobs.share() }
+    pass_job(jobs, .Drive { id, session: move session, inbox: move inbox, events: events.share() })
+    jobs.release()
+    Endpoint { credentials: move credentials, commands: move commands, events: move events }
+}
+
+/// credentials returns the credentials to be signaled to the peer.
+pub fn Endpoint.credentials(e: Endpoint) -> ice.Credentials {
+    e.credentials.clone()
+}
+
+/// start begins the checks with the role and the credentials of the peer.
+pub fn Endpoint.start(e: Endpoint, controlling: bool, move remote: ice.Credentials) fails { Error } {
+    if (try remote.check()).is_err() { fail .InvalidCredentials }
+    command(e, .Start { controlling, remote: move remote })?
+}
+
+/// add_remote offers a candidate of the peer.
+pub fn Endpoint.add_remote(e: Endpoint, move candidate: ice.Candidate) fails { Error } {
+    command(e, .AddRemote { candidate: move candidate })?
+}
+
+/// send passes a datagram to the peer. It is lost without a path, as on a network.
+pub fn Endpoint.send(e: Endpoint, move data: Vec<u8>) fails { Error } {
+    command(e, .Send { data: move data })?
+}
+
+/// restart begins a new ICE session and returns its credentials. Call start again with those of the peer.
+///
+/// Data keeps its old path until a new one is selected.
+pub fn Endpoint.restart(mut e: Endpoint) -> ice.Credentials needs { std.sys.Random } fails { Error } {
+    let credentials = random_credentials()?
+    command(e, .Restart { local: credentials.clone() })?
+    e.credentials = credentials.clone()
+    credentials
+}
+
+/// recv waits for the next event for a limited time in nanoseconds.
+pub fn Endpoint.recv(e: Endpoint, timeout: u64) -> Event fails { std.sync.RecvTimeoutError } {
+    let event = e.events.with { queue => queue.recv_timeout(timeout) }
+    event?
+}
+
+/// close ends the agent and gives up the handle. The agent releases its TURN allocations by itself.
+pub fn Endpoint.close(move e: Endpoint) {
+    let Endpoint { credentials: _, commands, events } = move e
+    send_mail(commands, .Input { input: .Close })
+    commands.release()
+    release_events(move events)
+}
+
+/// command passes an input to the agent and waits while its inbox is full.
+priv fn command(e: Endpoint, move input: Input) fails { Error } {
+    match move e.commands.send(.Input { input: move input }) {
+        .Ok(_) => {}
+        .Err(.Full(item)) | .Err(.Closed(item)) => {
+            discard_mail(move item)
+            fail .Closed
+        }
+    }
+}
+
+/// random_credentials returns new credentials from the random source of the system.
+priv fn random_credentials() -> ice.Credentials needs { std.sys.Random } fails { Error } {
+    let random = (try std.sys.Random.bytes(ice.RANDOM_BYTES)).ok() ?? fail .RandomUnavailable
+    if random.len() != ice.RANDOM_BYTES { fail .RandomUnavailable }
+    ice.Credentials.from_random(random)
+}
+
+/// local_sockets lists the shared sockets for a new session.
+priv fn local_sockets(p: Ports) -> Vec<LocalSocket> {
+    let sockets: Vec<LocalSocket> = []
+    for index in 0..p.udp.len_linear() { sockets.push(LocalSocket { link: .Udp { index }, address: p.udp[index].address }) }
+    for index in 0..p.tcp.len_linear() { sockets.push(LocalSocket { link: .Listener { index }, address: p.tcp[index].address }) }
+    sockets
+}
+
+/// release_events gives up one use of an event queue.
+priv fn release_events(move events: std.sync.Shared<std.sync.Channel<Event>>) {
+    events.release_with { move queue => queue.release() }
+}

@@ -1,0 +1,169 @@
+/// Connection carries frames over one TCP connection between an agent and its peer or TURN server.
+namespace ice_net
+
+/// MAX_STRANGERS bounds the accepted connections that have not named an agent yet.
+priv const MAX_STRANGERS: u64 = 64
+
+/// FIRST_FRAME_SECONDS is how long an accepted connection may take to name its agent.
+priv const FIRST_FRAME_SECONDS: i64 = 10
+
+/// DIAL_SECONDS is how long the attempt to open a connection may take.
+priv const DIAL_SECONDS: i64 = 10
+
+/// MAX_FRAMES is how many outgoing frames wait for a slow connection before new ones are lost.
+priv const MAX_FRAMES: u64 = 128
+
+/// READ_BYTES is how much one read from a connection takes.
+priv const READ_BYTES: u64 = 16384
+
+/// is_turn reports whether a link speaks TURN, whose frames carry their own length.
+priv fn is_turn(link: Link) -> bool {
+    link is .Server(_)
+}
+
+/// next_frame removes the first complete frame from a stream, or returns none until more bytes arrive.
+///
+/// A peer sends each packet behind its length in two bytes, as RFC 4571 describes. A TURN server sends its frames as they are.
+priv fn next_frame(mut stream: std.bytes.Bytes, link: Link) -> Option<Vec<u8>> fails { turn.FrameError } {
+    // The frame leaves the buffer in one step, so a partial one stays whole.
+    let view = stream.view_of()
+    if is_turn(link) {
+        let size = turn.frame_length(view)? ?? return .None
+        if view.len() < size { return .None }
+        let frame = view[0..size].to_vec()
+        stream.consume(size)
+        return .Some(move frame)
+    }
+    if view.len() < 2 { return .None }
+    let size = view[0].to_u64() << 8 | view[1].to_u64()
+    if view.len() < 2 + size { return .None }
+    let frame = view[2..2 + size].to_vec()
+    stream.consume(2 + size)
+    .Some(move frame)
+}
+
+/// accept_all takes connections from a listener until the scope is cancelled.
+priv fn accept_all(ports: std.sync.Mutex<Ports>, jobs: std.sync.Channel<Job>, listener: std.os.Fd, index: u64) needs { std.sys.Net, std.tasks.Tasks } {
+    let sink = jobs.sink()
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { if pause() { continue } else { break } }
+
+        // Anyone can connect, so only a few may wait without a name.
+        let is_welcome = ports.with { mut p =>
+            let has_room = p.strangers < MAX_STRANGERS
+            if has_room { p.strangers += 1 }
+            has_room
+        }
+        if is_welcome { pass_job(sink, .Welcome { fd: move fd, index }) } else { std.sys.Net.close_quiet(move fd) }
+    }
+    sink.release()
+}
+
+/// welcome serves an accepted connection as soon as its first frame names an agent.
+priv fn welcome(ports: std.sync.Mutex<Ports>, move fd: std.os.Fd, index: u64) needs { std.sys.Net, Native, std.tasks.Tasks } {
+    // A stranger that says nothing loses its place after a while.
+    defer std.sys.Net.close_quiet(move fd)
+    let link = Link.Listener { index }
+    let opening = try { with_timeout(std.time.seconds(FIRST_FRAME_SECONDS)) { read_opening(fd, link) } }
+    ports.with { mut p => p.strangers -= 1 }
+
+    // The agent answers to the address that the connection comes from.
+    let .Ok(.Some(start)) = move opening else { return }
+    let .Some(remote) = peer_address(fd) else { return }
+    let Opening { frame, rest } = move start
+    if (ports.with { mut p => inbox_of(p, frame) }) is .Some(inbox) {
+        carry(fd, link, remote, inbox, move rest, .Some(move frame), .None)
+        inbox.release()
+    }
+}
+
+/// Opening is the beginning of an accepted connection.
+priv struct Opening {
+    /// frame is the first frame.
+    priv frame: Vec<u8>
+    /// rest holds the bytes that arrived after it.
+    priv rest: std.bytes.Bytes
+}
+
+/// read_opening waits for the first frame of a connection.
+priv fn read_opening(fd: std.os.Fd, link: Link) -> Option<Opening> needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    let .Some(frame) = read_frame(fd, mut rest, link) else { return .None }
+    .Some(Opening { frame: move frame, rest: move rest })
+}
+
+/// read_frame waits for one frame and returns none at the end of the stream or after a malformed frame.
+priv fn read_frame(fd: std.os.Fd, mut stream: std.bytes.Bytes, link: Link) -> Option<Vec<u8>> needs { std.sys.Net } {
+    loop {
+        // A frame may arrive in many parts, and one part may hold many frames.
+        match move (try next_frame(mut stream, link)) {
+            .Ok(.Some(frame)) => return .Some(move frame),
+            .Ok(.None) => {}
+            .Err(_) => return .None,
+        }
+        let .Ok(count) = try std.sys.Net.recv_upto(fd, mut stream, READ_BYTES) else { return .None }
+        if count == 0 { return .None }
+    }
+}
+
+/// dial opens a connection for an agent and serves it.
+priv fn dial(link: Link, to: std.sys.SocketAddr, move first: Vec<u8>, move inbox: std.sync.Sink<Mail>) needs { std.sys.Net, std.tasks.Tasks } {
+    if (try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: DIAL_SECONDS, nsec: 0 }))) is .Ok(fd) {
+        carry(fd, link, to, inbox, std.bytes.Bytes.new(), .None, .Some(move first))
+        std.sys.Net.close_quiet(move fd)
+    } else {
+        // The agent may try again.
+        send_mail(inbox, .Lost { link, remote: to })
+    }
+    inbox.release()
+}
+
+/// carry moves frames in both directions until either side ends the connection.
+priv fn carry(fd: std.os.Fd, link: Link, remote: std.sys.SocketAddr, inbox: std.sync.Sink<Mail>, move stream: std.bytes.Bytes, move received: Option<Vec<u8>>,
+    move unsent: Option<Vec<u8>>) needs { std.sys.Net, std.tasks.Tasks } {
+    // The agent holds the only sink, so its end closes the queue and with it the connection.
+    let outgoing: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(MAX_FRAMES)
+    if unsent is .Some(frame) { let _ = outgoing.try_send(frame.clone()) }
+    send_mail(inbox, .Connected { link, remote, frames: outgoing.sink() })
+    if received is .Some(frame) { send_mail(inbox, .Input { input: .Packet { link, from: remote, packet: frame.clone() } }) }
+    scope {
+        let token = std.tasks.scope_token()
+        let writing = fork { write_frames(fd, link, outgoing, token) }
+        while read_frame(fd, mut stream, link) is .Some(frame) { send_mail(inbox, .Input { input: .Packet { link, from: remote, packet: frame } }) }
+        outgoing.close()
+        token.cancel()
+        std.tasks.Task.join_ok(move writing)
+    }
+    outgoing.release()
+    send_mail(inbox, .Lost { link, remote })
+}
+
+/// write_frames sends the queued frames, and then wakes the reader of the same connection.
+priv fn write_frames(fd: std.os.Fd, link: Link, outgoing: std.sync.Channel<Vec<u8>>, token: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let .Ok(frame) = try outgoing.recv() else { break }
+        if frame.len() > MAX_DATAGRAM { continue }
+
+        // One write for the length and the packet keeps them in one segment.
+        let framed = std.bytes.Bytes.with_capacity(2 + frame.len())
+        if !is_turn(link) { framed.push_u16_be(frame.len().to_u16()) }
+        framed.push_bytes(frame)
+        if (try std.sys.Net.send(fd, framed.view_of())).is_err() { break }
+    }
+    token.cancel()
+}
+
+/// Native is the system call that std.sys.Net lacks. Provide it once at the entrypoint of the program.
+pub shareable extern service Native {
+    /// getpeername writes the address at the other end of a connection.
+    fn getpeername(fd: i32, mut address: std.os.SockAddrIn, mut size: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// peer_address returns the address at the other end of an accepted connection.
+priv fn peer_address(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { Native } {
+    // The decoder checks the family and the size that the system reports.
+    let name = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let size = std.os.SockLen { len: 128 }
+    if (try Native.getpeername(fd.borrow().raw_fd(), mut name, mut size)).is_err() { return .None }
+    if (try std.os.sockaddr_decode(name, size.len)) is .Ok(address) { .Some(address) } else { .None }
+}

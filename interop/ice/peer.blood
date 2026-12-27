@@ -1,0 +1,132 @@
+/// Peer runs one ICE agent and speaks a line protocol with the program that started it.
+///
+/// It prints "credentials UFRAG PASSWORD", "candidate LINE", "gathered", "state NAME" and "selected LOCAL REMOTE". It reads
+/// "start controlling|controlled UFRAG PASSWORD", "candidate LINE" and "restart", and ends with its input. It returns every
+/// datagram to the sender.
+namespace ice_interop
+
+/// AccountHash computes the key of the TURN account.
+layer AccountHash: turn.PasswordHash {
+    /// md5 returns the digest of a text.
+    fn md5(text: [u8]) -> Vec<u8> { std.crypto.md5(text)[0..16].to_vec() }
+}
+
+/// WAIT is how long the agent may keep the loop from the next command, in nanoseconds.
+priv const WAIT: u64 = 5_000_000
+
+/// main reads the options from the arguments: udp, tcp, lan, relay, aggressive, stun=ADDRESS, turn-udp=ADDRESS and turn-tcp=ADDRESS.
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        let sockets = ice_net.PortsConfig {}
+        let config = ice_net.Config {}
+        let at: u64 = 0
+        while std.sys.Env.arg(at) is .Some(option) {
+            read_option(mut sockets, mut config, option)?
+            at += 1
+        }
+        let ports = ice_net.open(sockets)?
+        defer ice_net.close(move ports)
+        scope {
+            let serving = fork { ice_net.serve(ports) }
+            let result = try run(ports, move config)
+            ice_net.stop(ports)
+            std.tasks.Task.join_ok(move serving)
+            if result is .Err(error) { std.sys.Stdio.eprintln("peer failed: $error") }
+        }
+    }
+}
+
+/// read_option applies one argument.
+priv fn read_option(mut sockets: ice_net.PortsConfig, mut config: ice_net.Config, option: str) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    // An option without a value is a switch.
+    let end = option.find("=") ?? option.len()
+    let value = if end < option.len() { option[end + 1..option.len()] } else { "" }
+    match option[0..end] {
+        "udp" => sockets.udp.push(std.sys.SocketAddr.localhost(0)),
+        "tcp" => sockets.tcp.push(std.sys.SocketAddr.localhost(0)),
+        "lan" => { for address in ice_net.host_addresses()? { sockets.udp.push(address) } }
+        "relay" => config.relay_only = true,
+        "aggressive" => config.agent.nomination = .Aggressive,
+        "stun" => config.stun_servers.push(std.sys.SocketAddr.parse(value)?),
+        "turn-udp" => config.turn_servers.push(account(std.sys.SocketAddr.parse(value)?, .Udp)),
+        "turn-tcp" => config.turn_servers.push(account(std.sys.SocketAddr.parse(value)?, .Tcp)),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+/// account names the test account on a TURN server.
+priv fn account(address: std.sys.SocketAddr, transport: ice.Transport) -> ice_net.TurnServer {
+    ice_net.TurnServer { address, transport, username: "user", password: "secret" }
+}
+
+/// run connects an agent and serves it until the input ends.
+priv fn run(ports: std.sync.Mutex<ice_net.Ports>, move config: ice_net.Config)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, blood_crypto.Native } fails { ice_net.Error } {
+    // The other side needs the credentials before anything else.
+    let agent = ice_net.connect(ports, move config)?
+    defer agent.close()
+    let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move lines)
+    say_credentials(agent.credentials())
+    scope {
+        // The reader closes the channel at the end of the input.
+        let reading = fork { read_lines(lines) }
+        while true {
+            match move lines.try_recv() {
+                .Ok(line) => { if (try obey(mut agent, line)) is .Err(error) { std.sys.Stdio.eprintln("refused \"$line\": $error") } }
+                .Err(.Closed) => break,
+                .Err(.Empty) => {
+                    if (try agent.recv(WAIT)) is .Ok(event) { report(agent, move event) }
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move reading)
+    }
+}
+
+/// read_lines passes on the lines of the standard input.
+priv fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    loop {
+        // One read may end in the middle of a line.
+        let .Ok(count) = try std.sys.Stdio.read_in(mut text) else { break }
+        if count == 0 { break }
+        while (text.view_of().find_index { byte => byte == 10 }) is .Some(end) {
+            if (try text.to_str_range(0, end)) is .Ok(line) { let _ = lines.try_send(line) }
+            text.consume(end + 1)
+        }
+    }
+    lines.close()
+}
+
+/// obey carries out one command.
+priv fn obey(mut agent: ice_net.Endpoint, line: str) needs { std.sys.Random, std.sys.Stdio } fails { ice_net.Error } {
+    let words = line.split(" ")
+    match words[0] {
+        "start" if words.len() == 4 => agent.start(words[1] == "controlling", ice.Credentials { ufrag: words[2].clone(), password: words[3].clone() })?,
+        "candidate" => { if (try ice.Candidate.parse(line["candidate ".len()..line.len()])) is .Ok(candidate) { agent.add_remote(candidate)? } }
+        "restart" => say_credentials(agent.restart()?),
+        _ => std.sys.Stdio.eprintln("unknown command: $line"),
+    }
+}
+
+/// report prints one event, or returns a datagram to its sender.
+priv fn report(agent: ice_net.Endpoint, move event: ice_net.Event) needs { std.sys.Stdio } {
+    match move event {
+        .Candidate(candidate) => say("candidate ${candidate.text()}"),
+        .GatheringDone => say("gathered"),
+        .State(state) => say("state $state"),
+        .Selected { local, remote } => say("selected ${local.kind}/${local.transport} ${remote.kind}/${remote.transport}"),
+        .Data(packet) => { if (try agent.send(move packet)).is_err() { say("closed") } }
+    }
+}
+
+/// say_credentials prints our credentials.
+priv fn say_credentials(credentials: ice.Credentials) needs { std.sys.Stdio } {
+    say("credentials ${credentials.ufrag} ${credentials.password}")
+}
+
+/// say prints one line at once.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))).is_err() { std.sys.Stdio.eprintln("nobody listens") }
+}

@@ -1,0 +1,234 @@
+namespace ice_net
+
+/// HOST is the address of the shared socket in these tests.
+priv const HOST: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x0a00_0001 }, port: 4000 }
+
+/// OUTSIDE is the address that a server sees.
+priv const OUTSIDE: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0xcb00_7101 }, port: 5000 }
+
+/// SERVER is the address of the STUN or TURN server.
+priv const SERVER: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0xc000_0201 }, port: 3478 }
+
+/// login returns valid credentials.
+priv fn login(ufrag: str) -> ice.Credentials {
+    ice.Credentials { ufrag: ufrag.clone(), password: "passwordpasswordpassword" }
+}
+
+/// new_test_session returns a session with one UDP socket.
+priv fn new_test_session(move config: Config) -> Session needs { blood_crypto.Native } fails { ice.Error } {
+    let seed: Vec<u8> = []
+    for n in 0..seed_bytes(config) { seed.push((n % 251).to_u8()) }
+    new_session(move config, [LocalSocket { link: .Udp { index: 0 }, address: HOST }], login("mine"), seed)?
+}
+
+/// Heard is what a session has asked for, sorted by kind.
+priv struct Heard {
+    /// sent lists the packets.
+    priv sent: Vec<(Link, std.sys.SocketAddr, Vec<u8>)>
+    /// events lists the reports to the user.
+    priv events: Vec<Event>
+    /// others counts the other actions.
+    priv others: Vec<Action>
+}
+
+/// hear takes the actions of a session.
+priv fn hear(mut s: Session) -> Heard {
+    let heard = Heard { sent: [], events: [], others: [] }
+    for action in move take_actions(mut s) {
+        match move action {
+            .Send { link, to, packet } => heard.sent.push((link, to, move packet)),
+            .Emit(event) => heard.events.push(move event),
+            other => heard.others.push(move other),
+        }
+    }
+    heard
+}
+
+/// kinds lists the types of the reported candidates.
+priv fn kinds(events: [Event]) -> Vec<ice.CandidateType> {
+    let found: Vec<ice.CandidateType> = []
+    for event in events {
+        if event is .Candidate(candidate) { found.push(candidate.kind) }
+    }
+    found
+}
+
+/// answer returns the success response to a Binding request.
+priv fn answer(request: [u8], mapped: std.sys.SocketAddr) -> Vec<u8> fails { stun.Error } {
+    let id = [0u8; 12]
+    let sent = stun.Message.decode(request)?.transaction_id()
+    for at in 0..12u64 { id[at] = sent[at] }
+    let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Success }, id)
+    message.add_xor_address(stun.ATTR_XOR_MAPPED_ADDRESS, mapped)?
+    message.into_vec()
+}
+
+test "links keep their identity as numbers" {
+    for link in [Link.Udp { index: 0 }, Link.Udp { index: 7 }, Link.Listener { index: 3 }, Link.Dialer, Link.Relay { index: 2 }, Link.Server { index: 2 }, Link.Mdns] {
+        assert link_of(link_number(link)) == link
+    }
+}
+
+test "the answer of a STUN server becomes a candidate" {
+    provide { blood_crypto.Native, TestHash } {
+        let s = new_test_session(Config { stun_servers: [SERVER] })?
+        step(mut s, .Gather, 0)
+        let begun = hear(mut s)
+        assert kinds(begun.events) == [ice.CandidateType.Host]
+        assert begun.sent.len() == 1 && begun.sent[0].0 == .Udp { index: 0 } && begun.sent[0].1 == SERVER
+        assert begun.others == [Action.Learn { remote: SERVER }]
+
+        // The gathering waits for the server, and a second request goes out in the meantime.
+        let wait = session_deadline(s) ?? 0
+        assert wait > 0
+        step(mut s, .Timer, wait)
+        assert hear(mut s).sent.len() == 1
+        step(mut s, .Packet { link: .Udp { index: 0 }, from: SERVER, packet: answer(begun.sent[0].2, OUTSIDE)? }, wait + 1)
+        let ended = hear(mut s)
+        assert kinds(ended.events) == [ice.CandidateType.ServerReflexive]
+        assert ended.events[ended.events.len() - 1] == .GatheringDone
+
+        // A restart offers both candidates again and needs no server for that.
+        step(mut s, .Restart { local: login("next") }, wait + 2)
+        let again = hear(mut s)
+        assert kinds(again.events) == [ice.CandidateType.Host, ice.CandidateType.ServerReflexive]
+        assert again.sent.is_empty() && again.others == [Action.Rename { ufrag: "next" }]
+        assert again.events[again.events.len() - 1] == .GatheringDone
+    }
+}
+
+test "the gathering ends without an answer" {
+    provide { blood_crypto.Native, TestHash } {
+        let account = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s = new_test_session(Config { stun_servers: [SERVER], turn_servers: [move account], relay_only: true })?
+        step(mut s, .Gather, 0)
+
+        // Only the relay counts here, and its server is silent.
+        let begun = hear(mut s)
+        assert begun.events.is_empty() && begun.sent.len() == 1 && begun.sent[0].0 == .Server { index: 0 }
+        let now: u64 = 0
+        let events: Vec<Event> = []
+        while events.is_empty() {
+            now = session_deadline(s) ?? break
+            step(mut s, .Timer, now)
+            events = hear(mut s).events
+        }
+        assert events == [Event.GatheringDone] && now > 0 && now < 60 * ice.SECOND
+        assert session_deadline(s) is .None
+
+        // A restart does not tell the shared sockets about the agent either.
+        step(mut s, .Restart { local: login("next") }, now)
+        assert hear(mut s).others.is_empty()
+    }
+}
+
+test "a name of the peer opens the multicast socket once and becomes an address" {
+    provide { blood_crypto.Native, TestHash } {
+        let s = new_test_session(Config {})?
+        step(mut s, .Gather, 0)
+        let _ = hear(mut s)
+        step(mut s, .Start { controlling: true, remote: login("peer") }, 0)
+        for port in [6000u16, 6001u16] {
+            step(mut s, .AddRemote { candidate: ice.Candidate.parse("candidate:1 1 udp 2130706431 peer.local $port typ host")? }, 0)
+        }
+        let asked = hear(mut s)
+        assert asked.others == [Action.OpenMdns]
+        assert asked.sent.len() == 1 && asked.sent[0].0 == .Mdns && asked.sent[0].1 == std.sys.SocketAddr.v4(mdns.GROUP, mdns.PORT)
+
+        // The address of the answer gets a check on each port.
+        let resolver = mdns.Resolver.new()
+        resolver.apply(.Register { name: "peer.local", ips: [SERVER.ip()] }, 0)
+        resolver.apply(.Packet { from: HOST, packet: asked.sent[0].2.clone() }, 0)
+        for effect in move resolver.take_effects() {
+            match move effect {
+                .Multicast(packet) | .Unicast { packet, .. } => step(mut s, .Packet { link: .Mdns, from: SERVER, packet: move packet }, 1),
+                .Resolved { .. } | .Unresolved(_) => {}
+            }
+        }
+        let checked = hear(mut s)
+        assert checked.sent.len() == 2 && checked.sent[0].1 == SERVER.with_port(6000) && checked.sent[1].1 == SERVER.with_port(6001)
+
+        // The repetition of the checks is due long before the resolver has anything to do.
+        assert session_deadline(s) == .Some(1 + ice.Config {}.check_interval)
+        step(mut s, .Timer, session_deadline(s) ?? 0)
+        assert hear(mut s).sent.len() == 2
+    }
+}
+
+test "a relayed answer schedules the nomination" {
+    provide { blood_crypto.Native, TestHash } {
+        // The relay may be nominated after 50 ms, and an unanswered check is repeated after 200 ms.
+        let account = TurnServer { address: SERVER, username: "alice", password: "secret" }
+        let s = new_test_session(Config { agent: ice.Config { relay_wait: 50 * MS }, turn_servers: [move account], relay_only: true })?
+        step(mut s, .Gather, 0)
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: grant(hear(mut s).sent[0].2)? }, 0)
+        step(mut s, .Start { controlling: true, remote: login("peer") }, 0)
+        step(mut s, .AddRemote { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, OUTSIDE) }, 0)
+
+        // The permission lets the first check out, and the channel takes the answers.
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: grant(hear(mut s).sent[0].2)? }, 0)
+        let check: Vec<u8> = []
+        for (_, _, packet) in hear(mut s).sent {
+            let message = stun.Message.decode(packet)?
+            if message.kind().class == .Indication {
+                check = message.get(stun.ATTR_DATA)?.to_vec()
+            } else {
+                step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: grant(packet)? }, 0)
+            }
+        }
+        assert session_deadline(s) == .Some(200 * MS)
+
+        // Plain data leaves the deadline alone, and the answer to the check moves it.
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: turn.encode_channel_data(turn.MIN_CHANNEL, [20, 1, 2]) }, MS)
+        assert session_deadline(s) == .Some(200 * MS)
+        let reply = stun.Message.decode(answer(check, OUTSIDE)?)?
+        reply.add_integrity(std.bytes.of_str(login("peer").password))?
+        step(mut s, .Packet { link: .Server { index: 0 }, from: SERVER, packet: turn.encode_channel_data(turn.MIN_CHANNEL, reply.bytes()) }, MS)
+        assert session_deadline(s) == .Some(50 * MS)
+    }
+}
+
+/// grant returns the success response of a TURN server without accounts, with the address 192.0.2.200:5000 for 200 seconds.
+priv fn grant(request: [u8]) -> Vec<u8> fails { stun.Error } {
+    // Requests other than Allocate ignore the address.
+    let asked = stun.Message.decode(request)?
+    let id = [0u8; 12]
+    for at in 0..12u64 { id[at] = asked.transaction_id()[at] }
+    let message = stun.Message.new(stun.MessageType { method: asked.kind().method, class: .Success }, id)
+    message.add_xor_address(stun.ATTR_XOR_RELAYED_ADDRESS, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 200]), 5000))?
+    message.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 200])?
+    message.into_vec()
+}
+
+test "a session without multicast ignores names" {
+    provide { blood_crypto.Native, TestHash } {
+        // A question on the local network would show our address there, so a hidden agent asks none.
+        for relay_only in [false, true] {
+            let s = new_test_session(Config { mdns: relay_only, relay_only })?
+            step(mut s, .AddRemote { candidate: ice.Candidate.parse("candidate:1 1 udp 2130706431 peer.local 6000 typ host")? }, 0)
+            let heard = hear(mut s)
+            assert heard.sent.is_empty() && heard.others.is_empty()
+        }
+    }
+}
+
+test "frames come out of a stream whole" {
+    // Two frames of a peer arrive in three pieces.
+    let stream = std.bytes.Bytes.new()
+    let peer = Link.Dialer
+    stream.push_bytes([0, 3, 1, 2])
+    assert next_frame(mut stream, peer)? == .None
+    stream.push_bytes([3, 0])
+    assert next_frame(mut stream, peer)? == .Some([1, 2, 3])
+    assert next_frame(mut stream, peer)? == .None
+    stream.push_bytes([1, 9])
+    assert next_frame(mut stream, peer)? == .Some([9])
+    assert stream.is_empty()
+
+    // A TURN server pads channel data to four bytes and sends no length of its own.
+    let server = Link.Server { index: 0 }
+    stream.push_bytes([0x40, 0, 0, 2, 7, 8, 0, 0, 0x40])
+    let frame = next_frame(mut stream, server)? ?? []
+    assert frame.len() == 8 && turn.channel_payload(frame)? == [7, 8]
+    assert stream.len() == 1
+}

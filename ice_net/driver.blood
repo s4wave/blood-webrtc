@@ -1,0 +1,265 @@
+/// Driver is the task of one agent: it feeds the session and carries out its actions.
+namespace ice_net
+
+/// MAX_MAIL is how much an agent may leave unread before packets are lost and commands wait.
+priv const MAX_MAIL: u64 = 1024
+
+/// MAX_EVENTS is how many events the user may leave unread before data is lost. Other events are never lost.
+priv const MAX_EVENTS: u64 = 1024
+
+/// Mail is what an agent receives.
+priv linear enum Mail {
+    /// Input is for the session.
+    Input { input: Input }
+    /// Connected gives a new TCP connection, which lives as long as the sink.
+    Connected { link: Link, remote: std.sys.SocketAddr, frames: std.sync.Sink<Vec<u8>> }
+    /// Lost reports that a connection has ended or was never made.
+    Lost { link: Link, remote: std.sys.SocketAddr }
+}
+
+/// Connection is an open TCP connection.
+priv linear struct Connection {
+    /// link names the listener, the dialer or the TURN server.
+    priv link: Link
+    /// remote is the address at the other end.
+    priv remote: std.sys.SocketAddr
+    /// frames takes the outgoing packets.
+    priv frames: std.sync.Sink<Vec<u8>>
+}
+
+/// Attempt is a connection that is being opened.
+@derive(Copy, Eq)
+priv struct Attempt {
+    /// link names the dialer or the TURN server.
+    priv link: Link
+    /// remote is the address to reach.
+    priv remote: std.sys.SocketAddr
+}
+
+/// Private is a UDP socket that belongs to one agent.
+priv linear struct Private {
+    /// link names the TURN server or multicast DNS.
+    priv link: Link
+    /// fd is the descriptor, shared with the task that reads it.
+    priv fd: std.sync.Shared<std.os.Fd>
+}
+
+/// Driver holds the ways out of one agent.
+priv linear struct Driver {
+    /// id names the agent.
+    priv id: u64
+    /// shared lists the UDP sockets that all agents use.
+    priv shared: Vec<std.sync.Shared<std.os.Fd>>
+    /// privates lists the agent's own sockets.
+    priv privates: Vec<Private>
+    /// connections lists the open TCP connections.
+    priv connections: Vec<Connection>
+    /// attempts lists the TCP connections that are being opened.
+    priv attempts: Vec<Attempt>
+    /// jobs starts the tasks of new connections.
+    priv jobs: std.sync.Sink<Job>
+}
+
+/// drive runs an agent until it is closed, its user is gone or the scope is cancelled.
+priv fn drive(ports: std.sync.Mutex<Ports>, id: u64, move session: Session, inbox: std.sync.Channel<Mail>, events: std.sync.Shared<std.sync.Channel<Event>>,
+    reports: std.sync.Sink<Event>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash } {
+    // Shared descriptors let the agent send without the lock of the ports.
+    let driver = Driver {
+        id, shared: ports.with { mut p => p.udp.map { socket => socket.fd.share() } }, privates: Vec.new_linear(), connections: Vec.new_linear(), attempts: [],
+        jobs: ports.with { mut p => p.jobs.share() },
+    }
+    let handoff: std.sync.Channel<Private> = std.sync.Channel.unbounded()
+    scope {
+        // The agent's own sockets have a reader each, which the end of this scope wakes.
+        let token = std.tasks.scope_token()
+        let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for index in 0..session.relays.len() {
+            let is_stream = session.relays[index].transport == .Tcp
+            if !is_stream && open_private(mut driver, handoff, .Server { index }, session.relays[index].server.family()) {
+                readers.push_linear(fork { read_private(handoff, inbox) })
+            }
+        }
+        step(mut session, .Gather, std.sys.Clock.now())
+
+        // One wait covers the mail and the earliest deadline of all state machines.
+        loop {
+            for action in move take_actions(mut session) {
+                if action is .OpenMdns {
+                    if open_private(mut driver, handoff, .Mdns, .V4) { readers.push_linear(fork { read_private(handoff, inbox) }) }
+                } else {
+                    carry_out(mut driver, ports, inbox, events, reports, move action)
+                }
+            }
+            if session.is_over { break }
+            match move next_mail(inbox, session_deadline(session)) {
+                .Ok(mail) => {
+                    if take_mail(mut driver, move mail) is .Some(input) { step(mut session, move input, std.sys.Clock.now()) }
+                }
+                .Err(.Timeout) => step(mut session, .Timer, std.sys.Clock.now()),
+                // The ports have stopped, and the servers and the user have to know.
+                .Err(.Closed) => step(mut session, .Close, std.sys.Clock.now()),
+            }
+        }
+        token.cancel()
+        readers.drain_with { move reader => std.tasks.Task.join_ok(move reader) }
+    }
+
+    // No packet can arrive for this agent any more.
+    ports.with { mut p => leave(mut p, id) }
+    handoff.close_drain { move socket => discard_private(move socket) }
+    discard_driver(move driver)
+}
+
+/// next_mail waits for mail until the deadline.
+priv fn next_mail(inbox: std.sync.Channel<Mail>, deadline: Option<u64>) -> Result<Mail, std.sync.RecvTimeoutError> needs { std.sys.Clock } {
+    // Nothing is due, so only mail can wake the agent.
+    let .Some(at) = deadline else {
+        return if (try inbox.recv()) is .Ok(mail) { .Ok(move mail) } else { .Err(.Closed) }
+    }
+    inbox.recv_timeout(at.saturating_sub(std.sys.Clock.now()))
+}
+
+/// take_mail keeps track of the connections and returns the input for the session, if there is one.
+priv fn take_mail(mut d: Driver, move mail: Mail) -> Option<Input> {
+    match move mail {
+        .Input(input) => .Some(move input),
+        .Connected { link, remote, frames } => {
+            // A connection that replaces another one is the live one.
+            d.attempts.retain { attempt => attempt != Attempt { link, remote } }
+            drop_connection(mut d, link, remote)
+            d.connections.push_linear(Connection { link, remote, frames: move frames })
+            .None
+        }
+        .Lost { link, remote } => {
+            d.attempts.retain { attempt => attempt != Attempt { link, remote } }
+            drop_connection(mut d, link, remote)
+            .None
+        }
+    }
+}
+
+/// carry_out does one action.
+priv fn carry_out(mut d: Driver, ports: std.sync.Mutex<Ports>, inbox: std.sync.Channel<Mail>, events: std.sync.Shared<std.sync.Channel<Event>>,
+    reports: std.sync.Sink<Event>, move action: Action) needs { std.sys.Net } {
+    match move action {
+        .Send { link, to, packet } => match link {
+            .Udp(index) => d.shared[index].with { fd => send_datagram(fd, to, packet) },
+            .Listener(_) => { if connection_to(d, link, to) is .Some(at) { let _ = d.connections[at].frames.try_send(move packet) } }
+            .Dialer | .Server(_) | .Mdns => {
+                if (d.privates.find_index { socket => socket.link == link }) is .Some(at) {
+                    d.privates[at].fd.with { fd => send_datagram(fd, to, packet) }
+                } else if connection_to(d, link, to) is .Some(at) {
+                    let _ = d.connections[at].frames.try_send(move packet)
+                } else if link != .Mdns && !d.attempts.contains(Attempt { link, remote: to }) {
+                    d.attempts.push(Attempt { link, remote: to })
+                    pass_job(d.jobs, .Dial { link, to, first: move packet, inbox: inbox.sink() })
+                }
+            }
+            .Relay(_) => {}
+        }
+        .Learn(remote) => ports.with { mut p => p.router.learn(remote, d.id) },
+        .Rename(ufrag) => ports.with { mut p => rename(mut p, d.id, ufrag) },
+        .Emit(event) => {
+            // Only the peer decides how much data arrives, so only data has a limit.
+            let is_full = event is .Data(_) && events.with { queue => queue.len() >= MAX_EVENTS }
+            if !is_full { let _ = reports.try_send(move event) }
+        }
+        .OpenMdns => {}
+    }
+}
+
+/// send_datagram sends one packet. The network may lose it, so a failure means the same.
+priv fn send_datagram(fd: std.os.Fd, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net } {
+    if (try std.sys.Net.send_to(fd, to, packet)).is_err() { return }
+}
+
+/// connection_to returns the index of an open connection.
+priv fn connection_to(d: Driver, link: Link, remote: std.sys.SocketAddr) -> Option<u64> {
+    d.connections.find_index { entry => entry.link == link && entry.remote == remote }
+}
+
+/// drop_connection ends a connection by releasing its queue.
+priv fn drop_connection(mut d: Driver, link: Link, remote: std.sys.SocketAddr) {
+    let at = connection_to(d, link, remote) ?? return
+    if (try d.connections.swap_remove(at)) is .Ok(entry) { discard_connection(move entry) }
+}
+
+/// open_private opens a UDP socket of the agent's own and hands it to a reader. It reports whether that worked.
+priv fn open_private(mut d: Driver, handoff: std.sync.Channel<Private>, link: Link, family: std.sys.IpFamily) -> bool needs { std.sys.Net } {
+    // The kernel picks the interface and the port.
+    let address = if family == .V6 { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+    let .Ok(raw) = try std.sys.bind_udp(address) else { return false }
+    let fd = std.sync.Shared.new(move raw)
+    match move handoff.try_send(Private { link, fd: fd.share() }) {
+        .Ok(_) => {}
+        .Err(.Full(item)) => discard_private(move item),
+        .Err(.Closed(item)) => discard_private(move item),
+    }
+    d.privates.push_linear(Private { link, fd: move fd })
+    true
+}
+
+/// read_private passes every datagram of an agent's own socket to it.
+priv fn read_private(handoff: std.sync.Channel<Private>, inbox: std.sync.Channel<Mail>) needs { std.sys.Net, std.tasks.Tasks } {
+    // The driver has queued the socket before it started this task.
+    let .Ok(socket) = move handoff.try_recv() else { return }
+    let buffer = std.bytes.Bytes.with_capacity(MAX_DATAGRAM)
+    let sink = inbox.sink()
+    loop {
+        buffer.clear()
+        let received = socket.fd.with { fd => try std.sys.Net.recv_from(fd, mut buffer, MAX_DATAGRAM) }
+        if received is .Ok(info) {
+            offer_mail(sink, .Input { input: .Packet { link: socket.link, from: info.addr, packet: buffer.view_of().to_vec() } })
+        } else if !pause() { break }
+    }
+    sink.release()
+    discard_private(move socket)
+}
+
+/// offer_mail delivers mail, or loses it when the inbox is full or closed.
+priv fn offer_mail(inbox: std.sync.Sink<Mail>, move mail: Mail) {
+    match move inbox.try_send(move mail) {
+        .Ok(_) => {}
+        .Err(.Full(item)) => discard_mail(move item),
+        .Err(.Closed(item)) => discard_mail(move item),
+    }
+}
+
+/// send_mail delivers mail and waits while the inbox is full, which slows a TCP peer down instead of losing its frames.
+priv fn send_mail(inbox: std.sync.Sink<Mail>, move mail: Mail) {
+    match move inbox.send(move mail) {
+        .Ok(_) => {}
+        .Err(.Full(item)) => discard_mail(move item),
+        .Err(.Closed(item)) => discard_mail(move item),
+    }
+}
+
+/// discard_mail releases what mail owns.
+priv fn discard_mail(move mail: Mail) {
+    match move mail {
+        .Connected { frames, .. } => frames.release(),
+        .Input(_) | .Lost { .. } => {}
+    }
+}
+
+/// discard_connection ends a connection.
+priv fn discard_connection(move entry: Connection) {
+    let Connection { link: _, remote: _, frames } = move entry
+    frames.release()
+}
+
+/// discard_private gives up one use of an agent's own socket.
+priv fn discard_private(move socket: Private) needs { std.sys.Net } {
+    let Private { link: _, fd } = move socket
+    release_fd(move fd)
+}
+
+/// discard_driver ends the connections and gives up the sockets.
+priv fn discard_driver(move d: Driver) needs { std.sys.Net } {
+    // Each connection ends with its queue.
+    let Driver { id: _, shared, privates, connections, attempts: _, jobs } = move d
+    jobs.release()
+    shared.drain_with { move fd => release_fd(move fd) }
+    privates.drain_with { move socket => discard_private(move socket) }
+    connections.drain_with { move entry => discard_connection(move entry) }
+}

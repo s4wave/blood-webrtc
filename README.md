@@ -63,6 +63,10 @@ depend on one protocol package, such as `stun`, set `name: "stun"` and add
 `path: "stun"` to its source. Provide `blood_crypto.Native` once at your
 program's entrypoint.
 
+A program that uses `ice_net` also provides `ice_net.Native`, and a
+`turn.PasswordHash` layer that computes MD5 for TURN accounts, because
+`blood_crypto` has no MD5. `interop/ice/peer.blood` shows a complete program.
+
 ## Running from source
 
 To check, lint, and test the workspace:
@@ -78,6 +82,13 @@ blood lint
 blood test
 ```
 
+`interop/ice` tests the ICE agent against [Pion ICE](https://github.com/pion/ice)
+and the TURN server of Pion. It needs Go:
+
+```bash
+cd interop/ice && go test .
+```
+
 ## Architecture
 
 `blood-webrtc` separates pure protocol state machines (`caps: []`) from
@@ -88,6 +99,8 @@ composable, and sandboxed:
 - `stun/` — STUN wire protocol, attributes, `MESSAGE-INTEGRITY`, and `FINGERPRINT`
 - `turn/` — TURN relay client, allocations, permissions, and channel bindings
 - `ice/` — ICE agent, candidate gathering, connectivity checks, nomination, and trickle ICE
+- `mdns/` — Multicast DNS queries and answers for the `.local` names of ICE candidates
+- `ice_net/` — UDP and TCP sockets that many ICE agents share, with TURN and mDNS
 - `dtls/` — DTLS 1.2 transport adapter (`use_srtp` and keying material export via `blood-crypto`)
 - `srtp/` — SRTP and SRTCP encryption, decryption, and replay protection
 - `sctp/` — SCTP association state machine, streams, congestion control, and PR-SCTP

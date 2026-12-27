@@ -1,0 +1,314 @@
+namespace ice_net
+
+/// TestHash computes the key of a TURN account.
+priv layer TestHash: turn.PasswordHash {
+    fn md5(text: [u8]) -> Vec<u8> { std.crypto.md5(text)[0..16].to_vec() }
+}
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// Side is one agent of a test with everything that it has reported.
+priv linear struct Side {
+    /// endpoint is the agent.
+    priv endpoint: Endpoint
+    /// candidates lists its candidates of this session.
+    priv candidates: Vec<ice.Candidate>
+    /// states lists its states.
+    priv states: Vec<ice.State>
+    /// selected lists the transports of the pairs that it chose.
+    priv selected: Vec<ice.Transport>
+    /// data lists what arrived.
+    priv data: Vec<Vec<u8>>
+    /// gathered counts the finished gatherings.
+    priv gathered: u64
+}
+
+/// side starts an agent on some ports.
+priv fn side(ports: std.sync.Mutex<Ports>, move config: Config) -> Side needs { std.sys.Net, std.sys.Random, blood_crypto.Native } fails { Error } {
+    Side { endpoint: connect(ports, move config)?, candidates: [], states: [], selected: [], data: [], gathered: 0 }
+}
+
+/// leave_side closes the agent of a test.
+priv fn leave_side(move s: Side) {
+    let Side { endpoint, candidates: _, states: _, selected: _, data: _, gathered: _ } = move s
+    endpoint.close()
+}
+
+/// introduce gives each agent the credentials of the other one.
+priv fn introduce(a: Side, b: Side) fails { Error } {
+    a.endpoint.start(true, b.endpoint.credentials())?
+    b.endpoint.start(false, a.endpoint.credentials())?
+}
+
+/// listen notes the events of one agent and passes its candidates to the other one.
+priv fn listen(mut s: Side, other: Side) fails { Error } {
+    // Take what is there, and then let the other side have its turn.
+    let wait = MS
+    while (try s.endpoint.recv(wait)) is .Ok(event) {
+        wait = 0
+        match move event {
+            .Candidate(candidate) => {
+                other.endpoint.add_remote(candidate.clone())?
+                s.candidates.push(move candidate)
+            }
+            .GatheringDone => s.gathered += 1,
+            .State(state) => s.states.push(state),
+            .Selected { local, .. } => s.selected.push(local.transport),
+            .Data(packet) => s.data.push(move packet),
+        }
+    }
+}
+
+/// until runs both agents until a condition holds, for at most some seconds.
+priv fn until(mut a: Side, mut b: Side, seconds: u64, condition: |Side, Side| -> bool) -> bool needs { std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + seconds * 1000 * MS
+    while !condition(a, b) {
+        if std.sys.Clock.now() > end { return false }
+        listen(mut a, b)?
+        listen(mut b, a)?
+    }
+    true
+}
+
+/// is_connected reports whether the last state of an agent is Connected.
+priv fn is_connected(s: Side) -> bool {
+    !s.states.is_empty() && !s.selected.is_empty() && s.states[s.states.len() - 1] == .Connected
+}
+
+/// both_connect waits until both agents have a path.
+priv fn both_connect(mut a: Side, mut b: Side) -> bool needs { std.sys.Clock } fails { Error } {
+    until(mut a, mut b, 10) { x, y => is_connected(x) && is_connected(y) }?
+}
+
+/// exchange sends numbered datagrams in both directions and reports whether all of them arrive.
+priv fn exchange(mut a: Side, mut b: Side, first: u8, count: u8) -> bool needs { std.sys.Clock } fails { Error } {
+    a.data.clear()
+    b.data.clear()
+    for n in first..first + count {
+        a.endpoint.send([n, 1])?
+        b.endpoint.send([n, 2])?
+    }
+    let is_complete = until(mut a, mut b, 5) { x, y => x.data.len() >= count.to_u64() && y.data.len() >= count.to_u64() }?
+    is_complete && a.data[0] == [first, 2] && b.data[0] == [first, 1]
+}
+
+/// udp_ports opens one UDP socket on the loopback.
+priv fn udp_ports() -> std.sync.Mutex<Ports> needs { std.sys.Net } fails { std.sys.IoError } {
+    open(PortsConfig { udp: [std.sys.SocketAddr.localhost(0)] })?
+}
+
+/// tcp_ports opens one TCP listener on the loopback.
+priv fn tcp_ports() -> std.sync.Mutex<Ports> needs { std.sys.Net } fails { std.sys.IoError } {
+    open(PortsConfig { tcp: [std.sys.SocketAddr.localhost(0)] })?
+}
+
+test "two agents connect over UDP, exchange datagrams and survive a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, blood_crypto.Native, TestHash } {
+        let left = udp_ports()?
+        defer close(move left)
+        let right = udp_ports()?
+        defer close(move right)
+        assert serve_both(left, right, .Udp)
+    }
+}
+
+test "two agents connect over TCP, exchange datagrams and survive a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, blood_crypto.Native, TestHash } {
+        let left = tcp_ports()?
+        defer close(move left)
+        let right = tcp_ports()?
+        defer close(move right)
+        assert serve_both(left, right, .Tcp)
+    }
+}
+
+/// serve_both runs two sets of ports around a conversation.
+priv fn serve_both(left: std.sync.Mutex<Ports>, right: std.sync.Mutex<Ports>, transport: ice.Transport) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash } {
+    scope {
+        let serving_left = fork { serve(left) }
+        let serving_right = fork { serve(right) }
+        let ok = (try talk_and_restart(left, right, transport)) == .Ok(true)
+        stop(left)
+        stop(right)
+        std.tasks.Task.join_ok(move serving_left)
+        std.tasks.Task.join_ok(move serving_right)
+        ok
+    }
+}
+
+/// talk_and_restart connects two agents, exchanges data, restarts them and exchanges data again.
+priv fn talk_and_restart(left: std.sync.Mutex<Ports>, right: std.sync.Mutex<Ports>, transport: ice.Transport) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { Error } {
+    let a = side(left, Config {})?
+    defer leave_side(move a)
+    let b = side(right, Config {})?
+    defer leave_side(move b)
+    introduce(a, b)?
+    if !both_connect(mut a, mut b)? { return false }
+    if a.selected[a.selected.len() - 1] != transport || a.gathered != 1 || !exchange(mut a, mut b, 0, 50)? { return false }
+
+    // The old path carries data while the new session has no peer yet.
+    let first = a.endpoint.credentials()
+    let renewed_a = a.endpoint.restart()?
+    let renewed_b = b.endpoint.restart()?
+    if renewed_a == first || !exchange(mut a, mut b, 60, 10)? { return false }
+    a.selected.clear()
+    b.selected.clear()
+    a.endpoint.start(true, move renewed_b)?
+    b.endpoint.start(false, move renewed_a)?
+    if !both_connect(mut a, mut b)? { return false }
+    exchange(mut a, mut b, 100, 50)?
+}
+
+test "one UDP socket and one TCP listener serve many agents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, blood_crypto.Native, TestHash } {
+        let server = open(PortsConfig { udp: [std.sys.SocketAddr.localhost(0)], tcp: [std.sys.SocketAddr.localhost(0)] })?
+        defer close(move server)
+        let results = scope {
+            let serving = fork { serve(server) }
+
+            // Strangers send nonsense or nothing, and the silent one stays until the end.
+            let listener = tcp_addresses(server)[0]
+            let is_rude = send_nonsense(listener)
+            let silent = try std.sys.Net.connect(listener, .None)
+            let results = std.tasks.par_map([0u8, 1u8, 2u8, 3u8, 4u8, 5u8]) { n => visit(server, n) }
+            stop(server)
+            std.tasks.Task.join_ok(move serving)
+            if move silent is .Ok(fd) { std.sys.Net.close_quiet(move fd) } else { results.push(false) }
+            if !is_rude { results.push(false) }
+            results
+        }
+        assert results == [true, true, true, true, true, true]
+        assert server.with { mut p => p.members.len_linear() == 0 && p.strangers == 0 }
+    }
+}
+
+test "ports refuse an address that stands for every interface" {
+    provide { std.sys.Host } {
+        for address in [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0)] {
+            // Peers could not reach a candidate with such an address.
+            let result = try open(PortsConfig { udp: [std.sys.SocketAddr.localhost(0), address] })
+            assert result.is_err()
+            if move result is .Ok(ports) { close(move ports) }
+        }
+    }
+}
+
+test "shared sockets do not know an agent that hides its addresses" {
+    provide { std.sys.Host, blood_crypto.Native } {
+        let ports = udp_ports()?
+        defer close(move ports)
+        for relay_only in [false, true] {
+            let endpoint = connect(ports, Config { relay_only })?
+            defer endpoint.close()
+            let check = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [0u8; 12])
+            check.add_text(stun.ATTR_USERNAME, "${endpoint.credentials().ufrag}:peer")?
+
+            // Even an error in reply would tell the peer whose address it has found.
+            let found = ports.with { mut p => p.router.receivers(std.sys.SocketAddr.localhost(9), check.bytes()).len() }
+            assert found == (if relay_only { 0 } else { 1 })
+        }
+    }
+}
+
+test "stopping the ports releases a relayed address and tells the user" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, blood_crypto.Native, TestHash } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let ports = open(PortsConfig {})?
+        defer close(move ports)
+        let endpoint = connect(ports, Config { turn_servers: [TurnServer { address, username: "alice", password: "secret" }], relay_only: true })?
+        defer endpoint.close()
+        let candidate = scope {
+            let serving = fork { serve(ports) }
+            let is_allocated = grant_allocation(server).is_some()
+            let first: Option<Event> = if is_allocated { (try endpoint.recv(5000 * MS)).ok() } else { .None }
+            stop(ports)
+            std.tasks.Task.join_ok(move serving)
+            first
+        }
+
+        // The candidate names the relay and neither our address nor the one that the server saw.
+        let .Some(.Candidate(relay)) = candidate else { assert false; return }
+        assert relay.text().ends_with(" 192.0.2.200 5000 typ relay raddr 0.0.0.0 rport 9")
+
+        // The last request asks for a lifetime of zero, and the last event is the end.
+        std.sys.Net.set_nonblocking(server, true)?
+        let buffer = std.bytes.Bytes.with_capacity(MAX_DATAGRAM)
+        let _ = std.sys.Net.recv_from(server, mut buffer, MAX_DATAGRAM)?
+        let release = stun.Message.decode(buffer.view_of())?
+        assert release.kind().method == stun.METHOD_REFRESH && release.get(stun.ATTR_LIFETIME)?.to_vec() == [0, 0, 0, 0]
+        let last: Option<Event> = .None
+        while (try endpoint.recv(0)) is .Ok(event) { last = .Some(move event) }
+        assert last == .Some(Event.State { state: .Closed })
+    }
+}
+
+/// grant_allocation answers one Allocate request with the address 192.0.2.200:5000 for 200 seconds.
+priv fn grant_allocation(server: std.os.Fd) -> Option<()> needs { std.sys.Net } {
+    // A server without accounts signs nothing.
+    let buffer = std.bytes.Bytes.with_capacity(MAX_DATAGRAM)
+    let info = (try std.sys.Net.recv_from(server, mut buffer, MAX_DATAGRAM)).ok()?
+    let request = (try stun.Message.decode(buffer.view_of())).ok()?
+    let id = [0u8; 12]
+    for at in 0..12u64 { id[at] = request.transaction_id()[at] }
+    let reply = stun.Message.new(stun.MessageType { method: stun.METHOD_ALLOCATE, class: .Success }, id)
+    let relayed = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 200]), 5000)
+    (try reply.add_xor_address(stun.ATTR_XOR_RELAYED_ADDRESS, relayed)).ok()?
+    (try reply.add_xor_address(stun.ATTR_XOR_MAPPED_ADDRESS, info.addr)).ok()?
+    (try reply.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 200])).ok()?
+    (try std.sys.Net.send_to(server, info.addr, reply.bytes())).ok()?
+    .Some(())
+}
+
+/// send_nonsense opens a connection, sends a frame that is no check and reports whether the listener closes it.
+priv fn send_nonsense(listener: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.connect(listener, .None) else { return false }
+    let is_sent = (try std.sys.Net.send(fd, [0, 3, 1, 2, 3])).is_ok()
+    let rest = std.bytes.Bytes.new()
+    let is_closed = (try std.sys.Net.recv_upto(fd, mut rest, 16)) == .Ok(0)
+    std.sys.Net.close_quiet(move fd)
+    is_sent && is_closed
+}
+
+/// visit connects a client with ports of its own to a new agent on the shared ports. Every second client speaks TCP.
+priv fn visit(server: std.sync.Mutex<Ports>, n: u8) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash } {
+    let .Ok(own) = move (if n % 2 == 0 { try udp_ports() } else { try tcp_ports() }) else { return false }
+    let ok = scope {
+        let serving = fork { serve(own) }
+        let ok = (try talk(server, own, n)) == .Ok(true)
+        stop(own)
+        std.tasks.Task.join_ok(move serving)
+        ok
+    }
+    close(move own)
+    ok
+}
+
+/// talk connects two agents, exchanges data and waits until the first one has left its ports.
+priv fn talk(left: std.sync.Mutex<Ports>, right: std.sync.Mutex<Ports>, n: u8) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { Error } {
+    let a = side(left, Config {})?
+    defer leave_side(move a)
+    let b = side(right, Config {})?
+    defer leave_side(move b)
+    introduce(a, b)?
+    if !both_connect(mut a, mut b)? { return false }
+    let is_complete = exchange(mut a, mut b, n * 20, 20)?
+
+    // The end of the session is the last state.
+    command(a.endpoint, .Close)?
+    let end = std.sys.Clock.now() + 5000 * MS
+    while std.sys.Clock.now() < end {
+        match move (try a.endpoint.recv(100 * MS)) {
+            .Ok(.State(state)) => { if state == .Closed { return is_complete } }
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    false
+}

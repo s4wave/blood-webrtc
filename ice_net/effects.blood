@@ -1,0 +1,126 @@
+/// Effects carries what one state machine wants to the next one, or to the driver.
+namespace ice_net
+
+/// flush moves effects until no state machine has any, and reports whether more than plain data moved.
+priv fn flush(mut s: Session, now: u64) -> bool needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    let has_news = false
+    loop {
+        // An effect can cause effects elsewhere, as when a relay passes a check to the agent.
+        let has_moved = false
+        for effect in move s.agent.take_effects() {
+            has_moved = true
+            if !(effect is .Transmit { .. } || effect is .Data { .. }) { has_news = true }
+            if carry_agent_effect(mut s, move effect, now) { has_news = true }
+        }
+        for effect in move s.gatherer.take_effects() {
+            has_moved = true
+            carry_gather_effect(mut s, move effect, now)?
+        }
+        for effect in move s.resolver.take_effects() {
+            has_moved = true
+            carry_mdns_effect(mut s, move effect, now)?
+        }
+        for index in 0..s.relays.len() {
+            for effect in move s.relays[index].client.take_effects() {
+                has_moved = true
+                if carry_relay_effect(mut s, index, move effect, now)? { has_news = true }
+            }
+        }
+        if !has_moved { break }
+    }
+
+    // The gathering ends when every server has answered or failed.
+    if s.is_gathering && s.gatherer.is_done() && (s.relays.all { relay => relay.is_settled }) {
+        s.is_gathering = false
+        s.actions.push(.Emit { event: .GatheringDone })
+    }
+    has_news
+}
+
+/// carry_agent_effect passes on one effect of the agent and reports whether it went to a state machine with a deadline.
+priv fn carry_agent_effect(mut s: Session, move effect: ice.Effect, now: u64) -> bool needs { blood_crypto.Native, turn.PasswordHash } {
+    match move effect {
+        .Transmit { link, to, packet } => match link_of(link) {
+            .Relay(index) => {
+                s.relays[index].client.apply(.Send { peer: to, data: move packet }, now)
+                return true
+            }
+            other => transmit(mut s, other, to, move packet),
+        }
+        .Data(packet) => s.actions.push(.Emit { event: .Data { packet: move packet } }),
+        .Gathered(candidate) => s.actions.push(.Emit { event: .Candidate { candidate: move candidate } }),
+        .Resolve(name) => {
+            // The peer decides whether we need the socket at all.
+            if !s.uses_mdns { return false }
+            if !s.is_mdns_open { s.actions.push(.OpenMdns) }
+            s.is_mdns_open = true
+            s.resolver.apply(.Query { name: move name }, now)
+        }
+        .Changed(state) => s.actions.push(.Emit { event: .State { state } }),
+        .Selected { local, remote } => s.actions.push(.Emit { event: .Selected { local: move local, remote: move remote } }),
+    }
+    false
+}
+
+/// carry_gather_effect passes on one effect of the gatherer.
+priv fn carry_gather_effect(mut s: Session, move effect: ice.GatherEffect, now: u64) needs { blood_crypto.Native } fails { ice.Error } {
+    match move effect {
+        .Transmit { link, to, packet } => transmit(mut s, link_of(link), to, move packet),
+        .Mapped { link, address } => {
+            // Without a translator in between, the server sees the host address.
+            let base = s.sockets.find { socket => link_number(socket.link) == link } ?? return
+            if base.address == address { return }
+            let candidate = ice.Candidate.from_socket(.ServerReflexive, .Udp, .None, address)
+            candidate.related = .Some(ice.Related { address: base.address.ip().text(), port: base.address.port() })
+            offer(mut s, move candidate, base.link, now)?
+        }
+    }
+}
+
+/// carry_mdns_effect passes on one effect of the resolver.
+priv fn carry_mdns_effect(mut s: Session, move effect: mdns.Effect, now: u64) needs { blood_crypto.Native } fails { ice.Error } {
+    match move effect {
+        .Multicast(packet) => s.actions.push(.Send { link: .Mdns, to: std.sys.SocketAddr.v4(mdns.GROUP, mdns.PORT), packet: move packet }),
+        .Unicast { to, packet } => s.actions.push(.Send { link: .Mdns, to, packet: move packet }),
+        .Resolved { name, ip } => s.agent.apply(.Resolved { name: move name, ip }, now)?,
+        .Unresolved(_) => {}
+    }
+}
+
+/// carry_relay_effect passes on one effect of a TURN client and reports whether it was more than plain data.
+priv fn carry_relay_effect(mut s: Session, index: u64, move effect: turn.Effect, now: u64) -> bool needs { blood_crypto.Native } fails { ice.Error } {
+    match move effect {
+        .Transmit(packet) => s.actions.push(.Send { link: .Server { index }, to: s.relays[index].server, packet: move packet }),
+        .Allocated { relayed, mapped } => {
+            let candidate = ice.Candidate.from_socket(.Relay, .Udp, .None, relayed)
+            candidate.related = if s.is_hidden { .Some(hidden_address(relayed)) } else {
+                mapped.map { move address => ice.Related { address: address.ip().text(), port: address.port() } }
+            }
+            s.relays[index].is_settled = true
+            offer(mut s, move candidate, .Relay { index }, now)?
+        }
+        .Data { peer, data } => {
+            let is_news = stun.is_message(data)
+            s.agent.apply(.Packet { link: link_number(.Relay { index }), from: peer, packet: move data }, now)?
+            return is_news
+        }
+        .PeerRefused { .. } => {}
+        .Closed(_) => {
+            // The candidate is gone with its allocation, so a restart must not offer it.
+            s.relays[index].is_settled = true
+            s.offers.retain { entry => entry.link != Link.Relay { index } }
+        }
+    }
+    true
+}
+
+/// hidden_address returns what RFC 8839 section 5.1 puts in the place of a related address that must stay private.
+priv fn hidden_address(relayed: std.sys.SocketAddr) -> ice.Related {
+    ice.Related { address: if relayed.is_v6() { "::" } else { "0.0.0.0" }, port: 9 }
+}
+
+/// transmit sends a packet from a socket, after the shared UDP sockets know where the answers go.
+priv fn transmit(mut s: Session, link: Link, to: std.sys.SocketAddr, move packet: Vec<u8>) {
+    if link is .Udp(_) && s.learned.insert(to) { s.actions.push(.Learn { remote: to }) }
+    s.actions.push(.Send { link, to, packet: move packet })
+}

@@ -1,0 +1,326 @@
+/// Session joins the state machines of one agent: ICE, the requests to STUN servers, the TURN clients and the name resolver.
+///
+/// It opens no socket and reads no clock. The driver feeds it inputs and carries out its actions, in order.
+namespace ice_net
+
+/// SEED_BYTES is the size of the random seed of each state machine.
+priv const SEED_BYTES: u64 = 32
+
+/// Link names the socket or relay that a packet uses.
+@derive(Copy, Eq, Show)
+priv enum Link {
+    /// Udp is a UDP socket that all agents share.
+    Udp { index: u64 }
+    /// Listener is a TCP listener that all agents share.
+    Listener { index: u64 }
+    /// Dialer opens TCP connections to the peer.
+    Dialer
+    /// Relay is the relayed address on a TURN server.
+    Relay { index: u64 }
+    /// Server is the agent's own socket to a TURN server.
+    Server { index: u64 }
+    /// Mdns is the agent's own socket for multicast DNS.
+    Mdns
+}
+
+/// LINK_SHIFT separates the kind of a link from its index in the number that ice uses.
+priv const LINK_SHIFT: u64 = 32
+
+/// link_number returns the number that stands for a link in ice.
+priv fn link_number(link: Link) -> u64 {
+    match link {
+        .Udp(index) => index,
+        .Listener(index) => 1 << LINK_SHIFT | index,
+        .Dialer => 2 << LINK_SHIFT,
+        .Relay(index) => 3 << LINK_SHIFT | index,
+        .Server(index) => 4 << LINK_SHIFT | index,
+        .Mdns => 5 << LINK_SHIFT,
+    }
+}
+
+/// link_of returns the link for a number that ice gives back.
+priv fn link_of(number: u64) -> Link {
+    let index = number & 0xffff_ffff
+    match number >> LINK_SHIFT {
+        0 => .Udp { index },
+        1 => .Listener { index },
+        2 => .Dialer,
+        3 => .Relay { index },
+        4 => .Server { index },
+        _ => .Mdns,
+    }
+}
+
+/// Input is what happens to a session.
+priv enum Input {
+    /// Gather offers our addresses and asks the servers, once.
+    Gather
+    /// AddRemote offers an address of the peer.
+    AddRemote { candidate: ice.Candidate }
+    /// Start gives the role and the peer's credentials.
+    Start { controlling: bool, remote: ice.Credentials }
+    /// Restart begins a new ICE session with new credentials.
+    Restart { local: ice.Credentials }
+    /// Send passes a datagram to the peer.
+    Send { data: Vec<u8> }
+    /// Packet is a datagram or a frame that arrived.
+    Packet { link: Link, from: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Timer reports that the deadline passed.
+    Timer
+    /// Close ends the session.
+    Close
+}
+
+/// Action is what the driver has to do.
+@derive(Eq, Show)
+priv enum Action {
+    /// Send sends a packet from a link, which is never a relay.
+    Send { link: Link, to: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Learn makes the shared sockets route packets from an address to this session.
+    Learn { remote: std.sys.SocketAddr }
+    /// Rename makes the shared sockets route checks for a new username fragment to this session.
+    Rename { ufrag: str }
+    /// OpenMdns opens the socket for multicast DNS.
+    OpenMdns
+    /// Emit reports an event to the user.
+    Emit { event: Event }
+}
+
+/// LocalSocket is a shared socket that a session may use.
+@derive(Copy)
+priv struct LocalSocket {
+    /// link names the socket, which is Udp or Listener.
+    priv link: Link
+    /// address is where it receives.
+    priv address: std.sys.SocketAddr
+}
+
+/// Offer is a local candidate that a restart offers again.
+priv struct Offer {
+    /// candidate is the candidate.
+    priv candidate: ice.Candidate
+    /// link sends from it.
+    priv link: Link
+}
+
+/// Relay is the client of one TURN server.
+priv struct Relay {
+    /// client is the state machine.
+    priv client: turn.Client
+    /// server is the address of the server.
+    priv server: std.sys.SocketAddr
+    /// transport is how we reach it.
+    priv transport: ice.Transport
+    /// is_settled reports whether the server has given an address or will not.
+    priv is_settled: bool
+}
+
+/// Session holds the state machines of one agent.
+priv struct Session {
+    /// agent finds the path to the peer.
+    priv agent: ice.Agent
+    /// gatherer asks the STUN servers.
+    priv gatherer: ice.Gatherer
+    /// relays lists the TURN clients in the order of the configuration.
+    priv relays: Vec<Relay>
+    /// resolver finds the addresses of .local names.
+    priv resolver: mdns.Resolver
+    /// is_hidden keeps every address of our own from the peer.
+    priv is_hidden: bool
+    /// uses_mdns allows questions to the local network.
+    priv uses_mdns: bool
+    /// is_mdns_open reports whether the driver has been asked for the socket.
+    priv is_mdns_open: bool
+    /// uses_active_tcp allows us to open TCP connections to the peer.
+    priv uses_active_tcp: bool
+    /// sockets lists the shared sockets, and none for an agent that offers only relayed addresses.
+    priv sockets: Vec<LocalSocket>
+    /// stun_servers lists the servers to ask.
+    priv stun_servers: Vec<std.sys.SocketAddr>
+    /// offers lists every local candidate so far.
+    priv offers: Vec<Offer>
+    /// learned lists the remote addresses that the shared sockets know.
+    priv learned: Set<std.sys.SocketAddr>
+    /// is_gathering reports whether the user still waits for the end of the gathering.
+    priv is_gathering: bool
+    /// deadline is the cached time of the next Timer input, never later than the real one.
+    priv deadline: u64
+    /// is_over reports that the session has ended and ignores every input.
+    priv is_over: bool
+    /// actions queues the work for the driver.
+    priv actions: Vec<Action>
+}
+
+/// new_session returns a session that has not begun, where each state machine takes one part of the seed.
+priv fn new_session(move config: Config, move sockets: Vec<LocalSocket>, credentials: ice.Credentials, seed: [u8]) -> Session
+    needs { blood_crypto.Native } fails { ice.Error } requires seed.len() == seed_bytes(config) {
+    // The agent and the gatherer always exist.
+    let Config { agent: timing, stun_servers, turn_servers, relay_only, mdns: uses_mdns, active_tcp: uses_active_tcp } = move config
+    let agent = ice.Agent.new(move timing, credentials.clone(), seed[0..SEED_BYTES].to_vec())?
+    let gatherer = ice.Gatherer.new(seed[SEED_BYTES..2 * SEED_BYTES].to_vec())
+
+    // Each TURN server has a client of its own.
+    let relays: Vec<Relay> = []
+    let at = 2 * SEED_BYTES
+    for server in move turn_servers {
+        let account = turn.Config { username: server.username.clone(), password: server.password.clone(), ipv6: server.ipv6 }
+        let client = turn.Client.new(move account, seed[at..at + SEED_BYTES].to_vec())
+        relays.push(Relay { client: move client, server: server.address, transport: server.transport, is_settled: false })
+        at += SEED_BYTES
+    }
+    Session {
+        agent: move agent, gatherer: move gatherer, relays: move relays, resolver: mdns.Resolver.new(), is_hidden: relay_only,
+        uses_mdns: uses_mdns && !relay_only, is_mdns_open: false, uses_active_tcp,
+        sockets: if relay_only { [] } else { sockets }, stun_servers: move stun_servers, offers: [], learned: Set.new(),
+        is_gathering: false, deadline: std.u64.MAX, is_over: false, actions: [],
+    }
+}
+
+/// seed_bytes returns the size of the seed that a configuration needs.
+priv fn seed_bytes(config: Config) -> u64 {
+    (2 + config.turn_servers.len()) * SEED_BYTES
+}
+
+/// take_actions returns the queued work and empties the queue.
+priv fn take_actions(mut s: Session) -> Vec<Action> {
+    std.mem.take(mut s.actions)
+}
+
+/// session_deadline returns the time of the next Timer input, or none when only an input from outside can cause work.
+priv fn session_deadline(s: Session) -> Option<u64> {
+    if s.deadline == std.u64.MAX { .None } else { .Some(s.deadline) }
+}
+
+/// step handles one input at a monotonic time in nanoseconds and then everything that is due.
+///
+/// A session whose cryptography fails cannot go on and closes.
+priv fn step(mut s: Session, move input: Input, now: u64) needs { blood_crypto.Native, turn.PasswordHash } {
+    // Data between two watched peers moves deadlines only to a later time, so it does not pay for a new search. A relay may wrap a
+    // check in such a packet, which flush reports, and names never arrive as data.
+    let is_data = match input {
+        .Send(_) => true,
+        .Packet { link, packet, .. } => link != .Mdns && !stun.is_message(packet),
+        _ => false,
+    }
+    if s.is_over { return }
+    if (try advance(mut s, move input, is_data, now)).is_err() {
+        s.actions.push(.Emit { event: .State { state: .Closed } })
+    } else if s.agent.state() != .Closed {
+        return
+    }
+    s.is_over = true
+    s.deadline = std.u64.MAX
+}
+
+/// advance passes on an input and its effects, and then wakes what is due.
+priv fn advance(mut s: Session, move input: Input, is_data: bool, now: u64) needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    // The effects of one input can reach every state machine.
+    handle(mut s, move input, now)?
+    let has_news = flush(mut s, now)?
+    if now < s.deadline && is_data && !has_news { return }
+
+    // One timer serves all state machines, and each of them looks only at its own deadline.
+    if now >= s.deadline {
+        run_timers(mut s, now)?
+        let _ = flush(mut s, now)?
+    }
+    s.deadline = earliest(s)
+}
+
+/// handle passes an input to its state machine.
+priv fn handle(mut s: Session, move input: Input, now: u64) needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    match move input {
+        .Gather => gather(mut s, now)?,
+        .AddRemote(candidate) => s.agent.apply(.AddRemote { candidate: move candidate }, now)?,
+        .Start { controlling, remote } => s.agent.apply(.Start { controlling, remote: move remote }, now)?,
+        .Restart(local) => {
+            // The addresses are still ours, and only their session is new.
+            if !s.is_hidden { s.actions.push(.Rename { ufrag: local.ufrag.clone() }) }
+            s.agent.apply(.Restart { local: move local }, now)?
+            for offer in s.offers { s.agent.apply(.AddLocal { candidate: offer.candidate.clone(), link: link_number(offer.link) }, now)? }
+            s.is_gathering = true
+        }
+        .Send(data) => s.agent.apply(.Send { data: move data }, now)?,
+        .Packet { link, from, packet } => receive(mut s, link, from, move packet, now)?,
+        .Timer => {}
+        .Close => {
+            for relay in mut s.relays { relay.client.apply(.Close, now) }
+            s.agent.apply(.Close, now)?
+        }
+    }
+}
+
+/// gather offers the addresses of the shared sockets and asks every server for more.
+priv fn gather(mut s: Session, now: u64) needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    // Host candidates are known at once.
+    s.is_gathering = true
+    let dialing: Set<std.sys.IpAddr> = Set.new()
+    for at in 0..s.sockets.len() {
+        let socket = s.sockets[at]
+        if socket.link is .Udp(_) {
+            offer(mut s, ice.Candidate.from_socket(.Host, .Udp, .None, socket.address), socket.link, now)?
+            continue
+        }
+        offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Passive), socket.address), socket.link, now)?
+
+        // RFC 6544 section 4.5 gives active candidates port 9, because their real port is not known yet.
+        if s.uses_active_tcp && dialing.insert(socket.address.ip()) {
+            offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Active), socket.address.with_port(9)), .Dialer, now)?
+        }
+    }
+
+    // A server can answer only sockets of its own address family.
+    for socket in s.sockets {
+        if !(socket.link is .Udp(_)) { continue }
+        for server in s.stun_servers {
+            if server.family() == socket.address.family() { s.gatherer.apply(.Ask { link: link_number(socket.link), server }, now)? }
+        }
+    }
+    for relay in mut s.relays { relay.client.apply(.Allocate, now) }
+}
+
+/// offer gives a candidate to the agent and keeps it for the next restart.
+priv fn offer(mut s: Session, move candidate: ice.Candidate, link: Link, now: u64) needs { blood_crypto.Native } fails { ice.Error } {
+    s.agent.apply(.AddLocal { candidate: candidate.clone(), link: link_number(link) }, now)?
+    s.offers.push(Offer { candidate: move candidate, link })
+}
+
+/// receive passes a packet to the state machine that expects it.
+priv fn receive(mut s: Session, link: Link, from: std.sys.SocketAddr, move packet: Vec<u8>, now: u64)
+    needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    // Answers of STUN servers arrive on the same sockets as the checks.
+    if link is .Udp(_) && s.gatherer.expects(from, packet) { return s.gatherer.apply(.Packet { link: link_number(link), from, packet: move packet }, now)? }
+    match link {
+        .Udp(_) | .Listener(_) | .Dialer => s.agent.apply(.Packet { link: link_number(link), from, packet: move packet }, now)?,
+        .Server(index) => {
+            // Only the server may speak on its socket.
+            if index < s.relays.len() && s.relays[index].server == from { s.relays[index].client.apply(.Packet { packet: move packet }, now) }
+        }
+        .Mdns => s.resolver.apply(.Packet { from, packet: move packet }, now),
+        .Relay(_) => {}
+    }
+}
+
+/// run_timers wakes the state machines whose time has come.
+priv fn run_timers(mut s: Session, now: u64) needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
+    // The others sleep on.
+    if is_due(s.agent.next_deadline(), now) { s.agent.apply(.Timer, now)? }
+    if is_due(s.gatherer.next_deadline(), now) { s.gatherer.apply(.Timer, now)? }
+    if is_due(s.resolver.next_deadline(), now) { s.resolver.apply(.Timer, now) }
+    for relay in mut s.relays {
+        if is_due(relay.client.next_deadline(), now) { relay.client.apply(.Timer, now) }
+    }
+}
+
+/// is_due reports whether a deadline has passed.
+priv fn is_due(deadline: Option<u64>, now: u64) -> bool {
+    if deadline is .Some(at) { now >= at } else { false }
+}
+
+/// earliest returns the first deadline of all state machines.
+priv fn earliest(s: Session) -> u64 {
+    let deadline = std.num.min(s.agent.next_deadline() ?? std.u64.MAX, s.gatherer.next_deadline() ?? std.u64.MAX)
+    deadline = std.num.min(deadline, s.resolver.next_deadline() ?? std.u64.MAX)
+    for relay in s.relays { deadline = std.num.min(deadline, relay.client.next_deadline() ?? std.u64.MAX) }
+    deadline
+}

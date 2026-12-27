@@ -51,6 +51,23 @@ test "a log forgets what leaves its window" {
     assert missing_after([0, 1, 2, 65, 67, 2], 0).contains(66)
 }
 
+test "the largest window requests its gaps and comes to rest" {
+    // The newest packet is more than half the sequence numbers ahead of the first.
+    let g = Generator.new(1, GeneratorConfig { size: 32768 })
+    g.bind_remote(video(9, .None), 0)
+    for n in [0u16, 20000, 40000] { g.read_rtp(media(9, n), 0) }
+    let out = interceptor.Outbox {}
+    g.on_deadline(100 * MS, mut out)
+    let missing = requested(out)
+    assert missing.len() == 32765 && missing[0] == 7234 && missing[32764] == 39999
+
+    // The timer stops once they arrive.
+    for n in missing { g.recover_rtp(media(9, n), 110 * MS) }
+    out = interceptor.Outbox {}
+    g.on_deadline(200 * MS, mut out)
+    assert out.rtcp.is_empty() && g.next_deadline().is_none()
+}
+
 test "a duplicate and an old packet change nothing" {
     assert missing_after([5, 7, 7, 5, 4], 0) == [6]
 }

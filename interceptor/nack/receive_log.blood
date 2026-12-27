@@ -40,9 +40,10 @@ pub fn ReceiveLog.add(mut log: ReceiveLog, sequence: u16) {
         return
     }
 
-    // Skip what is complete now.
+    // Skip what is complete now. At half the sequence numbers behind the newest, complete would seem to be ahead of it.
     log.mark(sequence)
-    if log.newest.wrapping_sub(log.complete).to_u64() > size { log.complete = log.newest.wrapping_sub(size.to_u16()) }
+    let reach = std.num.min(size, (interceptor.SEQUENCE_HALF - 1).to_u64()).to_u16()
+    if log.newest.wrapping_sub(log.complete) > reach { log.complete = log.newest.wrapping_sub(reach) }
     while log.complete != log.newest && log.has(log.complete.wrapping_add(1)) { log.complete = log.complete.wrapping_add(1) }
 }
 

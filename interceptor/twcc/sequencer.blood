@@ -7,23 +7,32 @@ pub struct Sequencer {
     priv next: u16
     /// extensions holds the extension identifier of each stream that negotiated the number.
     priv extensions: Map<u32, u8>
+    /// repairs holds the retransmission stream of each stream that has one.
+    priv repairs: Map<u32, u32>
 }
 
 /// new returns a sequencer that starts at zero.
 pub fn Sequencer.new() -> Sequencer {
-    Sequencer { next: 0, extensions: Map.new() }
+    Sequencer { next: 0, extensions: Map.new(), repairs: Map.new() }
 }
 
 impl interceptor.Interceptor for Sequencer {
     /// bind_local starts to number a stream and its retransmissions.
     fn bind_local(mut x: Self, stream: interceptor.Stream, now: u64) {
+        // A new binding replaces the old one.
+        x.unbind_local(stream.ssrc)
         let .Some(id) = stream.extension_id(sdp.URI_TRANSPORT_CC) else { return }
         x.extensions.insert(stream.ssrc, id)
-        if stream.repair is .Some(repair) { x.extensions.insert(repair.ssrc, id) }
+
+        // Its retransmissions end with it.
+        let .Some(repair) = stream.repair else { return }
+        x.extensions.insert(repair.ssrc, id)
+        x.repairs.insert(stream.ssrc, repair.ssrc)
     }
-    /// unbind_local stops numbering a stream.
+    /// unbind_local stops numbering a stream and its retransmissions.
     fn unbind_local(mut x: Self, ssrc: u32) {
         let _ = x.extensions.remove(ssrc)
+        if x.repairs.remove(ssrc) is .Some(repair) { let _ = x.extensions.remove(repair) }
     }
     /// write_rtp numbers a packet.
     fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {

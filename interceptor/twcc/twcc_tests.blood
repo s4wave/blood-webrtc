@@ -77,6 +77,23 @@ test "the sequencer numbers packets across streams" {
     assert got == [.Some([0, 0]), .None, .Some([0, 1])]
 }
 
+test "an unbound stream takes its retransmissions along" {
+    // The second binding of stream 1 replaces the retransmission stream of the first.
+    let s = Sequencer.new()
+    let extensions: Vec<interceptor.HeaderExtension> = [interceptor.HeaderExtension { id: 5, uri: sdp.URI_TRANSPORT_CC }]
+    for n in [(1u32, 2u32), (3, 4), (1, 6)] {
+        let repair = interceptor.Repair { ssrc: n.1, payload_type: 97 }
+        s.bind_local(interceptor.Stream { ssrc: n.0, clock_rate: 1, extensions: extensions.clone(), repair: .Some(repair) }, 0)
+    }
+    assert s.extensions.len() == 4 && !s.extensions.contains(2)
+
+    // Other streams stay.
+    s.unbind_local(1)
+    assert s.extensions.len() == 2 && s.extensions.contains(3) && s.extensions.contains(4)
+    s.unbind_local(3)
+    assert s.extensions.is_empty()
+}
+
 test "the reporter rests while nothing arrives" {
     let r = Reporter.new(1, DEFAULT_INTERVAL)
     r.bind_remote(interceptor.Stream { ssrc: 3, clock_rate: 1, extensions: [interceptor.HeaderExtension { id: 5, uri: sdp.URI_TRANSPORT_CC }] }, 0)

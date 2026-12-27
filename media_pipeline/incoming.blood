@@ -14,16 +14,22 @@ pub fn Pipeline.handle_rtp<I: interceptor.Interceptor>(mut p: Pipeline<I>, datag
     let names = p.probes.note(ssrc, p.read_names(packet))
     if p.resolve(packet.header.payload_type, names) is .Some(route) {
         adopt(mut p, route, ssrc)
-        for arrival in move take_arrivals(mut p.probes, ssrc) {
-            let Arrival { packet: earlier, at } = move arrival
-            p.receive(route, move earlier, at)?
-        }
+        receive_waiting(mut p, route, ssrc)
         return p.receive(route, move packet, now)?
     }
 
     // Packets that only probe bandwidth need not wait.
     if packet.payload.is_empty() { return }
     if !p.probes.keep(move packet, now) { fail Error.UnknownStream { ssrc } }
+}
+
+/// receive_waiting delivers the packets that waited for the track of their stream.
+priv fn receive_waiting<I: interceptor.Interceptor>(mut p: Pipeline<I>, route: Incoming, ssrc: u32) {
+    for arrival in move take_arrivals(mut p.probes, ssrc) {
+        // A packet of a codec that the peers did not agree on must not hold up the others.
+        let Arrival { packet, at } = move arrival
+        if (try p.receive(route, move packet, at)).is_err() { continue }
+    }
 }
 
 /// read_names returns what the header extensions of a packet say about its track.

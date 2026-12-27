@@ -28,7 +28,7 @@ impl interceptor.Interceptor for Sequencer {
     /// write_rtp numbers a packet.
     fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
         let .Some(id) = x.extensions.get_cloned(packet.header.ssrc) else { return }
-        packet.header.extensions.set(id, [(x.next >> 8).to_u8(), (x.next & 255).to_u8()])?
+        packet.header.extensions.set_widening(id, [(x.next >> 8).to_u8(), (x.next & 255).to_u8()])?
         x.next = x.next.wrapping_add(1)
     }
 }

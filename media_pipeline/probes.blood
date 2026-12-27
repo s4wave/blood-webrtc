@@ -72,6 +72,9 @@ pub fn Probes.keep(mut p: Probes, move packet: rtp.Packet, now: u64) -> bool {
     true
 }
 
+/// waiting lists the streams from the oldest to the newest.
+pub fn Probes.waiting(p: Probes) -> Vec<u32> { [x.ssrc for x in p.list] }
+
 /// take_arrivals removes a stream and returns its packets.
 priv fn take_arrivals(mut p: Probes, ssrc: u32) -> Vec<Arrival> {
     let .Some(at) = p.list.find_index({ x => x.ssrc == ssrc }) else { return [] }

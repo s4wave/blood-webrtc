@@ -1,5 +1,26 @@
 namespace rtp
 
+test "a value that needs two-byte headers widens the block" {
+    // Small values keep the short form.
+    let e = Extensions.none()
+    e.set_widening(3, [1, 2])?
+    assert e.form() == .OneByte
+
+    // A long value and a large identifier each need the wide form.
+    let long = e.clone()
+    let text: Vec<u8> = Vec.filled(17, 7)
+    long.set_widening(4, text)?
+    e.set_widening(15, [1])?
+    assert long.form() == .TwoByte && e.form() == .TwoByte && e.get(3) == .Some([1, 2])
+
+    // No form carries 256 bytes, and a refusal changes nothing.
+    let small = Extensions.none()
+    small.set(1, [1])?
+    let large: Vec<u8> = Vec.filled(256, 7)
+    let refused: Option<()> = try small.set_widening(2, large)
+    assert refused.is_none() && small.form() == .OneByte && small.ids() == [1]
+}
+
 test "a header knows its size and lends its extension values" {
     // Every form of the block counts its own headers and padding.
     let h = Header { payload_type: 1, sequence_number: 2, timestamp: 3, ssrc: 4, csrc: [5, 6] }

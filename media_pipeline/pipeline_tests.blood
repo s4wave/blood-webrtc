@@ -201,6 +201,35 @@ test "a track follows the payload type of its packets" {
     assert events.len() == 3 && events[0] == .TrackStarted { transceiver: 0, track: 0 }
 }
 
+test "a long section name reaches the peer" {
+    // The name needs two-byte headers, although the transport wide number fits one-byte headers.
+    let w = new_world()
+    let mid = "0d5e3a52-7c1b-4f0e-9a55-3f1f0a2b6c7d"
+    let camera = w.alice.add_transceiver(.Video, .SendOnly)
+    w.alice.set_mid(camera, mid)?
+    w.alice.add_layer(camera, video_info(""), StreamNumbers { ssrc: 200, repair_ssrc: .Some(201) })?
+    let _ = negotiate(mut w)?
+    w.alice.write_rtp(packet(200, 1, 96), START)?
+    assert mid_of(mut w.alice)? == .Some(std.bytes.of_str(mid))
+}
+
+test "media before the answer reaches its track" {
+    // Alice offers to receive, and the packets of bob overtake his answer, which announces their stream.
+    let w = new_world()
+    let _ = w.alice.add_transceiver(.Video, .RecvOnly)
+    let _ = w.bob.add_transceiver(.Video, .SendOnly)
+    w.bob.add_layer(0, video_info(""), StreamNumbers { ssrc: 200 })?
+    w.alice.handle_rtp(packet(200, 0, 50).marshal()?, START)?
+    for n in 1..4u16 { w.alice.handle_rtp(packet(200, n, 96).marshal()?, START)? }
+    assert w.alice.take_events().is_empty()
+    let _ = negotiate(mut w)?
+
+    // They arrive once the peers agree, except for the one whose codec nobody knows.
+    let numbers: Vec<u16> = []
+    for e in w.alice.take_events() { if e is .Media { packet: p, .. } { numbers.push(p.header.sequence_number) } }
+    assert numbers == [1, 2, 3]
+}
+
 test "steady media allocates only its buffers" {
     // Warm up with a report, so that packets carry no names, and with a full history.
     let w = one_camera()?

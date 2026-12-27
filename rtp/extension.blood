@@ -122,6 +122,13 @@ pub fn Extensions.set(mut e: Extensions, id: u8, value: [u8]) fails { Error } {
     e.values.push(Extension { id, value: value.to_vec() })
 }
 
+/// set_widening sets a value and changes the block to two-byte headers if one-byte headers cannot carry it.
+/// Use it for identifiers and values that the remote peer picks, because it cannot expect one-byte headers for them.
+pub fn Extensions.set_widening(mut e: Extensions, id: u8, value: [u8]) fails { Error } {
+    if !fits(.OneByte, id, value.len()) && fits(.TwoByte, id, value.len()) { e.use_two_byte() }
+    e.set(id, value)?
+}
+
 /// remove deletes a value, reports whether it was present, and drops the block with its last value.
 pub fn Extensions.remove(mut e: Extensions, id: u8) -> bool {
     // Drop every value with the identifier.

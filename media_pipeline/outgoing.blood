@@ -123,14 +123,14 @@ priv fn Pipeline.add_names<I>(p: Pipeline<I>, route: Outgoing, mut packet: rtp.P
     if packet.header.extensions.form() is .Raw { .. } { return }
     let t: view Transceiver = p.transceivers[route.transceiver]
     if t.mid is .Some(mid) {
-        if p.engine.extension_id(sdp.URI_SDES_MID, t.kind) is .Some(id) { packet.header.extensions.set(id, std.bytes.of_str(mid))? }
+        if p.engine.extension_id(sdp.URI_SDES_MID, t.kind) is .Some(id) { packet.header.extensions.set_widening(id, std.bytes.of_str(mid))? }
     }
 
     // Retransmissions name the layer that they repair.
     let rid = t.sender.encodings[route.layer].info.rid.clone()
     if rid.is_empty() { return }
     let uri = if route.is_repair { sdp.URI_SDES_REPAIRED_RTP_STREAM_ID } else { sdp.URI_SDES_RTP_STREAM_ID }
-    if p.engine.extension_id(uri, t.kind) is .Some(id) { packet.header.extensions.set(id, std.bytes.of_str(rid))? }
+    if p.engine.extension_id(uri, t.kind) is .Some(id) { packet.header.extensions.set_widening(id, std.bytes.of_str(rid))? }
 }
 
 /// write_rtcp sends control packets in one datagram.

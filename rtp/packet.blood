@@ -32,8 +32,14 @@ pub fn Packet.unmarshal(packet: [u8]) -> Packet fails { Error } {
 
 /// marshal returns the packet with zeroed padding.
 pub fn Packet.marshal(p: Packet) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(p.header.size() + p.payload.len() + p.padding.to_u64())
+    p.marshal_into(mut out)?
+    out.into_vec()
+}
+
+/// marshal_into appends the packet with zeroed padding, so that a caller can reuse a buffer.
+pub fn Packet.marshal_into(p: Packet, mut out: std.bytes.Bytes) fails { Error } {
     // Write the header and payload.
-    let out = std.bytes.Bytes.with_capacity(MIN_HEADER_SIZE + p.payload.len() + p.padding.to_u64() + 32)
     p.header.marshal_into(mut out, p.padding > 0)?
     out.push_bytes(p.payload)
 
@@ -42,5 +48,4 @@ pub fn Packet.marshal(p: Packet) -> Vec<u8> fails { Error } {
         for _ in 1..p.padding { out.push_byte(0) }
         out.push_byte(p.padding)
     }
-    out.into_vec()
 }

@@ -1,5 +1,23 @@
 namespace rtp
 
+test "a header knows its size and lends its extension values" {
+    // Every form of the block counts its own headers and padding.
+    let h = Header { payload_type: 1, sequence_number: 2, timestamp: 3, ssrc: 4, csrc: [5, 6] }
+    for id in [0u8, 1, 200] {
+        if id > 0 { h.extensions.set(id, [7, 8, 9]) ?? h.extensions.use_two_byte() }
+        let out = std.bytes.Bytes.new()
+        h.marshal_into(mut out, false)?
+        assert h.size() == out.len()
+    }
+    h.extensions = Extensions.raw(0x1234, [1, 2, 3, 4])?
+    assert h.size() == 28
+
+    // A borrowed value costs no allocation.
+    let before = std.perf.heap_allocs()
+    let .Some(value) = h.extensions.get_view(0) else { assert false; return }
+    assert value.len() == 4 && h.extensions.get_view(1).is_none() && std.perf.heap_allocs() == before
+}
+
 /// RAW_EXTENSION_PACKET carries a block of profile 1 and a 5-byte payload.
 priv fn raw_extension_packet() -> Vec<u8> {
     [

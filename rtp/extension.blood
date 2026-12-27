@@ -74,6 +74,30 @@ pub fn Extensions.get(e: Extensions, id: u8) -> Option<Vec<u8>> {
     .None
 }
 
+/// get_view borrows the first value with the identifier, which is 0 for a raw block.
+pub fn Extensions.get_view(e: Extensions, id: u8) -> Option<[u8]> {
+    for i in 0..e.values.len() {
+        if e.values[i].id == id { return .Some(e.values[i].value.view_of()) }
+    }
+    .None
+}
+
+/// size returns the number of bytes that the block takes on the wire.
+pub fn Extensions.size(e: Extensions) -> u64 {
+    // Each form has its own header for a value.
+    let head: u64 = match e.form {
+        .Absent => return 0,
+        .OneByte => 1,
+        .TwoByte => 2,
+        .Raw { .. } => 0,
+    }
+
+    // Padding fills the last word behind the profile and the word count.
+    let total: u64 = 0
+    for x in e.values { total += head + x.value.len() }
+    4 + (total + 3) / 4 * 4
+}
+
 /// ids returns the identifiers in wire order.
 pub fn Extensions.ids(e: Extensions) -> Vec<u8> {
     e.values.map { x => x.id }

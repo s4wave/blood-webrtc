@@ -87,6 +87,11 @@ pub fn Header.unmarshal(packet: [u8]) -> ParsedHeader fails { Error } {
     ParsedHeader { header: move header, size, has_padding: packet[0] & 32 != 0 }
 }
 
+/// size returns the number of bytes that the header takes on the wire.
+pub fn Header.size(h: Header) -> u64 {
+    MIN_HEADER_SIZE + h.csrc.len() * 4 + h.extensions.size()
+}
+
 /// marshal_into appends the header, which states whether padding follows the payload.
 pub fn Header.marshal_into(h: Header, mut out: std.bytes.Bytes, has_padding: bool) fails { Error } {
     // Refuse fields that would spill into their neighbors.

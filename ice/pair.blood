@@ -1,0 +1,188 @@
+/// Pairs combine each local candidate with each remote candidate that it can reach.
+namespace ice
+
+/// MAX_REMOTES bounds the remote candidates, which a peer can add without end.
+pub const MAX_REMOTES: u64 = 100
+
+/// MAX_PAIRS bounds the checks that a peer can make us send.
+pub const MAX_PAIRS: u64 = 256
+
+/// Local is one of our candidates.
+priv struct Local {
+    /// candidate is the signaled form.
+    priv candidate: Candidate
+    /// link names the socket or relay.
+    priv link: u64
+}
+
+/// Remote is a candidate of the peer.
+priv struct Remote {
+    /// candidate is the signaled form.
+    priv candidate: Candidate
+    /// address is the resolved address.
+    priv address: std.sys.SocketAddr
+}
+
+/// PairState is the progress of one pair.
+@derive(Copy, Eq, Show)
+priv enum PairState {
+    /// Waiting has not been checked.
+    Waiting
+    /// InProgress waits for an answer.
+    InProgress
+    /// Succeeded has worked.
+    Succeeded
+    /// Failed has left too many checks unanswered.
+    Failed
+}
+
+/// Pair is a possible path.
+@derive(Copy)
+priv struct Pair {
+    /// local is the index of our candidate.
+    priv local: u64
+    /// remote is the index of the peer's candidate.
+    priv remote: u64
+    /// priority orders the pairs in the same way for both agents.
+    priv priority: u64
+    /// state is the progress.
+    priv state: PairState
+    /// checks counts the checks since the last answer or trigger.
+    priv checks: u64
+    /// check_at is the time of the next check, or the largest time when none is due.
+    priv check_at: u64
+    /// nominated reports that the peer wants to use the pair as soon as it works.
+    priv nominated: bool
+    /// round_trip is the time that the last answer took.
+    priv round_trip: Option<u64>
+}
+
+/// add_local stores one of our candidates and pairs it with the peer's.
+priv fn add_local(mut a: Agent, move candidate: Candidate, link: u64, now: u64) {
+    // A candidate without an address of its own cannot send.
+    if a.state == .Failed || candidate.socket_address() is .None { return }
+    if (a.locals.any { local => is_same_socket(local.candidate, candidate) }) { return }
+
+    // RFC 8445 section 5.1.2.1 wants a different priority for each candidate.
+    let step: u32 = 0
+    while step < MAX_PREFERENCE_STEP && (a.locals.any { local => local.candidate.priority == candidate.priority }) {
+        step += 1
+        candidate.priority = priority(candidate, step)
+    }
+    a.effects.push(.Gathered { candidate: candidate.clone() })
+
+    // Pair it with everything that the peer has offered.
+    a.locals.push(Local { candidate: move candidate, link })
+    for remote in 0..a.remotes.len() {
+        if can_check(a, a.locals.len() - 1, remote) { let _ = add_pair(mut a, a.locals.len() - 1, remote, now) }
+    }
+}
+
+/// add_signaled stores a candidate from the peer, or asks for the address of its name.
+priv fn add_signaled(mut a: Agent, move candidate: Candidate, now: u64) {
+    // The peer decides how many names we ask for, up to the limit.
+    if a.state == .Failed { return }
+    if candidate.socket_address() is .Some(address) {
+        let _ = add_remote(mut a, move candidate, address, now)
+        return
+    }
+    if a.unresolved.len() + a.remotes.len() >= MAX_REMOTES { return }
+    if candidate.address is .Name(name) { a.effects.push(.Resolve { name: name.clone() }) }
+    a.unresolved.push(move candidate)
+}
+
+/// resolve adds the candidates that waited for a name.
+priv fn resolve(mut a: Agent, name: str, ip: std.sys.IpAddr, now: u64) {
+    // Names compare without regard to case.
+    let wanted = std.text.ascii_lower_str(name)
+    let waiting: Vec<Candidate> = []
+    for candidate in move std.mem.take(mut a.unresolved) {
+        let matches = if candidate.address is .Name(own) { std.text.ascii_lower_str(own) == wanted } else { false }
+        if matches {
+            let address = std.sys.SocketAddr.from_ip(ip, candidate.port)
+            let _ = add_remote(mut a, candidate, address, now)
+        } else {
+            waiting.push(candidate)
+        }
+    }
+    a.unresolved = move waiting
+}
+
+/// add_remote stores a candidate of the peer, pairs it and returns its index, or none at the limit.
+priv fn add_remote(mut a: Agent, move candidate: Candidate, address: std.sys.SocketAddr, now: u64) -> Option<u64> {
+    // A signaled candidate replaces what a check had revealed, while its pairs keep their progress and priority.
+    if find_remote(a, candidate.transport, address) is .Some(at) {
+        let revealed = a.remotes[at].candidate.kind == .PeerReflexive && candidate.kind != .PeerReflexive
+        if revealed { a.remotes[at].candidate = move candidate }
+        return .Some(at)
+    }
+    if a.remotes.len() >= MAX_REMOTES { return .None }
+
+    // Pair it with all of our candidates.
+    a.remotes.push(Remote { candidate: move candidate, address })
+    let remote = a.remotes.len() - 1
+    for local in 0..a.locals.len() {
+        if can_check(a, local, remote) { let _ = add_pair(mut a, local, remote, now) }
+    }
+    .Some(remote)
+}
+
+/// find_remote returns the index of the peer's candidate at an address.
+priv fn find_remote(a: Agent, transport: Transport, address: std.sys.SocketAddr) -> Option<u64> {
+    a.remotes.find_index { remote => remote.address == address && remote.candidate.transport == transport }
+}
+
+/// find_pair returns the index of a pair.
+priv fn find_pair(a: Agent, local: u64, remote: u64) -> Option<u64> {
+    a.pairs.find_index { pair => pair.local == local && pair.remote == remote }
+}
+
+/// can_check reports whether we can send the first packet of a pair.
+///
+/// A server reflexive candidate sends from the same socket as its host candidate, so its pairs would only repeat checks.
+priv fn can_check(a: Agent, local: u64, remote: u64) -> bool {
+    // Both sides need the same protocol and address family.
+    let ours = a.locals[local].candidate
+    let theirs = a.remotes[remote].candidate
+    if ours.kind == .ServerReflexive || ours.transport != theirs.transport { return false }
+    if (ours.address is .Ip(.V4(_))) != a.remotes[remote].address.is_v4() { return false }
+
+    // Only one side of a TCP pair opens the connection.
+    if ours.transport == .Udp { return true }
+    ours.tcp_type == .Some(.Active) && theirs.tcp_type == .Some(.Passive)
+        || ours.tcp_type == .Some(.SimultaneousOpen) && theirs.tcp_type == .Some(.SimultaneousOpen)
+}
+
+/// add_pair returns the index of a pair and adds it if it is new, or none at the limit.
+priv fn add_pair(mut a: Agent, local: u64, remote: u64, now: u64) -> Option<u64> {
+    // Without the peer's credentials the check has to wait for Start.
+    if find_pair(a, local, remote) is .Some(at) { return .Some(at) }
+    if a.pairs.len() >= MAX_PAIRS { return .None }
+    let priority = pair_priority(a.controlling, a.locals[local].candidate.priority, a.remotes[remote].candidate.priority)
+    let wanted = is_active(a) && (a.selected is .None || a.config.nomination == .Aggressive && is_better(a, priority))
+    let check_at = if wanted { now } else { std.u64.MAX }
+    a.pairs.push(Pair { local, remote, priority, state: .Waiting, checks: 0, check_at, nominated: false, round_trip: .None })
+    .Some(a.pairs.len() - 1)
+}
+
+/// is_better reports whether a pair with this priority should replace the selected one.
+priv fn is_better(a: Agent, priority: u64) -> bool {
+    let .Some(at) = a.selected else { return true }
+    priority > a.pairs[at].priority
+}
+
+/// pair_priority combines both priorities, as RFC 8445 section 6.1.2.3 describes.
+priv fn pair_priority(controlling: bool, local: u32, remote: u32) -> u64 {
+    let g = (if controlling { local } else { remote }).to_u64()
+    let d = (if controlling { remote } else { local }).to_u64()
+    (std.num.min(g, d) << 32) - std.num.min(g, d) + 2 * std.num.max(g, d) + (if g > d { 1 } else { 0 })
+}
+
+/// set_role stores the role and orders the pairs again.
+priv fn set_role(mut a: Agent, controlling: bool) {
+    a.controlling = controlling
+    a.nominating = .None
+    for pair in mut a.pairs {
+        pair.priority = pair_priority(controlling, a.locals[pair.local].candidate.priority, a.remotes[pair.remote].candidate.priority)
+    }
+}

@@ -1,0 +1,201 @@
+/// Candidate is a transport address where an agent may be reachable.
+namespace ice
+
+/// CandidateType says how an agent learned the address.
+@derive(Copy, Eq, Show)
+pub enum CandidateType {
+    /// Host is an address of the agent's own machine.
+    Host
+    /// ServerReflexive is the address that a STUN server saw.
+    ServerReflexive
+    /// PeerReflexive is the address that the other agent saw.
+    PeerReflexive
+    /// Relay is an address on a TURN server.
+    Relay
+}
+
+/// Transport is the protocol below ICE.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    /// Udp sends datagrams.
+    Udp
+    /// Tcp sends frames with a length, as RFC 6544 describes.
+    Tcp
+}
+
+/// TcpType says which side opens a TCP connection.
+@derive(Copy, Eq, Show)
+pub enum TcpType {
+    /// Active opens connections.
+    Active
+    /// Passive accepts connections.
+    Passive
+    /// SimultaneousOpen does both at once.
+    SimultaneousOpen
+}
+
+/// Address is an IP address, or the local name that hides one.
+@derive(Eq, Show)
+pub enum Address {
+    /// Ip is a usable address.
+    Ip(std.sys.IpAddr)
+    /// Name is a .local name to resolve with multicast DNS.
+    Name(str)
+}
+
+/// Related is the address behind a reflexive or relayed one, which only helps diagnosis.
+@derive(Eq, Show)
+pub struct Related {
+    /// address is the address as text.
+    pub address: str
+    /// port is the port.
+    pub port: u16
+}
+
+/// Extension is a pair of words that a candidate line carries after the known fields.
+@derive(Eq, Show)
+pub struct Extension {
+    /// key names the extension.
+    pub key: str
+    /// value is its value.
+    pub value: str
+}
+
+/// Candidate is one candidate line of the session description.
+@derive(Eq, Show)
+pub struct Candidate {
+    /// foundation is equal for candidates that are likely to work or fail together.
+    pub foundation: str
+    /// component is 1 for RTP and data, and 2 for RTCP on its own port.
+    pub component: u16 = 1
+    /// transport is the protocol below ICE.
+    pub transport: Transport
+    /// priority orders the candidates of one agent, highest first.
+    pub priority: u32
+    /// address is where to send.
+    pub address: Address
+    /// port is the port.
+    pub port: u16
+    /// kind says how the agent learned the address.
+    pub kind: CandidateType
+    /// related is the address behind this one.
+    pub related: Option<Related> = .None
+    /// tcp_type is present for TCP alone.
+    pub tcp_type: Option<TcpType> = .None
+    /// extensions keeps the fields that this package does not use.
+    pub extensions: Vec<Extension> = []
+}
+
+/// from_socket returns a local candidate, whose priority and foundation follow from its other fields.
+pub fn Candidate.from_socket(kind: CandidateType, transport: Transport, tcp_type: Option<TcpType>, address: std.sys.SocketAddr) -> Candidate {
+    let candidate = Candidate { foundation: "", transport, priority: 0, address: .Ip(address.ip()), port: address.port(), kind, tcp_type }
+    candidate.foundation = foundation(candidate)
+    candidate.priority = priority(candidate, 0)
+    candidate
+}
+
+/// socket_address returns the address to send to, or none while the name is not resolved.
+pub fn Candidate.socket_address(c: Candidate) -> Option<std.sys.SocketAddr> {
+    match c.address {
+        .Ip(ip) => .Some(std.sys.SocketAddr.from_ip(ip, c.port)),
+        .Name(_) => .None,
+    }
+}
+
+/// peer_reflexive_priority is the priority that the other agent gives to an address that it discovers through this candidate.
+pub fn Candidate.peer_reflexive_priority(c: Candidate) -> u32 {
+    type_preference(.PeerReflexive, c.transport) << 24 | c.priority & 0xff_ffff
+}
+
+/// is_same_socket reports whether two candidates of one agent stand for the same endpoint.
+priv fn is_same_socket(a: Candidate, b: Candidate) -> bool {
+    a.transport == b.transport && a.port == b.port && a.tcp_type == b.tcp_type && a.address == b.address
+}
+
+/// MAX_PREFERENCE_STEP is how often the priority of a UDP host or reflexive candidate can be lowered.
+priv const MAX_PREFERENCE_STEP: u32 = 255
+
+/// MAX_NARROW_STEP is how often the priority of a TCP or relayed candidate can be lowered.
+priv const MAX_NARROW_STEP: u32 = 31
+
+/// RELAY_OVER_UDP is what Pion gives to a relay that it reaches over UDP.
+priv const RELAY_OVER_UDP: u32 = 3
+
+/// TCP_PENALTY puts every TCP candidate below the UDP candidates of the same type.
+priv const TCP_PENALTY: u32 = 27
+
+/// priority combines the type, the address and the component. A higher step gives a lower priority.
+priv fn priority(c: Candidate, step: u32) -> u32 {
+    type_preference(c.kind, c.transport) << 24 | local_preference(c, step) << 8 | 256 - std.num.min(c.component, 256).to_u32()
+}
+
+/// type_preference prefers direct paths.
+priv fn type_preference(kind: CandidateType, transport: Transport) -> u32 {
+    let preference: u32 = match kind {
+        .Host => 126,
+        .PeerReflexive => 110,
+        .ServerReflexive => 100,
+        .Relay => 0,
+    }
+    if transport == .Tcp && preference > 0 { preference - TCP_PENALTY } else { preference }
+}
+
+/// local_preference orders the candidates of one type by connection direction, step and address.
+priv fn local_preference(c: Candidate, step: u32) -> u32 {
+    // Relayed and TCP candidates spend the top three bits on something else.
+    let precedence = address_precedence(c.address)
+    if c.kind == .Relay { return RELAY_OVER_UDP << 13 | (MAX_NARROW_STEP - std.num.min(step, MAX_NARROW_STEP)) << 8 | precedence }
+    if c.transport == .Udp { return (MAX_PREFERENCE_STEP - std.num.min(step, MAX_PREFERENCE_STEP)) << 8 | precedence }
+
+    // RFC 6544 section 4.2 orders the directions.
+    let is_reflexive = c.kind != .Host
+    let direction: u32 = match c.tcp_type {
+        .Some(.Active) => if is_reflexive { 4 } else { 6 },
+        .Some(.Passive) => if is_reflexive { 2 } else { 4 },
+        .Some(.SimultaneousOpen) => if is_reflexive { 6 } else { 2 },
+        .None => 0,
+    }
+    direction << 13 | (MAX_NARROW_STEP - std.num.min(step, MAX_NARROW_STEP)) << 8 | precedence
+}
+
+/// address_precedence prefers private and native IPv6 over IPv4 and tunnels last, on the scale of Pion.
+priv fn address_precedence(address: Address) -> u32 {
+    // IPv4 has one value, also when it is mapped into IPv6. Names hide IPv4 addresses most of the time.
+    let .Ip(ip) = address else { return 30 }
+    let .V6(v6) = ip else { return 30 }
+    if v6.hi == 0 && v6.lo >> 32 == 0xffff { return 30 }
+
+    // Compare the well known prefixes.
+    let top = v6.hi >> 48
+    if v6.hi == 0 && v6.lo == 1 { return 60 }
+    if top & 0xfe00 == 0xfc00 { return 50 }
+    if top == 0x2002 { return 20 }
+    if v6.hi >> 32 == 0x2001_0000 { return 10 }
+    if v6.hi == 0 && v6.lo >> 32 == 0 || top & 0xffc0 == 0xfec0 || top == 0x3ffe { return 1 }
+    40
+}
+
+/// foundation hashes the fields that make two candidates alike.
+priv fn foundation(c: Candidate) -> str {
+    // Pion hashes the same text.
+    let host = match c.address { .Ip(ip) => ip.text(), .Name(name) => name.clone() }
+    let family = if c.address is .Ip(.V6(_)) { "6" } else { "4" }
+    let text = "${type_name(c.kind)}${host}${transport_name(c.transport)}${family}"
+    let sum = std.hash.crc32(std.bytes.of_str(text))
+    "${sum}"
+}
+
+/// type_name returns the word for a type in a candidate line.
+priv fn type_name(kind: CandidateType) -> str {
+    match kind {
+        .Host => "host",
+        .ServerReflexive => "srflx",
+        .PeerReflexive => "prflx",
+        .Relay => "relay",
+    }
+}
+
+/// transport_name returns the word for a transport in a candidate line.
+priv fn transport_name(transport: Transport) -> str {
+    if transport == .Udp { "udp" } else { "tcp" }
+}

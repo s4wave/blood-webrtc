@@ -1,0 +1,136 @@
+namespace ice
+
+/// pion_lines returns candidates that Pion ICE v4.4.11 wrote, with port 5000 and component 2 for the server reflexive ones.
+priv fn pion_lines() -> Vec<str> {
+    [
+        "3012349078 1 udp 2130648831 192.0.2.7 5000 typ host",
+        "243252598 1 tcp 1675566847 192.0.2.7 5000 typ host tcptype active",
+        "243252598 1 tcp 1671372543 192.0.2.7 5000 typ host tcptype passive",
+        "243252598 1 tcp 1667178239 192.0.2.7 5000 typ host tcptype so",
+        "4237246025 2 udp 1694441214 192.0.2.7 5000 typ srflx",
+        "369746731 1 udp 1862213375 192.0.2.7 5000 typ prflx",
+        "2980857032 1 udp 8331007 192.0.2.7 5000 typ relay",
+        "2916595763 1 udp 2130651391 2001:db8::7 5000 typ host",
+        "270846419 1 tcp 1675569407 2001:db8::7 5000 typ host tcptype active",
+        "270846419 1 tcp 1671375103 2001:db8::7 5000 typ host tcptype passive",
+        "270846419 1 tcp 1667180799 2001:db8::7 5000 typ host tcptype so",
+        "4173643216 2 udp 1694443774 2001:db8::7 5000 typ srflx",
+        "1466822682 1 udp 1862215935 2001:db8::7 5000 typ prflx",
+        "1787609563 1 udp 8333567 2001:db8::7 5000 typ relay",
+        "579278143 1 udp 2130653951 fd00::7 5000 typ host",
+        "2675205343 1 tcp 1675571967 fd00::7 5000 typ host tcptype active",
+        "2675205343 1 tcp 1671377663 fd00::7 5000 typ host tcptype passive",
+        "2675205343 1 tcp 1667183359 fd00::7 5000 typ host tcptype so",
+        "4094130449 2 udp 1694446334 fd00::7 5000 typ srflx",
+        "3721383395 1 udp 1862218495 fd00::7 5000 typ prflx",
+        "2343734879 1 udp 8336127 fd00::7 5000 typ relay",
+        "2215055331 1 udp 2130646271 2002:c000:207::1 5000 typ host",
+        "972324355 1 tcp 1675564287 2002:c000:207::1 5000 typ host tcptype active",
+        "972324355 1 tcp 1671369983 2002:c000:207::1 5000 typ host tcptype passive",
+        "972324355 1 tcp 1667175679 2002:c000:207::1 5000 typ host tcptype so",
+        "84014822 2 udp 1694438654 2002:c000:207::1 5000 typ srflx",
+        "820789429 1 udp 1862210815 2002:c000:207::1 5000 typ prflx",
+        "1858530355 1 udp 8328447 2002:c000:207::1 5000 typ relay",
+        "3967143509 1 udp 2130643711 2001::5 5000 typ host",
+        "1367785397 1 tcp 1675561727 2001::5 5000 typ host tcptype active",
+        "1367785397 1 tcp 1671367423 2001::5 5000 typ host tcptype passive",
+        "1367785397 1 tcp 1667173119 2001::5 5000 typ host tcptype so",
+        "989176443 2 udp 1694436094 2001::5 5000 typ srflx",
+        "322770569 1 udp 1862208255 2001::5 5000 typ prflx",
+        "1161844021 1 udp 8325887 2001::5 5000 typ relay",
+        "2252433866 1 udp 2130656511 ::1 5000 typ host",
+        "1001527338 1 tcp 1675574527 ::1 5000 typ host tcptype active",
+        "1001527338 1 tcp 1671380223 ::1 5000 typ host tcptype passive",
+        "1001527338 1 tcp 1667185919 ::1 5000 typ host tcptype so",
+        "1365074471 2 udp 1694448894 ::1 5000 typ srflx",
+        "650358999 1 udp 1862221055 ::1 5000 typ prflx",
+        "1743947776 1 udp 8338687 ::1 5000 typ relay",
+        "165344786 1 udp 2130641407 fec0::1 5000 typ host",
+        "3022620658 1 tcp 1675559423 fec0::1 5000 typ host tcptype active",
+        "3022620658 1 tcp 1671365119 fec0::1 5000 typ host tcptype passive",
+        "3022620658 1 tcp 1667170815 fec0::1 5000 typ host tcptype so",
+        "3747256892 2 udp 1694433790 fec0::1 5000 typ srflx",
+        "4136775374 1 udp 1862205951 fec0::1 5000 typ prflx",
+        "2700045682 1 udp 8323583 fec0::1 5000 typ relay",
+    ]
+}
+
+test "foundations and priorities equal those of pion" {
+    for line in pion_lines() {
+        let candidate = Candidate.parse(line)?
+        assert candidate.text() == line
+        assert foundation(candidate) == candidate.foundation
+        assert priority(candidate, 0) == candidate.priority
+    }
+}
+
+test "candidate lines keep their fields" {
+    for line in [
+        "1 1 udp 2130706431 10.0.0.5 5000 typ host", "4207374051 1 udp 1685790463 203.0.113.9 50000 typ srflx raddr 10.0.0.5 rport 5000 generation 0",
+        "2 1 tcp 1518280447 10.0.0.5 9 typ host tcptype active", "3 1 udp 2113937151 3f2a9c1e-7b1d-4c35-9f0a-5d2e8b6c4a17.local 5000 typ host",
+        " 1 udp 1 10.0.0.5 5000 typ host", "1 1 udp 1 10.0.0.5 5000 typ host generation 0 ufrag abcd network-cost 50",
+    ] {
+        assert Candidate.parse(line)?.text() == line
+        assert Candidate.parse("candidate:${line}")? == Candidate.parse(line)?
+    }
+
+    // The zone of an address means nothing to the peer, and the transport compares without regard to case.
+    assert Candidate.parse("1 1 UDP 1 fe80::1%eth0 5000 typ host")?.text() == "1 1 udp 1 fe80::1 5000 typ host"
+    assert Candidate.parse("1 1 udp 1 a.local 5000 typ host")?.socket_address() == .None
+}
+
+test "broken candidate lines are refused" {
+    for line in [
+        "", "1 1 udp 1 10.0.0.5 5000 typ", "1 1 udp 1 10.0.0.5 65536 typ host", "1 1 udp 4294967296 10.0.0.5 5000 typ host",
+        "1 1 sctp 1 10.0.0.5 5000 typ host", "1 1 udp 1 10.0.0.5 5000 typ other", "1! 1 udp 1 10.0.0.5 5000 typ host",
+        "1 1 udp 1 10.0.0.5 5000 typ srflx raddr 1.2.3.4", "1 1 udp 1 10.0.0.5 5000 typ host tcptype up", "1 1 udp 1 not-an-address 5000 typ host",
+        "1 -1 udp 1 10.0.0.5 5000 typ host", "1 1 udp 99999999999999999999 10.0.0.5 5000 typ host", "1  1 udp 1 10.0.0.5 5000 typ host",
+    ] {
+        assert (try Candidate.parse(line)) == .Err(.InvalidCandidate)
+    }
+}
+
+test "credentials come from random bytes and are checked" {
+    let random = Vec.filled(RANDOM_BYTES, 0u8)
+    for i in 0..RANDOM_BYTES { random[i] = (i * 5 + 62).to_u8() }
+    let made = Credentials.from_random(random)
+    made.check()?
+    assert (made.ufrag.len(), made.password.len()) == (16, 32)
+    assert made.ufrag.starts_with("+DI")
+    for (ufrag, password) in [("abc", "0123456789012345678901"), ("abcd", "short"), ("ab:d", "0123456789012345678901"), ("abcd", "012345678901234567890 ")] {
+        assert (try Credentials { ufrag: ufrag.clone(), password: password.clone() }.check()) == .Err(.InvalidCredentials)
+    }
+}
+
+test "both agents give a pair the same priority" {
+    // The examples follow the formula of RFC 8445 section 6.1.2.3.
+    assert pair_priority(true, 5, 3) == 3 * 0xffff_ffff + 2 * 5 + 1
+    for (a, b) in [(5u32, 3u32), (3u32, 5u32), (7u32, 7u32), (0xffff_ffffu32, 0x7fff_ffffu32)] {
+        assert pair_priority(true, a, b) == pair_priority(false, b, a)
+    }
+}
+
+test "a router sends checks by name and other packets by address" {
+    let a = std.sys.SocketAddr.localhost(1000)
+    let r = Router.new()
+    r.register("aaaa", 1)
+    r.register("bbbb", 2)
+    assert r.route(a, named_check("aaaa")) == .Some(1)
+    assert r.route(a, named_check("bbbb")) == .Some(2)
+    assert r.route(a, named_check("cccc")) == .None
+
+    // Data follows the last agent that sent to the address, and a check does not change that.
+    assert r.route(a, [20, 1, 2]) == .None
+    r.learn(a, 2)
+    assert r.route(a, [20, 1, 2]) == .Some(2)
+    r.unregister(2)
+    assert r.route(a, [20, 1, 2]) == .None
+    assert r.route(a, named_check("bbbb")) == .None
+}
+
+/// named_check returns a check for an agent.
+priv fn named_check(ufrag: str) -> Vec<u8> {
+    let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [0u8; 12])
+    let _ = message.add_text(stun.ATTR_USERNAME, "${ufrag}:peer") ?? ()
+    message.into_vec()
+}

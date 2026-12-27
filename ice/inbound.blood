@@ -1,0 +1,159 @@
+/// Inbound packets are data from a known address, or checks and answers that carry a valid signature.
+namespace ice
+
+/// receive_data delivers a datagram from an address that belongs to the peer.
+priv fn receive_data(mut a: Agent, link: u64, from: std.sys.SocketAddr, move packet: Vec<u8>, now: u64) {
+    // Nearly every packet comes over the current route.
+    if a.route() is .Some(route) && route.to == from {
+        a.heard_at = std.num.max(a.heard_at, now)
+        a.effects.push(.Data { packet: move packet })
+        return
+    }
+
+    // The peer may use another of its addresses, or the path from before a restart.
+    let is_known = a.remotes.any { remote => remote.address == from }
+    let is_old = if a.old_route is .Some(old) { old.route == Route { link, to: from } } else { false }
+    if is_known || is_old { a.effects.push(.Data { packet: move packet }) }
+}
+
+/// receive_check handles a STUN message and drops what is malformed or not signed by the peer.
+priv fn receive_check(mut a: Agent, link: u64, from: std.sys.SocketAddr, packet: Vec<u8>, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // Without the peer's credentials nothing can be verified.
+    if !is_active(a) { return }
+    let .Ok(message) = try stun.Message.decode(packet) else { return }
+    if message.kind().method != stun.METHOD_BINDING { return }
+    match message.kind().class {
+        .Request => receive_request(mut a, link, from, message, now)?,
+        .Success => receive_success(mut a, link, from, message, now),
+        .Failure => receive_failure(mut a, link, from, message, now)?,
+        .Indication => {}
+    }
+}
+
+/// receive_request answers a check of the peer and checks the same pair in return.
+priv fn receive_request(mut a: Agent, link: u64, from: std.sys.SocketAddr, message: stun.Message, now: u64)
+    needs { blood_crypto.Native } fails { Error } {
+    // The username names both agents and the password is ours.
+    let .Some(credentials) = a.remote_credentials else { return }
+    let expected = "${a.local_credentials.ufrag}:${credentials.ufrag}"
+    if (try message.text(stun.ATTR_USERNAME)) != .Ok(expected) { return }
+    if (try message.check_integrity(std.bytes.of_str(a.local_credentials.password))).is_err() { return }
+    if !settle_roles(mut a, message, link, from)? { return }
+
+    // An unknown address is a new candidate behind a NAT or a TCP connection.
+    let .Some(local) = a.locals.find_index { entry => entry.link == link && entry.candidate.kind != .ServerReflexive } else { return }
+    let transport = a.locals[local].candidate.transport
+    let known = find_remote(a, transport, from)
+    let remote = if known is .Some(at) { at } else {
+        let candidate = Candidate.from_socket(.PeerReflexive, transport, opposite(a.locals[local].candidate.tcp_type), from)
+        candidate.priority = attribute_u32(message, stun.ATTR_PRIORITY) ?? candidate.priority
+        let .Some(at) = add_remote(mut a, move candidate, from, now) else { return }
+        at
+    }
+    let .Some(at) = add_pair(mut a, local, remote, now) else { return }
+    send_answer(mut a, message, link, from)?
+    if is_selected_remote(a, remote) { a.heard_at = now }
+
+    // RFC 8445 section 7.3.1.4 checks the pair in return, even when it had failed.
+    if a.pairs[at].state != .Succeeded {
+        a.pairs[at].checks = 0
+        if a.pairs[at].state != .InProgress || a.pairs[at].check_at == std.u64.MAX { a.pairs[at].check_at = now }
+        if a.pairs[at].state == .Failed { a.pairs[at].state = .Waiting }
+    }
+
+    // The controlling agent asks to use the pair.
+    if a.controlling || !message.contains(stun.ATTR_USE_CANDIDATE) { return }
+    a.pairs[at].nominated = true
+    if a.pairs[at].state == .Succeeded && is_better(a, a.pairs[at].priority) { select(mut a, at, now) }
+}
+
+/// receive_success marks the pair of an answered check as working.
+priv fn receive_success(mut a: Agent, link: u64, from: std.sys.SocketAddr, message: stun.Message, now: u64) needs { blood_crypto.Native } {
+    // An answer from another address means that a NAT treats the two directions differently.
+    if !is_signed_by_peer(a, message) { return }
+    let .Some(pending) = take_pending(mut a, link, from, message.transaction_id()) else { return }
+    let at = pending.pair
+    a.pairs[at].state = .Succeeded
+    a.pairs[at].checks = 0
+    a.pairs[at].round_trip = .Some(now - std.num.min(pending.sent_at, now))
+
+    // Only an answer renews the peer's consent.
+    if a.selected == .Some(at) {
+        a.consent_at = now
+        a.heard_at = now
+    }
+
+    // Both agents switch to a nominated pair that works, and an answer to a plain check needs no repetition.
+    let agreed = if a.controlling { pending.nominates } else { a.pairs[at].nominated }
+    if agreed && is_better(a, a.pairs[at].priority) { select(mut a, at, now) }
+    if a.nominating != .Some(at) || pending.nominates { a.pairs[at].check_at = std.u64.MAX }
+}
+
+/// receive_failure changes the role when the peer reports a conflict.
+priv fn receive_failure(mut a: Agent, link: u64, from: std.sys.SocketAddr, message: stun.Message, now: u64)
+    needs { blood_crypto.Native } fails { Error } {
+    // Other errors leave the pair to its timer.
+    if !is_signed_by_peer(a, message) { return }
+    let .Ok(error) = try message.error_code() else { return }
+    if error.code != stun.CODE_ROLE_CONFLICT { return }
+    let .Some(pending) = take_pending(mut a, link, from, message.transaction_id()) else { return }
+
+    // A check from before an earlier switch must not switch back. A new tie breaker avoids an endless conflict.
+    if pending.controlling == a.controlling { set_role(mut a, !a.controlling) }
+    a.tie_breaker = a.ids.next_u64() ?? fail .CryptoUnavailable
+    a.pairs[pending.pair].checks = 0
+    a.pairs[pending.pair].check_at = now
+    if a.pairs[pending.pair].state != .Succeeded { a.pairs[pending.pair].state = .Waiting }
+}
+
+/// settle_roles resolves a conflict and reports whether the request still needs an answer.
+priv fn settle_roles(mut a: Agent, message: stun.Message, link: u64, from: std.sys.SocketAddr) -> bool needs { blood_crypto.Native } fails { Error } {
+    // The attribute names the peer's role, which must differ from ours.
+    let kind = if a.controlling { stun.ATTR_ICE_CONTROLLING } else { stun.ATTR_ICE_CONTROLLED }
+    let .Ok(value) = try message.get(kind) else { return true }
+    if value.len() != 8 { return false }
+
+    // The larger tie breaker controls.
+    let wins = a.tie_breaker >= std.bytes.load_u64_be(value, 0)
+    if wins == a.controlling {
+        send_conflict(mut a, message, link, from)?
+        return false
+    }
+    set_role(mut a, !a.controlling)
+    true
+}
+
+/// is_signed_by_peer checks an answer, which the peer signs with its own password.
+priv fn is_signed_by_peer(a: Agent, message: stun.Message) -> bool needs { blood_crypto.Native } {
+    let .Some(credentials) = a.remote_credentials else { return false }
+    (try message.check_integrity(std.bytes.of_str(credentials.password))).is_ok()
+}
+
+/// take_pending removes the check that an answer belongs to, if the answer came back on the same path.
+priv fn take_pending(mut a: Agent, link: u64, from: std.sys.SocketAddr, id: [u8]) -> Option<Pending> {
+    let .Some(at) = a.pending.find_index { pending => pending.id[0..12] == id } else { return .None }
+    let pair = a.pairs[a.pending[at].pair]
+    if a.locals[pair.local].link != link || a.remotes[pair.remote].address != from { return .None }
+    (try std.Vec.swap_remove(mut a.pending, at)).ok()
+}
+
+/// is_selected_remote reports whether a candidate of the peer belongs to the selected pair.
+priv fn is_selected_remote(a: Agent, remote: u64) -> bool {
+    let .Some(at) = a.selected else { return false }
+    a.pairs[at].remote == remote
+}
+
+/// opposite returns the side of a TCP connection that faces ours.
+priv fn opposite(ours: Option<TcpType>) -> Option<TcpType> {
+    match ours {
+        .Some(.Active) => .Some(.Passive),
+        .Some(.Passive) => .Some(.Active),
+        _ => ours,
+    }
+}
+
+/// attribute_u32 reads a 4-byte attribute.
+priv fn attribute_u32(message: stun.Message, kind: u16) -> Option<u32> {
+    let .Ok(value) = try message.get(kind) else { return .None }
+    if value.len() == 4 { .Some(std.bytes.load_u32_be(value, 0)) } else { .None }
+}

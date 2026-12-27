@@ -1,0 +1,92 @@
+/// Selection chooses the pair that carries the data and watches that the peer still agrees to receive it.
+namespace ice
+
+/// Choice is the pair that a controlling agent would nominate.
+@derive(Copy)
+priv struct Choice {
+    /// pair is its index.
+    priv pair: u64
+    /// ready_at is the time until which a more direct path may still appear.
+    priv ready_at: u64
+}
+
+/// nomination_choice returns the best working pair, or none when this agent has nothing to nominate.
+priv fn nomination_choice(a: Agent) -> Option<Choice> {
+    // An aggressive agent nominates with its checks instead.
+    if !a.controlling || a.config.nomination == .Aggressive || a.selected is .Some(_) || a.nominating is .Some(_) { return .None }
+
+    // Priorities decide between the working pairs.
+    let best: Option<u64> = .None
+    for at in 0..a.pairs.len() {
+        if a.pairs[at].state != .Succeeded { continue }
+        let better = if best is .Some(old) { a.pairs[at].priority > a.pairs[old].priority } else { true }
+        if better { best = .Some(at) }
+    }
+
+    // Indirect paths have to wait, which gives direct ones a chance.
+    let .Some(pair) = best else { return .None }
+    let ours = wait_for(a.config, a.locals[a.pairs[pair].local].candidate.kind)
+    let theirs = wait_for(a.config, a.remotes[a.pairs[pair].remote].candidate.kind)
+    .Some(Choice { pair, ready_at: a.started_at + std.num.max(ours, theirs) })
+}
+
+/// nominate tells the peer about the choice with the next check of the pair.
+priv fn nominate(mut a: Agent, now: u64) {
+    // Wait while a more direct path may still appear.
+    let .Some(choice) = nomination_choice(a) else { return }
+    if now < choice.ready_at { return }
+
+    // The check itself is sent with the others that are due.
+    a.nominating = .Some(choice.pair)
+    a.pairs[choice.pair].checks = 0
+    a.pairs[choice.pair].check_at = now
+}
+
+/// wait_for returns how long a candidate type has to wait.
+priv fn wait_for(config: Config, kind: CandidateType) -> u64 {
+    match kind {
+        .Host => 0,
+        .ServerReflexive => config.reflexive_wait,
+        .PeerReflexive => config.peer_reflexive_wait,
+        .Relay => config.relay_wait,
+    }
+}
+
+/// select makes a pair carry the data.
+priv fn select(mut a: Agent, at: u64, now: u64) {
+    // The answer that led here is the peer's consent.
+    a.selected = .Some(at)
+    a.nominating = .None
+    a.old_route = .None
+    a.heard_at = now
+    a.consent_at = now
+    a.keepalive_at = now + a.config.keepalive_interval
+
+    // Stop checking pairs that could not replace it.
+    let chosen = a.pairs[at].priority
+    for pair in mut a.pairs {
+        if a.config.nomination == .Regular || pair.priority <= chosen { pair.check_at = std.u64.MAX }
+    }
+
+    // Report the pair before the state that it causes.
+    let local = a.locals[a.pairs[at].local].candidate.clone()
+    let remote = a.remotes[a.pairs[at].remote].candidate.clone()
+    a.effects.push(.Selected { local: move local, remote: move remote })
+    change_state(mut a, .Connected)
+}
+
+/// watch gives up without a path and reports a peer that has fallen silent.
+priv fn watch(mut a: Agent, now: u64) {
+    // RFC 7675 forbids sending once the consent has run out.
+    let limit = if a.selected is .Some(_) { a.consent_at + a.config.consent_timeout } else { a.started_at + a.config.checking_timeout }
+    if now >= limit {
+        clear(mut a)
+        a.old_route = .None
+        change_state(mut a, .Failed)
+        return
+    }
+
+    // A silent path can recover until then.
+    if a.selected is .None { return }
+    change_state(mut a, if now >= a.heard_at + a.config.disconnected_timeout { .Disconnected } else { .Connected })
+}

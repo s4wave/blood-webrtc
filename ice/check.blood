@@ -1,0 +1,117 @@
+/// Checks are signed Binding requests that prove that a pair works in both directions.
+namespace ice
+
+/// PENDING_TIMEOUT is how long an answer to a check still counts.
+priv const PENDING_TIMEOUT: u64 = 4 * SECOND
+
+/// Pending is a check without an answer.
+@derive(Copy)
+priv struct Pending {
+    /// id is the transaction identifier.
+    priv id: [u8; 12]
+    /// pair is the index of the pair.
+    priv pair: u64
+    /// sent_at is the time of the check.
+    priv sent_at: u64
+    /// controlling is the role that the check claimed.
+    priv controlling: bool
+    /// nominates reports whether the check asked to use the pair.
+    priv nominates: bool
+}
+
+/// run_checks sends every check that is due and the keepalive of the selected pair.
+priv fn run_checks(mut a: Agent, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // Forget the checks that nobody will answer.
+    a.pending.retain { pending => now < pending.sent_at + PENDING_TIMEOUT }
+
+    // A pair fails when its last check stays without an answer.
+    for at in 0..a.pairs.len() {
+        if now < a.pairs[at].check_at { continue }
+        if a.pairs[at].checks >= a.config.max_checks {
+            a.pairs[at].state = .Failed
+            a.pairs[at].check_at = std.u64.MAX
+            if a.nominating == .Some(at) { a.nominating = .None }
+            continue
+        }
+        a.pairs[at].checks += 1
+        a.pairs[at].check_at = now + a.config.check_interval
+        if a.pairs[at].state != .Succeeded { a.pairs[at].state = .InProgress }
+        send_check(mut a, at, now)?
+    }
+
+    // The keepalive also renews the peer's consent.
+    if a.selected is .Some(at) && now >= a.keepalive_at {
+        a.keepalive_at = now + a.config.keepalive_interval
+        send_check(mut a, at, now)?
+    }
+}
+
+/// send_check sends one check on a pair.
+priv fn send_check(mut a: Agent, at: u64, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // A controlling agent nominates its choice, or every pair in aggressive mode.
+    let .Some(remote) = a.remote_credentials else { return }
+    let pair = a.pairs[at]
+    let nominates = a.controlling && (a.nominating == .Some(at) || a.config.nomination == .Aggressive && a.selected != .Some(at))
+    let id = a.ids.next() ?? fail .CryptoUnavailable
+    let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, id)
+
+    // Sign it with the password of the receiver.
+    let signed = try {
+        message.add_text(stun.ATTR_USERNAME, "${remote.ufrag}:${a.local_credentials.ufrag}")?
+        message.add(stun.ATTR_PRIORITY, be32(a.locals[pair.local].candidate.peer_reflexive_priority()))?
+        message.add(if a.controlling { stun.ATTR_ICE_CONTROLLING } else { stun.ATTR_ICE_CONTROLLED }, be64(a.tie_breaker))?
+        if nominates { message.add(stun.ATTR_USE_CANDIDATE, [])? }
+        message.add_integrity(std.bytes.of_str(remote.password))?
+        message.add_fingerprint()?
+    }
+    if signed.is_err() { fail .CryptoUnavailable }
+
+    // Remember it until the answer arrives.
+    a.pending.push(Pending { id, pair: at, sent_at: now, controlling: a.controlling, nominates })
+    a.effects.push(.Transmit { link: a.locals[pair.local].link, to: a.remotes[pair.remote].address, packet: message.into_vec() })
+}
+
+/// send_answer tells the peer which address its check came from.
+priv fn send_answer(mut a: Agent, request: stun.Message, link: u64, to: std.sys.SocketAddr) needs { blood_crypto.Native } fails { Error } {
+    let message = response(request, .Success)
+    let signed = try {
+        message.add_xor_address(stun.ATTR_XOR_MAPPED_ADDRESS, to)?
+        message.add_integrity(std.bytes.of_str(a.local_credentials.password))?
+        message.add_fingerprint()?
+    }
+    if signed.is_err() { fail .CryptoUnavailable }
+    a.effects.push(.Transmit { link, to, packet: message.into_vec() })
+}
+
+/// send_conflict tells the peer to change its role.
+priv fn send_conflict(mut a: Agent, request: stun.Message, link: u64, to: std.sys.SocketAddr) needs { blood_crypto.Native } fails { Error } {
+    let message = response(request, .Failure)
+    let signed = try {
+        message.add_error_code(stun.ErrorCode { code: stun.CODE_ROLE_CONFLICT, reason: "Role Conflict" })?
+        message.add_integrity(std.bytes.of_str(a.local_credentials.password))?
+        message.add_fingerprint()?
+    }
+    if signed.is_err() { fail .CryptoUnavailable }
+    a.effects.push(.Transmit { link, to, packet: message.into_vec() })
+}
+
+/// response starts an answer with the identifier of the request.
+priv fn response(request: stun.Message, class: stun.Class) -> stun.Message {
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { id[i] = request.transaction_id()[i] }
+    stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class }, id)
+}
+
+/// be32 returns a number in network order.
+priv fn be32(value: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_be(value)
+    out.into_vec()
+}
+
+/// be64 returns a number in network order.
+priv fn be64(value: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_be(value)
+    out.into_vec()
+}

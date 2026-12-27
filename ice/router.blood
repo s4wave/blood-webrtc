@@ -1,0 +1,50 @@
+/// Router finds the agent of a packet when several agents share one socket.
+namespace ice
+
+/// Router maps username fragments and remote addresses to agents.
+pub struct Router {
+    /// fragments maps the local username fragment to its agent.
+    priv fragments: Map<str, u64>
+    /// addresses maps the remote addresses that an agent sent to.
+    priv addresses: Map<std.sys.SocketAddr, u64>
+}
+
+/// new returns a router without agents.
+pub fn Router.new() -> Router {
+    Router { fragments: Map.new(), addresses: Map.new() }
+}
+
+/// register sends the first checks for a username fragment to an agent.
+pub fn Router.register(mut r: Router, ufrag: str, agent: u64) {
+    r.fragments.insert(ufrag.clone(), agent)
+}
+
+/// unregister forgets an agent.
+pub fn Router.unregister(mut r: Router, agent: u64) {
+    r.fragments.retain { _, owner => owner != agent }
+    r.addresses.retain { _, owner => owner != agent }
+}
+
+/// learn sends later packets from a remote address to the agent that has just sent to it.
+///
+/// Only our own packets teach the router, so a stranger cannot fill it or take over an address.
+pub fn Router.learn(mut r: Router, remote: std.sys.SocketAddr, agent: u64) {
+    if r.addresses.lookup(remote) != .Some(agent) { r.addresses.insert(remote, agent) }
+}
+
+/// route returns the agent for a packet, or none when nobody expects it.
+pub fn Router.route(r: Router, from: std.sys.SocketAddr, packet: [u8]) -> Option<u64> {
+    // A check names its receiver, even when another agent has used the address before.
+    if request_ufrag(packet) is .Some(ufrag) { return r.fragments.lookup(ufrag) }
+    r.addresses.lookup(from)
+}
+
+/// request_ufrag returns the receiver's username fragment of a connectivity check, or none for any other packet.
+pub fn request_ufrag(packet: [u8]) -> Option<str> {
+    // Data packets are the common case and end here.
+    if !stun.is_message(packet) || packet[0] != 0 || packet[1] != 1 { return .None }
+    let .Ok(message) = try stun.Message.decode(packet) else { return .None }
+    let .Ok(username) = try message.text(stun.ATTR_USERNAME) else { return .None }
+    let .Ok(colon) = try username.find(":") else { return .None }
+    .Some(username[0..colon].clone())
+}

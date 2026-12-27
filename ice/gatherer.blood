@@ -1,0 +1,121 @@
+/// Gatherer asks STUN servers how the sockets of an agent look from outside.
+namespace ice
+
+/// GATHER_TIMEOUT is how long the gatherer waits for a server.
+pub const GATHER_TIMEOUT: u64 = 5 * SECOND
+
+/// GATHER_RTO is the time before the first retransmission, which doubles each time.
+priv const GATHER_RTO: u64 = 250_000_000
+
+/// GatherEvent is an input of the gatherer.
+pub enum GatherEvent {
+    /// Ask sends a request from a socket to a server.
+    Ask { link: u64, server: std.sys.SocketAddr }
+    /// Packet is a datagram that arrived on a socket.
+    Packet { link: u64, from: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Timer reports that the deadline passed.
+    Timer
+}
+
+/// GatherEffect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum GatherEffect {
+    /// Transmit sends a packet from a socket.
+    Transmit { link: u64, to: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Mapped reports the address of a socket as a server sees it.
+    Mapped { link: u64, address: std.sys.SocketAddr }
+}
+
+/// Probe is a request without an answer.
+priv struct Probe {
+    /// id is the transaction identifier.
+    priv id: [u8; 12]
+    /// link names the socket.
+    priv link: u64
+    /// server is the destination.
+    priv server: std.sys.SocketAddr
+    /// interval is the time until the next retransmission.
+    priv interval: u64
+    /// send_at is the time to send again.
+    priv send_at: u64
+    /// expires_at is the time to give up.
+    priv expires_at: u64
+}
+
+/// Gatherer is the state machine of the requests to STUN servers.
+pub struct Gatherer {
+    /// ids names the transactions.
+    priv ids: stun.TransactionIds
+    /// probes lists the requests without an answer.
+    priv probes: Vec<Probe>
+    /// effects queues the actions for the host.
+    priv effects: Vec<GatherEffect>
+}
+
+/// new takes a seed from a secure random source.
+pub fn Gatherer.new(move seed: Vec<u8>) -> Gatherer requires seed.len() >= stun.MIN_SEED_BYTES {
+    Gatherer { ids: stun.TransactionIds.new(move seed), probes: [], effects: [] }
+}
+
+/// is_done reports whether every server has answered or run out of time.
+pub fn Gatherer.is_done(g: Gatherer) -> bool {
+    g.probes.is_empty()
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Gatherer.take_effects(mut g: Gatherer) -> Vec<GatherEffect> {
+    std.mem.take(mut g.effects)
+}
+
+/// next_deadline returns the time of the next Timer event, or none when no request is under way.
+pub fn Gatherer.next_deadline(g: Gatherer) -> Option<u64> {
+    let deadline = std.u64.MAX
+    for probe in g.probes { deadline = std.num.min(deadline, std.num.min(probe.send_at, probe.expires_at)) }
+    if deadline == std.u64.MAX { .None } else { .Some(deadline) }
+}
+
+/// expects reports whether a packet answers a request of this gatherer and not of the agent on the same socket.
+pub fn Gatherer.expects(g: Gatherer, from: std.sys.SocketAddr, packet: [u8]) -> bool {
+    if g.probes.is_empty() || !stun.is_message(packet) { return false }
+    g.probes.any { probe => probe.server == from && probe.id[0..12] == packet[8..20] }
+}
+
+/// apply changes the state for one event at a monotonic time in nanoseconds and queues the effects.
+pub fn Gatherer.apply(mut g: Gatherer, move event: GatherEvent, now: u64) needs { blood_crypto.Native } fails { Error } {
+    match move event {
+        .Ask { link, server } => {
+            let id = g.ids.next() ?? fail .CryptoUnavailable
+            g.effects.push(.Transmit { link, to: server, packet: probe_packet(id) })
+            g.probes.push(Probe { id, link, server, interval: GATHER_RTO, send_at: now + GATHER_RTO, expires_at: now + GATHER_TIMEOUT })
+        }
+        .Packet { link, from, packet } => {
+            // A server that answers with an error has nothing to tell us.
+            let .Ok(message) = try stun.Message.decode(packet) else { return }
+            let class = message.kind().class
+            let id = message.transaction_id()
+            let matches = g.probes.any { probe => probe.link == link && probe.server == from && probe.id[0..12] == id }
+            if !matches || class != .Success && class != .Failure { return }
+            g.probes.retain { probe => probe.id[0..12] != id }
+            if class == .Failure { return }
+
+            // Old servers send the address in the clear.
+            let mapped = try message.xor_address(stun.ATTR_XOR_MAPPED_ADDRESS)
+            let plain = try message.address(stun.ATTR_MAPPED_ADDRESS)
+            if mapped is .Ok(address) { g.effects.push(.Mapped { link, address }) } else if plain is .Ok(address) { g.effects.push(.Mapped { link, address }) }
+        }
+        .Timer => {
+            g.probes.retain { probe => now < probe.expires_at }
+            for probe in mut g.probes {
+                if now < probe.send_at { continue }
+                probe.interval *= 2
+                probe.send_at = now + probe.interval
+                g.effects.push(.Transmit { link: probe.link, to: probe.server, packet: probe_packet(probe.id) })
+            }
+        }
+    }
+}
+
+/// probe_packet returns a Binding request without credentials.
+priv fn probe_packet(id: [u8; 12]) -> Vec<u8> {
+    stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, id).into_vec()
+}

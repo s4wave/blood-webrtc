@@ -1,0 +1,322 @@
+/// Agent is the state machine that finds, selects and watches the path to one peer.
+namespace ice
+
+/// SECOND is one second in nanoseconds, the unit of every time in this package.
+pub const SECOND: u64 = 1_000_000_000
+
+/// Nomination says how a controlling agent picks the pair to use.
+@derive(Copy, Eq, Show)
+pub enum Nomination {
+    /// Regular checks first and then nominates the best working pair.
+    Regular
+    /// Aggressive nominates with every check, which saves a round trip and may switch to a better pair later.
+    Aggressive
+}
+
+/// Config holds the timing of an agent in nanoseconds.
+pub struct Config {
+    /// nomination says how a controlling agent picks the pair to use.
+    pub nomination: Nomination = Nomination.Regular
+    /// check_interval is the time between two checks of one pair.
+    pub check_interval: u64 = 200_000_000
+    /// max_checks is how many checks a pair may leave unanswered before it fails.
+    pub max_checks: u64 = 8
+    /// keepalive_interval is the time between two checks of the selected pair.
+    pub keepalive_interval: u64 = 2_000_000_000
+    /// disconnected_timeout is the silence after which the agent reports a disconnection.
+    pub disconnected_timeout: u64 = 5_000_000_000
+    /// consent_timeout is how long the peer may leave our checks unanswered before we must stop sending, at most 30 seconds in RFC 7675.
+    pub consent_timeout: u64 = 30_000_000_000
+    /// checking_timeout is how long the agent looks for a first path.
+    pub checking_timeout: u64 = 30_000_000_000
+    /// reflexive_wait delays the nomination of a server reflexive candidate, in favor of a direct path.
+    pub reflexive_wait: u64 = 500_000_000
+    /// peer_reflexive_wait delays the nomination of a peer reflexive candidate.
+    pub peer_reflexive_wait: u64 = 1_000_000_000
+    /// relay_wait delays the nomination of a relayed candidate.
+    pub relay_wait: u64 = 2_000_000_000
+}
+
+/// State is the progress of the connection.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// New has no remote credentials yet.
+    New
+    /// Checking looks for a working pair.
+    Checking
+    /// Connected has a selected pair.
+    Connected
+    /// Disconnected has a selected pair that is silent for now.
+    Disconnected
+    /// Failed has no path until a restart.
+    Failed
+    /// Closed ignores every event.
+    Closed
+}
+
+/// Event is an input of the agent.
+pub enum Event {
+    /// AddLocal offers an address of ours, where link names the socket or relay that sends from it.
+    AddLocal { candidate: Candidate, link: u64 }
+    /// AddRemote offers an address of the peer.
+    AddRemote { candidate: Candidate }
+    /// Resolved gives the address of a name that the agent asked for.
+    Resolved { name: str, ip: std.sys.IpAddr }
+    /// Start gives the role and the peer's credentials, at the beginning and after each restart.
+    Start { controlling: bool, remote: Credentials }
+    /// Restart forgets all candidates and takes new local credentials. Data keeps its old path until a new one is selected.
+    Restart { local: Credentials }
+    /// Packet is a datagram that arrived on a link.
+    Packet { link: u64, from: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Send passes a datagram to the peer, or drops it without a path.
+    Send { data: Vec<u8> }
+    /// Timer reports that the deadline passed.
+    Timer
+    /// Close ends the agent.
+    Close
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Transmit sends a packet from a link.
+    Transmit { link: u64, to: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Data delivers what the peer sent.
+    Data { packet: Vec<u8> }
+    /// Gathered gives a local candidate with its final priority, to be signaled to the peer.
+    Gathered { candidate: Candidate }
+    /// Resolve asks for the address of a .local name.
+    Resolve { name: str }
+    /// Changed reports a new state.
+    Changed { state: State }
+    /// Selected reports the pair that carries the data from now on.
+    Selected { local: Candidate, remote: Candidate }
+}
+
+/// Route is where data goes.
+@derive(Copy, Eq, Show)
+pub struct Route {
+    /// link names the socket or relay.
+    pub link: u64
+    /// to is the address of the peer.
+    pub to: std.sys.SocketAddr
+}
+
+/// OldRoute is the path from before a restart.
+@derive(Copy)
+priv struct OldRoute {
+    /// route is the path.
+    priv route: Route
+    /// expires_at is the time when the peer's consent for it ends.
+    priv expires_at: u64
+}
+
+/// Agent owns the candidates, the pairs and the timers of one connection.
+pub struct Agent {
+    /// config holds the timing.
+    priv config: Config
+    /// ids names the transactions.
+    priv ids: stun.TransactionIds
+    /// state is the progress of the connection.
+    priv state: State
+    /// controlling reports whether this agent nominates.
+    priv controlling: bool
+    /// tie_breaker decides which agent changes its role when both have the same.
+    priv tie_breaker: u64
+    /// local_credentials are ours.
+    priv local_credentials: Credentials
+    /// remote_credentials are the peer's, absent until Start.
+    priv remote_credentials: Option<Credentials>
+    /// locals lists our candidates.
+    priv locals: Vec<Local>
+    /// remotes lists the peer's candidates.
+    priv remotes: Vec<Remote>
+    /// unresolved lists the peer's candidates whose name has no address yet.
+    priv unresolved: Vec<Candidate>
+    /// pairs lists the combinations to check, which keep their index until a restart.
+    priv pairs: Vec<Pair>
+    /// pending lists the checks without an answer.
+    priv pending: Vec<Pending>
+    /// selected is the index of the pair in use.
+    priv selected: Option<u64>
+    /// nominating is the index of the pair that a controlling agent has chosen.
+    priv nominating: Option<u64>
+    /// old_route carries data between a restart and the next selection.
+    priv old_route: Option<OldRoute>
+    /// started_at is the time of the last Start.
+    priv started_at: u64
+    /// heard_at is the time of the last packet from the selected remote candidate.
+    priv heard_at: u64
+    /// consent_at is the time of the last answer on the selected pair.
+    priv consent_at: u64
+    /// keepalive_at is the time of the next check of the selected pair.
+    priv keepalive_at: u64
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new returns an agent without candidates, whose seed must come from a secure random source.
+pub fn Agent.new(move config: Config, move local: Credentials, move seed: Vec<u8>) -> Agent needs { blood_crypto.Native } fails { Error }
+    requires seed.len() >= stun.MIN_SEED_BYTES {
+    // Refuse credentials that the peer would refuse.
+    local.check()?
+    let ids = stun.TransactionIds.new(move seed)
+    let tie_breaker = ids.next_u64() ?? fail .CryptoUnavailable
+    Agent {
+        config: move config, ids: move ids, state: .New, controlling: false, tie_breaker, local_credentials: move local, remote_credentials: .None, locals: [],
+        remotes: [], unresolved: [], pairs: [], pending: [], selected: .None, nominating: .None, old_route: .None, started_at: 0, heard_at: 0,
+        consent_at: 0, keepalive_at: 0, effects: [],
+    }
+}
+
+/// state returns the progress of the connection.
+pub fn Agent.state(a: Agent) -> State {
+    a.state
+}
+
+/// is_controlling reports the role, which a conflict can change.
+pub fn Agent.is_controlling(a: Agent) -> bool {
+    a.controlling
+}
+
+/// credentials returns our credentials.
+pub fn Agent.credentials(a: Agent) -> Credentials {
+    a.local_credentials.clone()
+}
+
+/// round_trip returns the time that the last check of the selected pair took.
+pub fn Agent.round_trip(a: Agent) -> Option<u64> {
+    let .Some(at) = a.selected else { return .None }
+    a.pairs[at].round_trip
+}
+
+/// route returns where data goes, or none without a path that the peer has agreed to.
+pub fn Agent.route(a: Agent) -> Option<Route> {
+    if a.selected is .Some(at) {
+        let pair = a.pairs[at]
+        return .Some(Route { link: a.locals[pair.local].link, to: a.remotes[pair.remote].address })
+    }
+    if a.old_route is .Some(old) { .Some(old.route) } else { .None }
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Agent.take_effects(mut a: Agent) -> Vec<Effect> {
+    std.mem.take(mut a.effects)
+}
+
+/// apply changes the state for one event at a monotonic time in nanoseconds and queues the effects.
+///
+/// Input that breaks its format fails and changes nothing. Packets never fail, because strangers can send them.
+pub fn Agent.apply(mut a: Agent, move event: Event, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // A closed agent stays closed.
+    if a.state == .Closed { return }
+    match move event {
+        // Data does not move any timer that tick would have to look at.
+        .Send(data) => {
+            if a.route() is .Some(route) { a.effects.push(.Transmit { link: route.link, to: route.to, packet: move data }) }
+            return
+        }
+        .Packet { link, from, packet } => {
+            if !stun.is_message(packet) { return receive_data(mut a, link, from, move packet, now) }
+            receive_check(mut a, link, from, packet, now)?
+        }
+        .AddLocal { candidate, link } => add_local(mut a, move candidate, link, now),
+        .AddRemote(candidate) => add_signaled(mut a, move candidate, now),
+        .Resolved { name, ip } => resolve(mut a, name, ip, now),
+        .Start { controlling, remote } => {
+            remote.check()?
+            start(mut a, controlling, move remote, now)
+        }
+        .Restart(local) => {
+            local.check()?
+            restart(mut a, move local, now)
+        }
+        .Timer => {}
+        .Close => {
+            clear(mut a)
+            a.old_route = .None
+            change_state(mut a, .Closed)
+            return
+        }
+    }
+    tick(mut a, now)?
+}
+
+/// next_deadline returns the time of the next Timer event, or none when only an event from outside can cause work.
+pub fn Agent.next_deadline(a: Agent) -> Option<u64> {
+    // The old path runs out by itself.
+    let deadline = if a.old_route is .Some(old) { old.expires_at } else { std.u64.MAX }
+    if is_active(a) {
+        // A selected pair is watched, and its absence has a limit.
+        if a.selected is .Some(_) {
+            deadline = std.num.min(deadline, std.num.min(a.keepalive_at, a.consent_at + a.config.consent_timeout))
+            if a.state == .Connected { deadline = std.num.min(deadline, a.heard_at + a.config.disconnected_timeout) }
+        } else {
+            deadline = std.num.min(deadline, a.started_at + a.config.checking_timeout)
+            if nomination_choice(a) is .Some(choice) { deadline = std.num.min(deadline, choice.ready_at) }
+        }
+        for pair in a.pairs { deadline = std.num.min(deadline, pair.check_at) }
+    }
+    if deadline == std.u64.MAX { .None } else { .Some(deadline) }
+}
+
+/// is_active reports whether the agent knows the peer and has not given up.
+priv fn is_active(a: Agent) -> bool {
+    a.remote_credentials is .Some(_) && a.state != .Failed && a.state != .Closed
+}
+
+/// start begins the checks. A second Start without a restart is ignored.
+priv fn start(mut a: Agent, controlling: bool, move remote: Credentials, now: u64) {
+    // The pairs that formed earlier are ready to be checked.
+    if a.remote_credentials is .Some(_) || a.state == .Failed { return }
+    a.remote_credentials = .Some(move remote)
+    a.started_at = now
+    set_role(mut a, controlling)
+    for pair in mut a.pairs { pair.check_at = now }
+    change_state(mut a, .Checking)
+}
+
+/// restart begins a new session. RFC 8445 section 2.4 keeps the old path in use until a new one exists.
+priv fn restart(mut a: Agent, move local: Credentials, now: u64) {
+    // An agent that has failed has lost the peer's consent and with it the path.
+    let expires_at = a.consent_at + a.config.consent_timeout
+    if a.selected is .Some(_) && expires_at > now {
+        if a.route() is .Some(route) { a.old_route = .Some(OldRoute { route, expires_at }) }
+    }
+    clear(mut a)
+    a.local_credentials = move local
+    if a.state != .New { change_state(mut a, .Checking) }
+}
+
+/// clear forgets everything that belongs to one session.
+priv fn clear(mut a: Agent) {
+    // The state, the timing and the old path stay.
+    a.remote_credentials = .None
+    a.locals.clear()
+    a.remotes.clear()
+    a.unresolved.clear()
+    a.pairs.clear()
+    a.pending.clear()
+    a.selected = .None
+    a.nominating = .None
+}
+
+/// change_state reports a state that is new.
+priv fn change_state(mut a: Agent, state: State) {
+    if a.state == state { return }
+    a.state = state
+    a.effects.push(.Changed { state })
+}
+
+/// tick runs everything whose time has come.
+priv fn tick(mut a: Agent, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // Consent for the old path ends whether or not the new session has begun.
+    if a.old_route is .Some(old) && now >= old.expires_at { a.old_route = .None }
+    if !is_active(a) { return }
+    watch(mut a, now)
+    if a.state == .Failed { return }
+
+    // Choose first, so that the checks can carry the nomination.
+    nominate(mut a, now)
+    run_checks(mut a, now)?
+}

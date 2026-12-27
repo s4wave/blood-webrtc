@@ -1,0 +1,13 @@
+/// ice finds a working path between two peers and keeps it alive, as RFC 8445 describes.
+Package {
+    name: "ice"
+    deps: [
+        Dep { name: "stun", source: .Path { path: "../stun" }, allow_ffi: true }
+        Dep {
+            name: "blood_crypto",
+            source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "d08c75fb19e45b163a4dba0eb0bf19d4728c0147" },
+            allow_ffi: true,
+        }
+    ]
+    caps: []
+}

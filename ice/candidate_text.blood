@@ -1,0 +1,123 @@
+/// The text form of a candidate is the value of an a=candidate line, as RFC 8839 section 5.1 describes.
+namespace ice
+
+/// Error reports input that the agent cannot use.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// InvalidCandidate reports a candidate line that breaks its format.
+    InvalidCandidate
+    /// InvalidCredentials reports a username fragment or password that is too short, too long or has other characters.
+    InvalidCredentials
+    /// CryptoUnavailable reports that no native library could sign a message.
+    CryptoUnavailable
+}
+
+/// parse reads a candidate line with or without its candidate: prefix.
+pub fn Candidate.parse(line: str) -> Candidate fails { Error } {
+    // Split the line into words.
+    let start: u64 = if line.starts_with("candidate:") { 10 } else { 0 }
+    let rest = line[start..line.len()].clone()
+    let words = rest.split(" ")
+    if words.len() < 8 || words[6] != "typ" || !is_ice_text(words[0], 0, 32) { fail .InvalidCandidate }
+
+    // Read the fixed fields.
+    let component = number(words[1], 65535)?.to_u16()
+    let transport = match std.text.ascii_lower_str(words[2]) {
+        "udp" => Transport.Udp,
+        "tcp" => Transport.Tcp,
+        _ => fail .InvalidCandidate,
+    }
+    let priority = number(words[3], 0xffff_ffff)?.to_u32()
+    let kind = match words[7] {
+        "host" => CandidateType.Host,
+        "srflx" => CandidateType.ServerReflexive,
+        "prflx" => CandidateType.PeerReflexive,
+        "relay" => CandidateType.Relay,
+        _ => fail .InvalidCandidate,
+    }
+    let candidate = Candidate {
+        foundation: words[0].clone(), component, transport, priority, address: read_address(words[4])?, port: number(words[5], 65535)?.to_u16(), kind,
+    }
+
+    // The related address comes before every other extension.
+    let at: u64 = 8
+    if at < words.len() && words[at] == "raddr" {
+        if words.len() < at + 4 || words[at + 2] != "rport" { fail .InvalidCandidate }
+        candidate.related = .Some(Related { address: words[at + 1].clone(), port: number(words[at + 3], 65535)?.to_u16() })
+        at += 4
+    }
+
+    // The rest comes in pairs.
+    while at < words.len() {
+        if words[at].is_empty() { fail .InvalidCandidate }
+        let value = if at + 1 < words.len() { words[at + 1].clone() } else { "" }
+        if words[at] == "tcptype" {
+            candidate.tcp_type = .Some(read_tcp_type(value)?)
+        } else {
+            candidate.extensions.push(Extension { key: words[at].clone(), value: move value })
+        }
+        at += 2
+    }
+    candidate
+}
+
+/// text returns the candidate line without its prefix.
+pub fn Candidate.text(c: Candidate) -> str {
+    // Write the fixed fields.
+    let host = match c.address { .Ip(ip) => ip.text(), .Name(name) => name.clone() }
+    let line = "${c.foundation} ${c.component} ${transport_name(c.transport)} ${c.priority} ${host} ${c.port} typ ${type_name(c.kind)}"
+
+    // Add what is present.
+    if c.related is .Some(related) { line.push(" raddr ${related.address} rport ${related.port}") }
+    if c.tcp_type is .Some(tcp_type) {
+        line.push(match tcp_type {
+            .Active => " tcptype active",
+            .Passive => " tcptype passive",
+            .SimultaneousOpen => " tcptype so",
+        })
+    }
+    for extension in c.extensions { line.push(" ${extension.key} ${extension.value}") }
+    line
+}
+
+/// read_tcp_type reads the direction of a TCP candidate.
+priv fn read_tcp_type(word: str) -> TcpType fails { Error } {
+    match std.text.ascii_lower_str(word) {
+        "active" => .Active,
+        "passive" => .Passive,
+        "so" => .SimultaneousOpen,
+        _ => fail .InvalidCandidate,
+    }
+}
+
+/// read_address reads an IP address without its zone, or a .local name.
+priv fn read_address(word: str) -> Address fails { Error } {
+    if word.ends_with(".local") { return .Name(word.clone()) }
+    let end = word.find("%") ?? word.len()
+    .Ip(std.sys.IpAddr.parse(word[0..end]) ?? fail .InvalidCandidate)
+}
+
+/// number reads a decimal number up to a limit.
+priv fn number(word: str, limit: u64) -> u64 fails { Error } {
+    // Signs and spaces are not digits.
+    if word.is_empty() || word.len() > 10 { fail .InvalidCandidate }
+    let value: u64 = 0
+    for i in 0..word.len() {
+        let digit = word.byte(i)
+        if digit < 48 || digit > 57 { fail .InvalidCandidate }
+        value = value * 10 + (digit - 48).to_u64()
+    }
+    if value > limit { fail .InvalidCandidate }
+    value
+}
+
+/// is_ice_text reports whether a word has a permitted length and only letters, digits, plus signs and slashes.
+priv fn is_ice_text(word: str, shortest: u64, longest: u64) -> bool {
+    if word.len() < shortest || word.len() > longest { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        let is_alphanumeric = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        if !is_alphanumeric && c != 43 && c != 47 { return false }
+    }
+    true
+}

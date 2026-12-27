@@ -1,0 +1,65 @@
+/// The functions in this file read and write the messages that open a channel, as RFC 8832 section 5 describes.
+namespace datachannel
+
+/// ACK accepts a channel.
+priv const ACK: u8 = 2
+
+/// OPEN opens a channel.
+priv const OPEN: u8 = 3
+
+/// OPEN_SIZE is the size of an OPEN before its label.
+priv const OPEN_SIZE: u64 = 12
+
+/// UNORDERED marks the types of channels without order.
+priv const UNORDERED: u8 = 0x80
+
+/// encode_open returns the OPEN of a channel.
+priv fn encode_open(options: Options) -> Vec<u8> fails { Error } {
+    // Both lengths have 16 bits.
+    let label = std.bytes.of_str(options.label)
+    let protocol = std.bytes.of_str(options.protocol)
+    if label.len() > 65535 || protocol.len() > 65535 { fail .TooLong }
+    let order: u8 = if options.ordered { 0 } else { UNORDERED }
+    let (kind, limit): (u8, u32) = match options.reliability {
+        .Reliable => (0, 0),
+        .Retransmits(count) => (1, count),
+        .Lifetime(millis) => (2, millis),
+    }
+
+    // Write the message.
+    let out: Vec<u8> = Vec.with_capacity(OPEN_SIZE + label.len() + protocol.len())
+    out.push(OPEN)
+    out.push(kind | order)
+    out.push_u16_be(options.priority)
+    out.push_u32_be(limit)
+    out.push_u16_be(label.len().to_u16())
+    out.push_u16_be(protocol.len().to_u16())
+
+    // The names follow without a separator.
+    out.push_bytes(label)
+    out.push_bytes(protocol)
+    out
+}
+
+/// decode_open reads an OPEN, or returns none when any part of it is wrong.
+priv fn decode_open(data: [u8]) -> Option<Options> {
+    // The lengths must add up.
+    if data.len() < OPEN_SIZE || data[0] != OPEN { return .None }
+    let middle = OPEN_SIZE + std.bytes.load_u16_be(data, 8).to_u64()
+    let end = middle + std.bytes.load_u16_be(data, 10).to_u64()
+    if data.len() != end { return .None }
+
+    // A reliable channel has a limit too, which means nothing.
+    let limit = std.bytes.load_u32_be(data, 4)
+    let reliability: Reliability = match data[1] & ~UNORDERED {
+        0 => .Reliable,
+        1 => .Retransmits { count: limit },
+        2 => .Lifetime { millis: limit },
+        _ => return .None,
+    }
+
+    // Both names are UTF-8.
+    let label = (try std.text.from_utf8_slice(data[OPEN_SIZE..middle])).ok()?
+    let protocol = (try std.text.from_utf8_slice(data[middle..end])).ok()?
+    .Some(Options { label, protocol, ordered: data[1] & UNORDERED == 0, reliability, priority: std.bytes.load_u16_be(data, 2) })
+}

@@ -1,0 +1,76 @@
+/// The types in this file are what a host exchanges with its data channels.
+namespace datachannel
+
+/// PRIORITY_NORMAL is the priority of a channel that asks for nothing special.
+pub const PRIORITY_NORMAL: u16 = 256
+
+/// Role is the side of the DTLS handshake, which decides who may open which channel numbers.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Client opens channels with even numbers.
+    Client
+    /// Server opens channels with odd numbers.
+    Server
+}
+
+/// Reliability says how long a channel tries to deliver a message.
+@derive(Copy, Eq, Show)
+pub enum Reliability {
+    /// Reliable never gives up.
+    Reliable
+    /// Retransmits gives up after this many repetitions.
+    Retransmits { count: u32 }
+    /// Lifetime gives up after this many milliseconds.
+    Lifetime { millis: u32 }
+}
+
+/// Options describes a channel.
+@derive(Eq, Show)
+pub struct Options {
+    /// label is a name for the application, which need not be unique.
+    pub label: str = ""
+    /// protocol names the format of the messages.
+    pub protocol: str = ""
+    /// ordered delivers messages in the order in which they were sent.
+    pub ordered: bool = true
+    /// reliability says when to give up on a message.
+    pub reliability: Reliability = .Reliable
+    /// priority tells the peer how urgent the channel is. This package sends messages in the order of the calls.
+    pub priority: u16 = PRIORITY_NORMAL
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Transmit sends a packet to the peer.
+    Transmit { packet: Vec<u8> }
+    /// Connected reports that every channel that the host opened so far is open. Later ones are open at once.
+    Connected
+    /// Opened reports a channel that the peer opened.
+    Opened { id: u16, options: Options }
+    /// Message delivers what the peer sent. The peer promises that a text is UTF-8, which nobody checked.
+    Message { id: u16, text: bool, data: Vec<u8> }
+    /// ChannelClosed reports that both sides closed a channel. Its number may serve again.
+    ChannelClosed { id: u16 }
+    /// Closed is the last effect. It ends all channels and says why.
+    Closed { reason: sctp.CloseReason }
+}
+
+/// Error reports why a call was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Closed reports that the association is ending or has ended.
+    Closed
+    /// UnknownChannel reports a number without a channel.
+    UnknownChannel
+    /// Closing reports a channel that one side has closed.
+    Closing
+    /// InUse reports a number that already has a channel.
+    InUse
+    /// InvalidId reports a number that the peer does not accept.
+    InvalidId
+    /// NoFreeId reports that every number of this side is in use.
+    NoFreeId
+    /// TooLong reports a message, or a label with its protocol, over the limit of the association.
+    TooLong
+}

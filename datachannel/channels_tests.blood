@@ -1,0 +1,164 @@
+namespace datachannel
+
+test "both sides open channels and exchange every kind of message" {
+    // Channels and messages may come before the connection.
+    let l = link()
+    let options = Options { label: "chat", protocol: "json", ordered: false, reliability: .Lifetime { millis: 60000 } }
+    let from_a = l.a.side.open(options, l.now)?
+    let from_b = l.b.side.open(Options { label: "back" }, l.now)?
+    assert from_a == 0 && from_b == 1
+    l.a.side.send(0, true, text("early"), l.now)?
+    l.a.side.connect(l.now)
+    l.b.side.connect(l.now)
+    run_for(mut l, sctp.SECOND)
+    assert l.a.side.is_connected() && l.b.side.is_connected()
+    assert l.b.opened == [(0u16, move options)] && l.a.opened.len() == 1 && l.a.opened[0].1.label == "back"
+
+    // Empty messages keep their kind.
+    l.b.received.clear()
+    for kind in [true, false] {
+        l.a.side.send(0, kind, [], l.now)?
+        run_for(mut l, sctp.SECOND)
+        l.a.side.send(0, kind, [0], l.now)?
+        run_for(mut l, sctp.SECOND)
+    }
+    assert l.b.received == [
+        Received { id: 0, text: true, data: [] }, Received { id: 0, text: true, data: [0] },
+        Received { id: 0, text: false, data: [] }, Received { id: 0, text: false, data: [0] },
+    ]
+    l.b.side.send(0, true, text("answer"), l.now)?
+    run_for(mut l, sctp.SECOND)
+    assert l.a.received == [Received { id: 0, text: true, data: text("answer") }] && l.a.side.buffered(0) == 0
+}
+
+test "messages without order never overtake the OPEN" (trial: u64) {
+    // With this much disorder, a message that overtook it would be dropped.
+    let l = connected_link()
+    l.random += trial * 7919
+    l.jitter = 200 * MS
+    l.loss = 20
+    for i in 0..5u16 {
+        let id = l.a.side.open(Options { ordered: false }, l.now)?
+        assert id == 2 * i
+        for n in 0..10u8 { l.a.side.send(id, false, [n], l.now)? }
+    }
+    run_for(mut l, 300 * sctp.SECOND)
+    assert l.b.opened.len() == 5 && l.b.received.len() == 50
+    for channel in l.a.side.channels { assert channel.accepted }
+}
+
+test "a closed channel delivers its messages and frees its number" (trial: u64) {
+    // The same number serves again and again, although answers get lost.
+    let l = connected_link()
+    l.random += trial * 104729
+    l.jitter = 50 * MS
+    l.loss = 25
+    for round in 0..4u64 {
+        let id = l.a.side.open(Options { label: "round $round" }, l.now)?
+        assert id == 0
+        for n in 0..3u8 { l.a.side.send(id, false, [round.to_u8(), n], l.now)? }
+        l.a.side.close(id, l.now)?
+        assert (try l.a.side.send(id, false, [1], l.now)).err() == .Some(.Closing)
+        while l.a.channels_closed.len() == round { run_for(mut l, 10 * MS) }
+    }
+    run_for(mut l, 300 * sctp.SECOND)
+    assert l.b.opened.map { o => o.1.label.clone() } == ["round 0", "round 1", "round 2", "round 3"]
+    assert l.b.received.len() == 12 && l.b.channels_closed == [0u16, 0, 0, 0]
+    assert_empty(l.a.side)
+    assert_empty(l.b.side)
+}
+
+test "both sides may close at once, and close many" {
+    let l = connected_link()
+    let ids: Vec<u16> = []
+    for _ in 0..100u64 { ids.push(l.a.side.open(Options {}, l.now)?) }
+    run_for(mut l, sctp.SECOND)
+    for id in ids {
+        l.a.side.close(id, l.now)?
+        l.a.side.close(id, l.now)?
+        l.b.side.close(id, l.now)?
+    }
+    run_for(mut l, 20 * sctp.SECOND)
+    assert l.a.channels_closed.len() == 100 && l.b.channels_closed.len() == 100
+    assert_empty(l.a.side)
+    assert_empty(l.b.side)
+    assert l.a.side.open(Options {}, l.now)? == 0
+}
+
+test "negotiated channels need no OPEN" {
+    // The numbers that they take are skipped.
+    let l = connected_link()
+    for id in [0u16, 2, 9] {
+        l.a.side.open_negotiated(id, Options { ordered: false })?
+        l.b.side.open_negotiated(id, Options { ordered: false })?
+    }
+    assert (try l.a.side.open_negotiated(2, Options {})).err() == .Some(.InUse)
+    assert (try l.a.side.open_negotiated(65535, Options {})).err() == .Some(.InvalidId)
+    assert l.a.side.open(Options {}, l.now)? == 4
+    l.b.side.send(9, true, text("hi"), l.now)?
+    run_for(mut l, sctp.SECOND)
+    assert l.a.received == [Received { id: 9, text: true, data: text("hi") }] && l.b.opened.len() == 1
+
+    // A closed one leaves a number for the side that owns it.
+    l.a.side.close(2, l.now)?
+    run_for(mut l, 5 * sctp.SECOND)
+    assert l.b.channels_closed == [2u16] && l.a.side.open(Options {}, l.now)? == 2
+}
+
+test "an OPEN that breaks the rules closes its stream" {
+    // The number belongs to the other side, the message is damaged, or the number is in use.
+    let l = connected_link()
+    let id = l.a.side.open(Options {}, l.now)?
+    let good = encode_open(Options {})?
+    l.a.side.association.send(3, PPID_CONTROL, good.clone(), sctp.SendOptions {}, l.now)?
+    l.a.side.association.send(4, PPID_CONTROL, [OPEN, 9], sctp.SendOptions {}, l.now)?
+    l.a.side.association.send(6, PPID_BINARY, [1], sctp.SendOptions {}, l.now)?
+    absorb(mut l.a.side, l.now)
+    run_for(mut l, sctp.SECOND)
+    assert l.b.opened.len() == 1 && l.b.received.is_empty() && l.b.side.channels.len() == 3
+    assert (try l.b.side.close(3, l.now)).err() == .Some(.UnknownChannel)
+    l.a.side.association.send(id, PPID_CONTROL, move good, sctp.SendOptions {}, l.now)?
+    absorb(mut l.a.side, l.now)
+    run_for(mut l, sctp.SECOND)
+    assert l.b.channels_closed == [id] && l.a.channels_closed == [id]
+}
+
+test "a peer that never confirms a reset cannot fill the memory" {
+    // The first side believes that it still waits for the answer, while the peer already uses the number again.
+    let l = connected_link()
+    let id = l.b.side.open(Options {}, l.now)?
+    run_for(mut l, sctp.SECOND)
+    let at = l.a.side.index.lookup(id) ?? 0
+    l.a.side.channels[at].closing = true
+    l.a.side.channels[at].peer_done = true
+    for _ in 0..40u64 { l.b.side.send(id, false, Vec.filled(60000, 1u8), l.now)? }
+    run_for(mut l, 20 * sctp.SECOND)
+    assert l.a.received.is_empty() && l.a.closed == [.ProtocolViolation] && l.b.closed.len() == 1
+}
+
+test "the end of the association ends every channel" {
+    // A shutdown delivers first, and an abort does not wait.
+    let l = connected_link()
+    let id = l.a.side.open(Options {}, l.now)?
+    l.a.side.send(id, false, Vec.filled(50000, 7u8), l.now)?
+    l.a.side.shutdown(l.now)
+    run_for(mut l, 5 * sctp.SECOND)
+    assert l.b.received.len() == 1 && l.a.closed == [.Finished] && l.b.closed == [.Finished]
+    assert (try l.a.side.send(id, false, [1], l.now)).err() == .Some(.UnknownChannel)
+    assert (try l.a.side.open(Options {}, l.now)).err() == .Some(.Closed)
+    let other = connected_link()
+    other.b.side.abort(other.now)
+    run_for(mut other, sctp.SECOND)
+    assert other.b.closed == [.Requested] && other.a.closed.len() == 1
+}
+
+test "every number of a side can be used once" {
+    // The last number is 65534, and 65535 is not a stream.
+    let l = link()
+    for id in [0u16, 1] { l.a.side.open_negotiated(id, Options {})? }
+    l.a.side.next_id = 65532
+    assert l.a.side.open(Options {}, l.now)? == 65532 && l.a.side.open(Options {}, l.now)? == 65534
+    assert (try l.a.side.open(Options {}, l.now)).err() == .Some(.NoFreeId)
+    assert (try l.a.side.send(5, false, [1], l.now)).err() == .Some(.UnknownChannel)
+    assert (try l.a.side.send(0, false, Vec.filled(65537, 1u8), l.now)).err() == .Some(.TooLong)
+}

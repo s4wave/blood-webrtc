@@ -1,0 +1,140 @@
+namespace datachannel
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// NEVER is the time of a timer that is off.
+priv const NEVER: u64 = std.u64.MAX
+
+/// Received is a message that a host got.
+@derive(Eq, Show)
+priv struct Received {
+    /// id is the channel.
+    priv id: u16
+    /// text reports the kind.
+    priv text: bool
+    /// data is the payload.
+    priv data: Vec<u8>
+}
+
+/// Host is one side of the test link with what it was told.
+priv struct Host {
+    /// side is the state machine.
+    priv side: Channels
+    /// connected counts the Connected effects.
+    priv connected: u64 = 0
+    /// opened holds the channels that the peer opened.
+    priv opened: Vec<(u16, Options)> = []
+    /// received holds the messages.
+    priv received: Vec<Received> = []
+    /// channels_closed holds the numbers of closed channels.
+    priv channels_closed: Vec<u16> = []
+    /// closed holds the reasons of the Closed effects.
+    priv closed: Vec<sctp.CloseReason> = []
+}
+
+/// Link connects a client and a server with a clock, a delay and repeatable faults.
+priv struct Link {
+    /// a is the client.
+    priv a: Host
+    /// b is the server.
+    priv b: Host
+    /// now is the time.
+    priv now: u64 = 5_000_000_000
+    /// flights holds the packets by arrival time and order, with true for those to the server.
+    priv flights: std.BTreeMap<(u64, u64), (bool, Vec<u8>)>
+    /// count is the number of packets sent so far.
+    priv count: u64 = 0
+    /// loss is the share of packets to drop, in percent.
+    priv loss: u64 = 0
+    /// jitter is the largest extra delay.
+    priv jitter: u64 = 0
+    /// random is the state of the fault generator.
+    priv random: u64 = 88172645463325252
+}
+
+/// link returns two idle hosts.
+priv fn link() -> Link {
+    let a = Host { side: Channels.new(sctp.Config {}, .Client, Vec.filled(sctp.SEED_SIZE, 1u8)) }
+    let b = Host { side: Channels.new(sctp.Config {}, .Server, Vec.filled(sctp.SEED_SIZE, 2u8)) }
+    Link { a: move a, b: move b, flights: std.BTreeMap.new() }
+}
+
+/// connected_link returns two hosts that finished the handshake.
+priv fn connected_link() -> Link {
+    let l = link()
+    l.a.side.connect(l.now)
+    run_for(mut l, sctp.SECOND)
+    assert l.a.connected == 1 && l.b.connected == 1
+    l
+}
+
+/// draw returns the next number of a xorshift generator below the limit.
+priv fn draw(mut l: Link, limit: u64) -> u64 {
+    l.random = l.random ^ (l.random << 13)
+    l.random = l.random ^ (l.random >> 7)
+    l.random = l.random ^ (l.random << 17)
+    (l.random >> 8) % limit
+}
+
+/// file stores the effects of a host and returns its packets.
+priv fn file(mut h: Host) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    for effect in move h.side.take_effects() {
+        assert h.closed.is_empty()
+        match move effect {
+            .Transmit(packet) => packets.push(move packet),
+            .Connected => h.connected += 1,
+            .Opened { id, options } => h.opened.push((id, move options)),
+            .Message { id, text, data } => h.received.push(Received { id, text, data: move data }),
+            .ChannelClosed(id) => h.channels_closed.push(id),
+            .Closed(reason) => h.closed.push(reason),
+        }
+    }
+    packets
+}
+
+/// post puts packets on the link, where the faults apply.
+priv fn post(mut l: Link, to_b: bool, move packets: Vec<Vec<u8>>) {
+    for packet in move packets {
+        l.count += 1
+        if l.loss > 0 && draw(mut l, 100) < l.loss { continue }
+        let extra = if l.jitter > 0 { draw(mut l, l.jitter) } else { 0 }
+        l.flights.insert((l.now + 10 * MS + extra, l.count), (to_b, move packet))
+    }
+}
+
+/// run_for lets time pass.
+priv fn run_for(mut l: Link, time: u64) {
+    let until = l.now + time
+    loop {
+        // Find the next arrival or timer.
+        let from_a = file(mut l.a)
+        post(mut l, true, move from_a)
+        let from_b = file(mut l.b)
+        post(mut l, false, move from_b)
+        let timer = std.num.min(l.a.side.next_deadline() ?? NEVER, l.b.side.next_deadline() ?? NEVER)
+        let arrival: Option<((u64, u64), (bool, Vec<u8>))> = l.flights.pop_first()
+        let flight_at = if arrival is .Some(entry) { entry.0.0 } else { NEVER }
+        let next = std.num.min(timer, flight_at)
+        l.now = std.num.max(l.now, std.num.min(next, until))
+
+        // Put the packet back when it comes later.
+        if move arrival is .Some((key, flight)) {
+            if flight_at == next && next <= until {
+                if flight.0 { l.b.side.receive(flight.1, l.now) } else { l.a.side.receive(flight.1, l.now) }
+                continue
+            }
+            l.flights.insert(key, move flight)
+        }
+        if next > until { return }
+        l.a.side.tick(l.now)
+        l.b.side.tick(l.now)
+    }
+}
+
+/// text returns the bytes of a message.
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// assert_empty checks that a side holds no channel.
+priv fn assert_empty(c: Channels) { assert c.channels.is_empty() && c.index.is_empty() }

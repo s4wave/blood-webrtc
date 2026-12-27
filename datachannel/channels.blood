@@ -1,0 +1,350 @@
+/// Channels is the state machine of all data channels of one connection.
+namespace datachannel
+
+/// PPID_CONTROL marks the messages that open a channel.
+priv const PPID_CONTROL: u32 = 50
+
+/// PPID_TEXT marks a text.
+priv const PPID_TEXT: u32 = 51
+
+/// PPID_BINARY marks binary data.
+priv const PPID_BINARY: u32 = 53
+
+/// PPID_EMPTY_TEXT marks a text without data, which travels as one byte because SCTP cannot carry nothing.
+priv const PPID_EMPTY_TEXT: u32 = 56
+
+/// PPID_EMPTY_BINARY marks binary data without data.
+priv const PPID_EMPTY_BINARY: u32 = 57
+
+/// ID_LIMIT lies above every channel number.
+priv const ID_LIMIT: u32 = 65535
+
+/// HOLD_COST is what a held event counts for beyond its data.
+priv const HOLD_COST: u64 = 64
+
+/// MAX_HELD bounds what one closing channel holds for its successor.
+priv const MAX_HELD: u64 = 1048576
+
+/// Event is something that the peer did on a stream.
+priv enum Event {
+    /// Message is a message with its payload protocol identifier.
+    Message { ppid: u32, data: Vec<u8> }
+    /// Reset ends the stream of the peer.
+    Reset
+}
+
+/// Channel is one channel, or a number that is not free yet.
+priv struct Channel {
+    /// id is the number of its streams.
+    priv id: u16
+    /// ordered delivers messages in order.
+    priv ordered: bool
+    /// reliability says when to give up on a message.
+    priv reliability: Reliability
+    /// known reports that the host has heard of the channel.
+    priv known: bool = true
+    /// accepted reports that the peer knows the channel, so that messages without order cannot overtake the OPEN.
+    priv accepted: bool = true
+    /// closing reports that this side asked to reset its stream.
+    priv closing: bool = false
+    /// own_done reports that the peer agreed to that.
+    priv own_done: bool = false
+    /// peer_done reports that the peer reset its stream.
+    priv peer_done: bool = false
+    /// held keeps what the peer sent for the next channel with the number while own_done is missing.
+    priv held: Vec<Event> = []
+    /// held_size is what those events count for.
+    priv held_size: u64 = 0
+}
+
+/// Channels owns an association and the channels in it.
+///
+/// Every input takes the current time in nanoseconds from a monotonic clock. After each one, the host carries out
+/// take_effects and calls tick when next_deadline comes.
+pub struct Channels {
+    /// association carries the messages.
+    priv association: sctp.Association
+    /// role decides which numbers this side may open.
+    priv role: Role
+    /// channels holds the channels in no particular order.
+    priv channels: Vec<Channel>
+    /// index finds a channel by its number.
+    priv index: Map<u16, u64>
+    /// next_id is the first number of this side that never served.
+    priv next_id: u32
+    /// free_ids holds the numbers of this side that served and are free again.
+    priv free_ids: std.BTreeSet<u16>
+    /// violated reports that the peer broke a rule of this layer, which the association cannot know.
+    priv violated: bool = false
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new returns idle channels. The seed must have sctp.SEED_SIZE bytes from a secure random source and serve only once.
+pub fn Channels.new(move config: sctp.Config, role: Role, seed: [u8]) -> Channels requires seed.len() >= sctp.SEED_SIZE && config.max_packet >= 256 {
+    let next_id: u32 = if role == .Client { 0 } else { 1 }
+    Channels {
+        association: sctp.Association.new(move config, seed), role, channels: [], index: Map.new(), next_id, free_ids: std.BTreeSet.new(), effects: [],
+    }
+}
+
+/// connect opens the association. Both sides may call it once their packets can travel.
+pub fn Channels.connect(mut c: Channels, now: u64) {
+    c.association.connect(now)
+    absorb(mut c, now)
+}
+
+/// open opens a channel and returns its number. The host may send at once, even before the association is connected.
+pub fn Channels.open(mut c: Channels, options: Options, now: u64) -> u16 fails { Error } {
+    // The peer must accept the number before it counts as used.
+    let message = encode_open(options)?
+    let id = find_free_id(mut c) ?? fail .NoFreeId
+    let result = try c.association.send(id, PPID_CONTROL, move message, sctp.SendOptions {}, now)
+    if result is .Err(e) { fail from_sctp(e) }
+    use_id(mut c, id)
+
+    // Until the peer answers, messages must not overtake the OPEN.
+    add_channel(mut c, Channel { id, ordered: options.ordered, reliability: options.reliability, accepted: false })
+    absorb(mut c, now)
+    id
+}
+
+/// open_negotiated adds a channel that the peer adds too, under a number that both sides agreed on elsewhere.
+///
+/// Both sides must add it before the peer sends on it, because messages for an unknown number are dropped.
+pub fn Channels.open_negotiated(mut c: Channels, id: u16, options: Options) fails { Error } {
+    if id.to_u32() >= ID_LIMIT { fail .InvalidId }
+    if c.index.contains(id) { fail .InUse }
+    use_id(mut c, id)
+    add_channel(mut c, Channel { id, ordered: options.ordered, reliability: options.reliability })
+}
+
+/// send queues a message on a channel.
+pub fn Channels.send(mut c: Channels, id: u16, text: bool, move data: Vec<u8>, now: u64) fails { Error } {
+    // Look at the channel.
+    let at = c.index.lookup(id) ?? fail .UnknownChannel
+    if c.channels[at].closing { fail .Closing }
+    let reliability: sctp.Reliability = match c.channels[at].reliability {
+        .Reliable => .Reliable,
+        .Retransmits(count) => .Retransmits { count },
+        .Lifetime(millis) => .Lifetime { nanos: millis.to_u64() * 1_000_000 },
+    }
+    let options = sctp.SendOptions { ordered: c.channels[at].ordered || !c.channels[at].accepted, reliability }
+
+    // The identifier tells the peer what kind of message it is.
+    let empty = data.is_empty()
+    let ppid = if empty { if text { PPID_EMPTY_TEXT } else { PPID_EMPTY_BINARY } } else if text { PPID_TEXT } else { PPID_BINARY }
+    if empty { data.push(0) }
+    let result = try c.association.send(id, ppid, move data, options, now)
+    if result is .Err(e) { fail from_sctp(e) }
+    absorb(mut c, now)
+}
+
+/// close closes a channel after its queued messages. ChannelClosed follows when the peer has closed it too.
+pub fn Channels.close(mut c: Channels, id: u16, now: u64) fails { Error } {
+    let at = c.index.lookup(id) ?? fail .UnknownChannel
+    if !c.channels[at].known { fail .UnknownChannel }
+    begin_close(mut c, at, now)
+    absorb(mut c, now)
+}
+
+/// buffered returns the bytes of a channel that the peer has not acknowledged, including those not sent yet.
+pub fn Channels.buffered(c: Channels, id: u16) -> u64 { c.association.buffered(id) }
+
+/// is_connected reports whether both sides can exchange messages.
+pub fn Channels.is_connected(c: Channels) -> bool { c.association.is_connected() }
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Channels.take_effects(mut c: Channels) -> Vec<Effect> { std.mem.take(mut c.effects) }
+
+/// next_deadline returns the time of the next tick, or none when only the peer or the host can cause work.
+pub fn Channels.next_deadline(c: Channels) -> Option<u64> { c.association.next_deadline() }
+
+/// tick runs everything whose time has come.
+pub fn Channels.tick(mut c: Channels, now: u64) {
+    c.association.tick(now)
+    absorb(mut c, now)
+}
+
+/// receive takes one packet from the peer.
+pub fn Channels.receive(mut c: Channels, packet: [u8], now: u64) {
+    c.association.receive(packet, now)
+    absorb(mut c, now)
+}
+
+/// shutdown ends all channels after both sides delivered what they queued.
+pub fn Channels.shutdown(mut c: Channels, now: u64) {
+    c.association.shutdown(now)
+    absorb(mut c, now)
+}
+
+/// abort ends all channels at once and drops what is queued.
+pub fn Channels.abort(mut c: Channels, now: u64) {
+    c.association.abort()
+    absorb(mut c, now)
+}
+
+/// from_sctp translates the errors that a channel can cause.
+priv fn from_sctp(e: sctp.Error) -> Error {
+    match e {
+        .Closed => .Closed,
+        .Empty | .TooLong => .TooLong,
+        .InvalidStream => .InvalidId,
+        .Resetting => .Closing,
+    }
+}
+
+/// find_free_id returns the lowest free number of this side.
+priv fn find_free_id(mut c: Channels) -> Option<u16> {
+    // A negotiated channel may have taken a number that was never handed out.
+    if c.free_ids.first_cloned() is .Some(id) { return .Some(id) }
+    while c.next_id < ID_LIMIT && c.index.contains(c.next_id.to_u16()) { c.next_id += 2 }
+    if c.next_id < ID_LIMIT { .Some(c.next_id.to_u16()) } else { .None }
+}
+
+/// use_id takes a number out of the free ones.
+priv fn use_id(mut c: Channels, id: u16) {
+    let _ = c.free_ids.remove(id)
+    if id.to_u32() == c.next_id { c.next_id += 2 }
+}
+
+/// is_own_id reports whether this side opens channels with the number.
+priv fn is_own_id(c: Channels, id: u16) -> bool { (id % 2 == 0) == (c.role == .Client) }
+
+/// add_channel stores a channel.
+priv fn add_channel(mut c: Channels, move channel: Channel) {
+    c.index.insert(channel.id, c.channels.len())
+    c.channels.push(move channel)
+}
+
+/// absorb handles what the association reports until it has nothing new.
+priv fn absorb(mut c: Channels, now: u64) {
+    loop {
+        let news = c.association.take_effects()
+        if news.is_empty() { return }
+        for effect in move news {
+            match move effect {
+                .Transmit(packet) => c.effects.push(.Transmit { packet: move packet }),
+                .Connected => c.effects.push(.Connected),
+                .Message { stream, ppid, data } => handle(mut c, stream, .Message { ppid, data: move data }, now),
+                .PeerReset(stream) => handle(mut c, stream, .Reset, now),
+                .ResetDone(stream) => finish_own(mut c, stream, now),
+                .Closed(reason) => {
+                    c.channels.clear()
+                    c.index = Map.new()
+                    c.effects.push(.Closed { reason: if c.violated { .ProtocolViolation } else { reason } })
+                }
+            }
+        }
+    }
+}
+
+/// handle takes one event of the peer.
+priv fn handle(mut c: Channels, id: u16, move event: Event, now: u64) {
+    // Between both resets the peer may already use the number again, while this side still waits for an answer.
+    let found = c.index.lookup(id)
+    if found is .Some(at) {
+        if c.channels[at].peer_done {
+            hold(mut c, at, move event)
+            return
+        }
+    }
+
+    // Only an OPEN may come without a channel.
+    match move event {
+        .Reset => { if found is .Some(at) { finish_peer(mut c, at, now) } }
+        .Message { ppid, data } => {
+            if ppid == PPID_CONTROL {
+                handle_control(mut c, id, data, now)
+            } else if found is .Some(at) {
+                deliver(mut c, at, ppid, move data)
+            }
+        }
+    }
+}
+
+/// hold keeps an event for the next channel with the number.
+priv fn hold(mut c: Channels, at: u64, move event: Event) {
+    // A peer that never answers must not fill the memory.
+    let size = if event is .Message { ppid: _, data } { data.len() } else { 0 }
+    c.channels[at].held_size += HOLD_COST + size
+    if c.channels[at].held_size > MAX_HELD {
+        c.violated = true
+        c.association.abort()
+        return
+    }
+    c.channels[at].held.push(move event)
+}
+
+/// handle_control takes a message that opens or accepts a channel, and that has at least one byte as every SCTP message.
+priv fn handle_control(mut c: Channels, id: u16, data: [u8], now: u64) {
+    // An ACK frees the channel from the order. Pion pads it, so only its first byte counts.
+    let found = c.index.lookup(id)
+    if found is .Some(at) {
+        if data[0] == ACK { c.channels[at].accepted = true } else { begin_close(mut c, at, now) }
+        return
+    }
+
+    // The peer must open its own numbers, and in the right form. Otherwise the stream goes back to it.
+    let opened = decode_open(data)
+    if move opened is .Some(options) {
+        if !is_own_id(c, id) {
+            // Without a stream back, or at the end of the association, nobody could use the channel.
+            if (try c.association.send(id, PPID_CONTROL, [ACK], sctp.SendOptions {}, now)).is_err() { return }
+            add_channel(mut c, Channel { id, ordered: options.ordered, reliability: options.reliability })
+            c.effects.push(.Opened { id, options: move options })
+            return
+        }
+    }
+    use_id(mut c, id)
+    add_channel(mut c, Channel { id, ordered: true, reliability: .Reliable, known: false })
+    begin_close(mut c, c.channels.len() - 1, now)
+}
+
+/// deliver gives a message to the host.
+priv fn deliver(mut c: Channels, at: u64, ppid: u32, move data: Vec<u8>) {
+    // Any message proves that the peer knows the channel. A side that closed it wants no more.
+    c.channels[at].accepted = true
+    if c.channels[at].closing { return }
+    let id = c.channels[at].id
+    match ppid {
+        PPID_TEXT | PPID_BINARY => c.effects.push(.Message { id, text: ppid == PPID_TEXT, data: move data }),
+        PPID_EMPTY_TEXT | PPID_EMPTY_BINARY => c.effects.push(.Message { id, text: ppid == PPID_EMPTY_TEXT, data: [] }),
+        _ => {}
+    }
+}
+
+/// begin_close asks the peer to forget this side's stream. A stream that the association refuses has nothing to forget.
+priv fn begin_close(mut c: Channels, at: u64, now: u64) {
+    if c.channels[at].closing { return }
+    c.channels[at].closing = true
+    if (try c.association.reset_stream(c.channels[at].id, now)).is_err() { c.channels[at].own_done = true }
+}
+
+/// finish_peer records that the peer closed a channel, which this side then closes too.
+priv fn finish_peer(mut c: Channels, at: u64, now: u64) {
+    c.channels[at].peer_done = true
+    begin_close(mut c, at, now)
+    if c.channels[at].own_done { remove_channel(mut c, at, now) }
+}
+
+/// finish_own records that the peer agreed to forget this side's stream.
+priv fn finish_own(mut c: Channels, id: u16, now: u64) {
+    let .Some(at) = c.index.lookup(id) else { return }
+    c.channels[at].own_done = true
+    if c.channels[at].peer_done { remove_channel(mut c, at, now) }
+}
+
+/// remove_channel frees the number of a closed channel and hands what came for its successor on.
+priv fn remove_channel(mut c: Channels, at: u64, now: u64) {
+    // The last channel takes the place of the removed one.
+    let .Ok(channel) = try c.channels.swap_remove(at) else { return }
+    let Channel { id, known, held, .. } = move channel
+    let _ = c.index.remove(id)
+    if at < c.channels.len() { c.index.insert(c.channels[at].id, at) }
+
+    // Free the number.
+    if is_own_id(c, id) && id.to_u32() < c.next_id { let _ = c.free_ids.insert(id) }
+    if known { c.effects.push(.ChannelClosed { id }) }
+    for event in move held { handle(mut c, id, move event, now) }
+}

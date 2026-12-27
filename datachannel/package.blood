@@ -1,0 +1,8 @@
+/// datachannel runs data channels over one SCTP association, as RFC 8831 and RFC 8832 describe.
+Package {
+    name: "datachannel"
+    deps: [
+        Dep { name: "sctp", source: .Path { path: "../sctp" } }
+    ]
+    caps: []
+}

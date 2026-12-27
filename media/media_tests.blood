@@ -1,0 +1,149 @@
+namespace media
+
+/// units returns all units of a stream that arrives in chunks of the given size.
+priv fn units(stream: [u8], chunk: u64) -> Vec<Vec<u8>> fails { Error } {
+    let s = UnitScanner.new()
+    let list: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let end = std.num.min(at + chunk, stream.len())
+        s.push(stream[at..end])
+        while s.next()? is .Some(unit) { list.push(unit.clone()) }
+        at = end
+    }
+    s.finish()
+    while s.next()? is .Some(unit) { list.push(unit.clone()) }
+    list
+}
+
+test "input is taken in order across chunks" {
+    let i = Input.new()
+    assert !i.has(1)?
+    i.push([1, 2, 3])
+    assert i.has(3)? && !i.has(4)?
+    assert i.take(2) == [1, 2] && i.taken() == 2
+    i.push([4, 5])
+    assert i.rest() == [3, 4, 5]
+    i.finish()
+    assert (try i.has(4)).err() == .Some(.UnexpectedEnd)
+    i.skip(3)
+    assert !i.has(4)? && i.taken() == 5 && i.is_finished()
+}
+
+test "units end at start codes of either length for every chunk size" {
+    let stream: Vec<u8> = [0, 0, 0, 1, 9, 0, 0, 1, 8, 0, 7, 0, 0, 0, 1, 6, 0, 0, 2, 0, 0, 0, 0, 1, 5]
+    for chunk in 1..26u64 {
+        assert units(stream, chunk)? == [[9], [8, 0, 7], [6, 0, 0, 2, 0], [5]]
+    }
+}
+
+test "units without bytes are skipped" {
+    for chunk in 1..11u64 {
+        assert units([0, 0, 1, 0x30, 0, 0, 1, 0, 0, 1], chunk)? == [[0x30]]
+        assert units([0, 0, 0, 1, 0, 0, 1], chunk)?.is_empty()
+        assert units([0, 0, 0, 1, 0, 0, 1, 7], chunk)? == [[7]]
+    }
+}
+
+test "a stream starts with a start code" {
+    for stream in [[2u8, 0, 0, 1], [0, 0, 2, 0], [0, 0, 0, 2]] {
+        assert (try units(stream, 4)).err() == .Some(.InvalidSignature)
+    }
+    assert (try units([0, 0], 1)).err() == .Some(.InvalidSignature)
+    assert units([], 1)?.is_empty()
+    assert units([0, 0, 1], 1)?.is_empty() && units([0, 0, 0, 1], 1)?.is_empty()
+}
+
+test "an unfinished unit waits for its end" {
+    let s = UnitScanner.new()
+    s.push([0, 0, 1, 5, 6, 0, 0])
+    assert s.next()?.is_none()
+    s.push([1, 7])
+    assert s.next()? == .Some([5, 6])
+    assert s.next()?.is_none()
+    s.finish()
+    assert s.next()? == .Some([7])
+    assert s.next()?.is_none()
+}
+
+test "the checksum of an Ogg page matches a file from another writer" {
+    let page: Vec<u8> = [
+        0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8e, 0x9b, 0x20, 0xaa, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x13, 0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x00, 0x0f,
+        0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert ogg_checksum(page) == 0x1761_ee61
+    assert ogg_checksum([]) == 0
+}
+
+/// head_with returns a header with the family and the bytes behind it.
+priv fn head_with(family: u8, channels: u8, rest: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("OpusHead")
+    out.push_bytes([1, channels, 0x38, 1, 0x80, 0xbb, 0, 0, 0xfe, 0xff, family])
+    out.push_bytes(rest)
+    out.into_vec()
+}
+
+test "identification headers of every family round trip" {
+    let cases: Vec<Vec<u8>> = [
+        head_with(0, 1, []), head_with(0, 2, []), head_with(1, 6, [4, 2, 0, 4, 1, 2, 3, 5]), head_with(2, 4, [4, 0, 0, 1, 2, 3]),
+        head_with(255, 3, [3, 0, 0, 255, 2]),
+    ]
+    for bytes in cases {
+        let head = OpusHead.unmarshal(bytes)?
+        assert head.pre_skip == 312 && head.sample_rate == 48000 && head.output_gain == 0xfffe
+        assert head.marshal() == bytes
+    }
+    assert OpusHead.unmarshal(head_with(0, 2, []))?.mapping == ChannelMapping.stereo()
+    assert OpusHead.unmarshal(head_with(0, 1, []))?.mapping == ChannelMapping.mono()
+}
+
+test "identification headers reject bad sizes and families" {
+    let cases: Vec<(Vec<u8>, Error)> = [
+        ([], .UnexpectedEnd), (head_with(0, 2, [1]), .InvalidHeader), (head_with(1, 6, []), .InvalidHeader),
+        (head_with(1, 2, [1, 1, 0]), .InvalidHeader), (head_with(3, 2, [1, 1, 0, 1]), .InvalidChannelMapping { family: 3 }),
+        (head_with(4, 2, []), .InvalidChannelMapping { family: 4 }),
+    ]
+    for case in cases { assert (try OpusHead.unmarshal(case.0)).err() == .Some(case.1) }
+    let bytes = head_with(0, 2, [])
+    bytes[0] = 0
+    assert (try OpusHead.unmarshal(bytes)).err() == .Some(.InvalidSignature)
+}
+
+test "tags round trip and keep equals signs in values" {
+    let tags = OpusTags {
+        vendor: "vendör",
+        comments: [
+            UserComment { name: "title", value: "a=b" }, UserComment { name: "encoder", value: "" },
+            UserComment { name: "a long name with spaces in it", value: "a value that is longer than what fits inline" },
+        ],
+    }
+    let bytes = tags.marshal()?
+    assert is_opus_tags(bytes) && !is_opus_head(bytes)
+    assert OpusTags.unmarshal(bytes)? == tags
+    bytes.push_bytes([0, 0, 0])
+    assert OpusTags.unmarshal(bytes)? == tags
+}
+
+test "tags reject names that Vorbis comments forbid" {
+    for name in ["", "a=b", "tab\t", "til~de", "ümlaut"] {
+        let tags = OpusTags { vendor: "", comments: [UserComment { name: name.clone(), value: "x" }] }
+        assert (try tags.marshal()).err() == .Some(.InvalidTags)
+    }
+}
+
+test "tags reject lengths that leave the payload" {
+    let cases: Vec<Vec<u8>> = [
+        [], [10, 0, 0, 0, 0, 0, 0, 0, 0], [255, 255, 255, 255, 0, 0, 0, 0], [1, 0, 0, 0, 'v'], [0, 0, 0, 0, 255, 255, 255, 255, 0],
+        [1, 0, 0, 0, 'v', 3, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0xf0, 255, 255, 0x7f], [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 'n', 'o'],
+        [1, 0, 0, 0, 0xff, 0, 0, 0, 0],
+    ]
+    for case in cases {
+        let bytes: Vec<u8> = b"OpusTags"
+        bytes.push_bytes(case)
+        assert (try OpusTags.unmarshal(bytes)).err() == .Some(.InvalidTags)
+    }
+    assert (try OpusTags.unmarshal(b"OpusHead\x00\x00\x00\x00\x00\x00\x00\x00")).err() == .Some(.InvalidSignature)
+}

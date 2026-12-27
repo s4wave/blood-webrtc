@@ -1,0 +1,11 @@
+/// Patches complete a file after its last frame.
+namespace media
+
+/// Patch replaces bytes that a writer returned earlier, for outputs that can seek.
+@derive(Eq, Show)
+pub struct Patch {
+    /// offset is the position of the first replaced byte from the start of the file.
+    pub offset: u64
+    /// data is the content that replaces as many bytes.
+    pub data: Vec<u8>
+}

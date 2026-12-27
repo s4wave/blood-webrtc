@@ -1,0 +1,18 @@
+/// Ogg pages carry a CRC-32 with the generator 0x04c11db7, most significant bit first and without inversions.
+namespace media
+
+/// NIBBLE_REMAINDERS lists the remainder of each 4-bit value.
+priv const NIBBLE_REMAINDERS: [u32; 16] = [
+    0x0000_0000, 0x04c1_1db7, 0x0982_3b6e, 0x0d43_26d9, 0x1304_76dc, 0x17c5_6b6b, 0x1a86_4db2, 0x1e47_5005,
+    0x2608_edb8, 0x22c9_f00f, 0x2f8a_d6d6, 0x2b4b_cb61, 0x350c_9b64, 0x31cd_86d3, 0x3c8e_a00a, 0x384f_bdbd,
+]
+
+/// ogg_checksum returns the checksum of a page whose own checksum field is zero.
+pub fn ogg_checksum(page: [u8]) -> u32 {
+    let sum: u32 = 0
+    for byte in page {
+        sum = (sum << 4) ^ NIBBLE_REMAINDERS[((sum >> 28) ^ (byte >> 4).to_u32()).to_u64()]
+        sum = (sum << 4) ^ NIBBLE_REMAINDERS[((sum >> 28) ^ (byte & 15).to_u32()).to_u64()]
+    }
+    sum
+}

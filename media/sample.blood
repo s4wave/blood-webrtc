@@ -1,0 +1,17 @@
+/// Sample is one frame of encoded media with its timing.
+namespace media
+
+/// Sample holds the data of a frame and what is known about its transport.
+@derive(Eq, Show)
+pub struct Sample {
+    /// data is the encoded frame.
+    pub data: Vec<u8>
+    /// duration_nanos is the time until the next frame, in nanoseconds.
+    pub duration_nanos: u64
+    /// packet_timestamp is the RTP timestamp of the frame.
+    pub packet_timestamp: u32 = 0
+    /// dropped_packets counts the packets that were lost or discarded since the frame before, and wraps.
+    pub dropped_packets: u16 = 0
+    /// packets lists the RTP packets that carried the frame, when the receiver asked to keep them.
+    pub packets: Vec<rtp.Packet> = []
+}

@@ -1,0 +1,6 @@
+/// media reads and writes the container formats of recorded media and rebuilds media frames from RTP packets.
+Package {
+    name: "media"
+    caps: []
+    deps: [Dep { name: "rtp" }]
+}

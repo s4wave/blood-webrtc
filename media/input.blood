@@ -1,0 +1,67 @@
+/// Input holds the bytes of a file or stream that a reader has not used yet.
+namespace media
+
+/// Input joins chunks of any size, so that readers never wait for input themselves.
+pub struct Input {
+    /// data holds the unread bytes behind bytes that were already taken.
+    priv data: Vec<u8>
+    /// from is the offset of the first unread byte in the data.
+    priv from: u64
+    /// taken counts the bytes that readers have used.
+    priv taken: u64
+    /// is_finished reports that no more bytes will come.
+    priv is_finished: bool
+}
+
+/// new returns an input without bytes.
+pub fn Input.new() -> Input {
+    Input { data: [], from: 0, taken: 0, is_finished: false }
+}
+
+/// push appends the next chunk.
+pub fn Input.push(mut i: Input, chunk: [u8]) {
+    // Drop the bytes that were taken before the buffer grows.
+    i.data.consume(i.from)
+    i.from = 0
+    i.data.push_bytes(chunk)
+}
+
+/// finish states that no more bytes will come.
+pub fn Input.finish(mut i: Input) {
+    i.is_finished = true
+}
+
+/// is_finished reports whether finish was called.
+pub fn Input.is_finished(i: Input) -> bool {
+    i.is_finished
+}
+
+/// taken returns the number of bytes that readers have used.
+pub fn Input.taken(i: Input) -> u64 {
+    i.taken
+}
+
+/// rest returns the unread bytes.
+pub fn Input.rest(i: Input) -> [u8] {
+    i.data[i.from..]
+}
+
+/// has reports whether that many bytes can be read now, and fails when they never will because the input ended inside them.
+pub fn Input.has(i: Input, count: u64) -> bool fails { Error } {
+    let size = i.data.len() - i.from
+    if size < count && i.is_finished && size > 0 { fail .UnexpectedEnd }
+    size >= count
+}
+
+/// take removes and returns the next bytes, which must be present.
+pub fn Input.take(mut i: Input, count: u64) -> Vec<u8> {
+    let out = i.data[i.from..i.from + count].to_vec()
+    i.skip(count)
+    out
+}
+
+/// skip removes the next bytes, which must be present.
+pub fn Input.skip(mut i: Input, count: u64) {
+    i.from += count
+    i.taken += count
+}

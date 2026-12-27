@@ -1,0 +1,33 @@
+/// Error reports why a media container was rejected or could not be written.
+namespace media
+
+/// Error is a failure to read or write a media container.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// UnexpectedEnd reports input that ends inside a header, a frame or a page.
+    UnexpectedEnd
+    /// InvalidSignature reports input that does not start as its format requires.
+    InvalidSignature
+    /// UnsupportedVersion reports a format version that this package does not read, with the version.
+    UnsupportedVersion { version: u16 }
+    /// InvalidTimebase reports a timebase with a zero numerator or denominator.
+    InvalidTimebase
+    /// InvalidChecksum reports an Ogg page whose checksum does not match its content.
+    InvalidChecksum
+    /// InvalidHeader reports a header whose fields contradict each other or its size.
+    InvalidHeader
+    /// InvalidChannelMapping reports an Opus channel mapping that the format or the writer does not support, with its family.
+    InvalidChannelMapping { family: u8 }
+    /// InvalidTags reports Opus tags with a missing part or a comment name that the format forbids.
+    InvalidTags
+    /// InvalidPacket reports a codec packet that breaks its format.
+    InvalidPacket
+    /// DuplicateTrack reports a track whose stream identifier or serial number is taken.
+    DuplicateTrack
+    /// AlreadyStarted reports a track that was added after the first page was written.
+    AlreadyStarted
+    /// UnknownTrack reports a packet of a stream that has no track, with the identifier of the stream.
+    UnknownTrack { ssrc: u32 }
+    /// TooLong reports a value over the limit of its length field.
+    TooLong
+}

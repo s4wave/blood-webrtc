@@ -362,3 +362,168 @@ test "closing releases the allocation once" {
         assert c.take_effects().is_empty()
     }
 }
+
+test "a send before the allocation and one over the limit are ignored" {
+    provide { blood_crypto.Native, TestHash } {
+        let early = client()
+        early.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        early.apply(.Permit { peer: peer(1, 10) }, 0)
+        assert early.take_effects().is_empty()
+        assert early.next_deadline() == .None
+
+        let c = allocated()?
+        c.apply(.Send { peer: peer(1, 10), data: Vec.filled(MAX_DATA_BYTES + 1, 7) }, 0)
+        assert c.take_effects().is_empty()
+        c.apply(.Send { peer: peer(1, 10), data: Vec.filled(MAX_DATA_BYTES, 7) }, 0)
+        assert sent(mut c)?.len() == 1
+    }
+}
+
+test "a second allocate and a close while idle settle at once" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = client()
+        c.apply(.Allocate, 0)
+        assert sent(mut c)?.len() == 1
+        c.apply(.Allocate, 0)
+        assert sent(mut c)?.is_empty()
+
+        let idle = client()
+        idle.apply(.Close, 0)
+        assert idle.take_effects() == [.Closed { reason: .Requested }]
+    }
+}
+
+test "permissions are per address, so ports share one request" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        for i in 0..16u8 { c.apply(.Send { peer: peer(1 + i, 10), data: [1] }, 0) }
+        assert sent(mut c)?.len() == 16
+        let same = allocated()?
+        same.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        same.apply(.Send { peer: peer(1, 11), data: [2] }, 0)
+        assert sent(mut same)?.len() == 1
+    }
+}
+
+test "a refreshed allocation with a zero lifetime expires" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Timer, 100 * SECOND)
+        let request = sent(mut c)?[0]
+        assert request.kind().method == stun.METHOD_REFRESH
+        let reply = reply(request, .Success)
+        reply.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 0])?
+        reply.add_integrity(server_key())?
+        c.apply(.Packet { packet: reply.into_vec() }, 100 * SECOND)
+        assert c.take_effects() == [.Closed { reason: .Expired }]
+    }
+}
+
+test "a refreshed allocation that the server no longer knows ends" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Timer, 100 * SECOND)
+        let request = sent(mut c)?[0]
+        c.apply(.Packet { packet: failure(request, 437, "n1", .None)? }, 100 * SECOND)
+        assert c.take_effects() == [.Closed { reason: .Refused { code: 437 } }]
+    }
+}
+
+test "a success without its required attributes is an invalid response" {
+    provide { blood_crypto.Native, TestHash } {
+        // No relayed address.
+        let first = client()
+        first.apply(.Allocate, 0)
+        first.apply(.Packet { packet: failure(sent(mut first)?[0], 401, "n1", .None)? }, 0)
+        let req = sent(mut first)?[0]
+        let no_address = reply(req, .Success)
+        no_address.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 200])?
+        no_address.add_integrity(server_key())?
+        first.apply(.Packet { packet: no_address.into_vec() }, 0)
+        assert first.take_effects() == [.Closed { reason: .InvalidResponse }]
+
+        // No lifetime.
+        let second = client()
+        second.apply(.Allocate, 0)
+        second.apply(.Packet { packet: failure(sent(mut second)?[0], 401, "n1", .None)? }, 0)
+        let req2 = sent(mut second)?[0]
+        let no_lifetime = reply(req2, .Success)
+        no_lifetime.add_xor_address(stun.ATTR_XOR_RELAYED_ADDRESS, peer(200, 5000))?
+        no_lifetime.add_integrity(server_key())?
+        second.apply(.Packet { packet: no_lifetime.into_vec() }, 0)
+        assert second.take_effects() == [.Closed { reason: .InvalidResponse }]
+
+        // A lifetime of zero.
+        let third = client()
+        third.apply(.Allocate, 0)
+        third.apply(.Packet { packet: failure(sent(mut third)?[0], 401, "n1", .None)? }, 0)
+        third.apply(.Packet { packet: success(sent(mut third)?[0], 0)? }, 0)
+        assert third.take_effects() == [.Closed { reason: .InvalidResponse }]
+    }
+}
+
+test "a channel frame for an unknown number and a short one are ignored" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Packet { packet: encode_channel_data(MAX_CHANNEL, [1, 2]) }, 0)
+        assert c.take_effects().is_empty()
+        c.apply(.Packet { packet: [0x40, 0, 0, 4, 1] }, 0)
+        assert c.take_effects().is_empty()
+        assert c.is_active()
+    }
+}
+
+test "a data indication before the allocation is ignored" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = client()
+        let data = stun.Message.new(stun.MessageType { method: stun.METHOD_DATA, class: .Indication }, [0u8; 12])
+        data.add_xor_address(stun.ATTR_XOR_PEER_ADDRESS, peer(1, 2))?
+        data.add(stun.ATTR_DATA, [7])?
+        c.apply(.Packet { packet: data.into_vec() }, 0)
+        assert c.take_effects().is_empty()
+        assert !c.is_active()
+    }
+}
+
+test "a granted permission queues and releases its data in order" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        for i in 0..MAX_QUEUED + 3 { c.apply(.Send { peer: peer(1, 10), data: [i.to_u8()] }, 0) }
+        let request = sent(mut c)?[0]
+        assert request.kind().method == stun.METHOD_CREATE_PERMISSION
+        c.apply(.Packet { packet: success(request, 1)? }, 0)
+
+        // One channel bind and one indication per queued datagram, in arrival order.
+        let released = sent(mut c)?
+        assert released.len() == MAX_QUEUED + 1
+        for i in 0..MAX_QUEUED {
+            let packet = released[1 + i]
+            assert packet.kind().method == stun.METHOD_SEND
+            assert packet.get(stun.ATTR_DATA)?.to_vec() == [i.to_u8()]
+            assert packet.xor_address(stun.ATTR_XOR_PEER_ADDRESS)? == peer(1, 10)
+        }
+    }
+}
+
+test "a renewal that fails for now is asked again at half its life" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Timer, 100 * SECOND)
+        let refresh = sent(mut c)?[0]
+        assert refresh.kind().method == stun.METHOD_REFRESH
+        c.apply(.Packet { packet: failure(refresh, 500, "n1", .Some(server_key()))? }, 100 * SECOND)
+        assert c.is_active()
+        assert c.next_deadline() == .Some(150 * SECOND)
+        assert sent(mut c)?.is_empty()
+
+        // The retry goes out at that time, and a renewal with no lifetime ends it.
+        c.apply(.Timer, 150 * SECOND)
+        let again = sent(mut c)?[0]
+        assert again.kind().method == stun.METHOD_REFRESH
+        let reply = reply(again, .Success)
+        reply.add(stun.ATTR_LIFETIME, [0, 0, 0, 0])?
+        reply.add_integrity(server_key())?
+        c.apply(.Packet { packet: reply.into_vec() }, 150 * SECOND)
+        assert c.take_effects() == [.Closed { reason: .Expired }]
+    }
+}

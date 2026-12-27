@@ -124,3 +124,93 @@ test "packets captured from browsers decode" {
     assert Message.decode(std.enc.hex_decode_vec(packets[2])?)?.text(0x802f)? == "https://cydev.ru/"
     assert Message.decode(std.enc.hex_decode_vec(packets[3])?)?.text(0x802f)? == "http://localhost:3000/"
 }
+
+test "the magic cookie is required in bytes four through seven" {
+    for i in 4..8u64 {
+        let bytes = binding().into_vec()
+        bytes[i] = bytes[i] ^ 1u8
+        assert !is_message(bytes)
+        assert (try Message.decode(bytes)).err() == .Some(.NotStun)
+    }
+    assert is_message(binding().bytes())
+}
+
+test "the two leading bits of the first byte must be zero" {
+    for first in [0x40u8, 0x80, 0xc0, 0xff] {
+        let bytes = binding().into_vec()
+        bytes[0] = first
+        assert !is_message(bytes)
+        assert (try Message.decode(bytes)).err() == .Some(.NotStun)
+    }
+    assert is_message(binding().bytes())
+}
+
+test "a header alone is a whole message" {
+    let m = binding()
+    assert m.bytes().len() == HEADER_SIZE
+    assert Message.decode(m.bytes())?.attribute_types().is_empty()
+    assert Message.decode(m.bytes())?.transaction_id().len() == 12
+}
+
+test "a body length that is not a whole attribute is refused" {
+    // A body of one to three bytes arrives in full, so the attribute header check refuses it.
+    for length in [1u16, 2, 3] {
+        let bytes = binding().into_vec()
+        bytes[2] = 0
+        bytes[3] = length.to_u8()
+        for _ in 0..length { bytes.push(0) }
+        assert bytes.len() == HEADER_SIZE + length.to_u64()
+        assert (try Message.decode(bytes)).err() == .Some(.UnexpectedEnd)
+    }
+
+    // Four bytes is exactly one attribute header, which holds an empty value.
+    let header = binding().into_vec()
+    header[3] = 4
+    header.append_cloned([0x00, 0x24, 0x00, 0x00])
+    let m = Message.decode(header)?
+    assert m.attribute_types() == [ATTR_PRIORITY]
+    assert m.get(ATTR_PRIORITY)?.len() == 0
+}
+
+test "an attribute whose value runs past the message is refused" {
+    let m = binding()
+    m.add(ATTR_SOFTWARE, [1])?
+    let bytes = m.into_vec()
+    // The attribute header starts at 20 and its length field is at 22.
+    bytes[22] = 0
+    bytes[23] = 9
+    assert (try Message.decode(bytes)).err() == .Some(.UnexpectedEnd)
+}
+
+test "the padding after an attribute is not part of its value" {
+    let m = binding()
+    m.add(ATTR_SOFTWARE, [1, 2])?
+    assert m.bytes().len() == HEADER_SIZE + 8
+    let bytes = m.into_vec()
+    bytes[HEADER_SIZE + 7] = 0xff
+    assert Message.decode(bytes)?.get(ATTR_SOFTWARE)? == [1, 2]
+}
+
+test "an attribute of no length is kept" {
+    let m = binding()
+    m.add(ATTR_USE_CANDIDATE, [])?
+    assert m.bytes().len() == HEADER_SIZE + ATTRIBUTE_HEADER_SIZE
+    assert Message.decode(m.bytes())?.get(ATTR_USE_CANDIDATE)?.len() == 0
+}
+
+test "the first of repeated attributes is the one read" {
+    let m = binding()
+    m.add_text(ATTR_SOFTWARE, "a")?
+    m.add_text(ATTR_SOFTWARE, "b")?
+    assert m.attribute_types() == [ATTR_SOFTWARE, ATTR_SOFTWARE]
+    assert m.text(ATTR_SOFTWARE)? == "a"
+}
+
+test "the required bit separates required from optional attributes" {
+    assert is_required(0x0001)
+    assert is_required(0x7fff)
+    assert !is_required(0x8000)
+    assert !is_required(ATTR_SOFTWARE)
+    assert attribute_name(0x7fff).is_none()
+    assert attribute_name(0x0000).is_none()
+}

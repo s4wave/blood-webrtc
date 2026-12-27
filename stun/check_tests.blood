@@ -177,3 +177,143 @@ test "an empty key cannot authenticate a message" {
         assert (try m.check_integrity([])).err() == .Some(.IntegrityUnavailable)
     }
 }
+
+test "a fingerprint value must be exactly four bytes" {
+    provide { blood_crypto.Native } {
+        for length in [0u64, 3, 5, 8] {
+            let m = message(.Request)
+            m.add(ATTR_FINGERPRINT, Vec.filled<u8>(length, 0))?
+            assert (try m.check_fingerprint()).err() == .Some(.InvalidAttribute { kind: ATTR_FINGERPRINT })
+        }
+        let m = message(.Request)
+        m.add(ATTR_FINGERPRINT, [1, 2, 3, 4])?
+        assert (try m.check_fingerprint()).err() == .Some(.FingerprintMismatch)
+    }
+}
+
+test "a fingerprint followed by another attribute fails its check" {
+    provide { blood_crypto.Native } {
+        // A message whose fingerprint is the last attribute, so its check passes.
+        let m = message(.Request)
+        m.add_text(ATTR_SOFTWARE, "a")?
+        m.add_fingerprint()?
+        let bytes = m.into_vec()
+        let fingerprint = HEADER_SIZE + 8
+        assert bytes.len() == fingerprint + 8 && bytes[3] == 16
+        assert (try Message.decode(bytes)?.check_fingerprint()).is_ok()
+
+        // The mask that the writer applied, from its value and the bytes it covered.
+        let mask = std.bytes.load_u32_be(bytes, fingerprint + 4) ^ std.hash.crc32(bytes[0..fingerprint])
+
+        // Append one more attribute behind the fingerprint and count it in the header.
+        bytes.append_cloned([0x00, 0x24, 0x00, 0x04, 1, 2, 3, 4])
+        bytes[3] = 24
+
+        // Rewrite the checksum over the longer header, so the position is the only fault.
+        let crc = std.hash.crc32(bytes[0..fingerprint]) ^ mask
+        bytes[fingerprint + 4] = (crc >> 24).to_u8()
+        bytes[fingerprint + 5] = ((crc >> 16) & 0xff).to_u8()
+        bytes[fingerprint + 6] = ((crc >> 8) & 0xff).to_u8()
+        bytes[fingerprint + 7] = (crc & 0xff).to_u8()
+
+        // The trailing attribute is not indexed, and the fingerprint is no longer last.
+        let decoded = Message.decode(bytes)?
+        assert decoded.attribute_types() == [ATTR_SOFTWARE, ATTR_FINGERPRINT]
+        assert (try decoded.check_fingerprint()).err() == .Some(.FingerprintMismatch)
+    }
+}
+
+test "a changed attribute before the fingerprint fails its check" {
+    provide { blood_crypto.Native } {
+        let m = message(.Request)
+        m.add_text(ATTR_SOFTWARE, "a")?
+        m.add_fingerprint()?
+        let bytes = m.into_vec()
+        // Overwrite the SOFTWARE byte behind the checksum, leaving the fingerprint last.
+        bytes[20 + 4] = 0x62
+        assert (try Message.decode(bytes)?.check_fingerprint()).err() == .Some(.FingerprintMismatch)
+    }
+}
+
+test "the last byte of a fingerprint changes its check" {
+    provide { blood_crypto.Native } {
+        let m = message(.Request)
+        m.add_fingerprint()?
+        let bytes = m.into_vec()
+        let last = bytes.len() - 1
+        bytes[last] = bytes[last] ^ 0xff
+        assert (try Message.decode(bytes)?.check_fingerprint()).err() == .Some(.FingerprintMismatch)
+    }
+}
+
+test "integrity codes must be exactly their digest length" {
+    provide { blood_crypto.Native } {
+        for length in [0u64, 19, 21, 24] {
+            let m = message(.Request)
+            m.add(ATTR_MESSAGE_INTEGRITY, Vec.filled<u8>(length, 0))?
+            assert (try m.check_integrity([7])).err() == .Some(.InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY })
+        }
+        for length in [0u64, 31, 33] {
+            let m = message(.Request)
+            m.add(ATTR_MESSAGE_INTEGRITY_SHA256, Vec.filled<u8>(length, 0))?
+            assert (try m.check_integrity_sha256([7])).err() == .Some(.InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY_SHA256 })
+        }
+    }
+}
+
+test "a userhash must be exactly thirty two bytes" {
+    provide { blood_crypto.Native } {
+        for length in [0u64, 31, 33] {
+            let m = message(.Request)
+            m.add(ATTR_USERHASH, Vec.filled<u8>(length, 0))?
+            assert (try m.userhash()).err() == .Some(.InvalidAttribute { kind: ATTR_USERHASH })
+        }
+        let m = message(.Request)
+        m.add(ATTR_USERHASH, Vec.filled<u8>(32, 0))?
+        assert m.userhash()?.len() == 32
+    }
+}
+
+test "a password algorithm header shorter than four bytes is refused" {
+    let short: Vec<Vec<u8>> = [[0u8].to_vec(), [0u8, 1].to_vec(), [0u8, 1, 0].to_vec()]
+    for value in short {
+        let m = message(.Request)
+        m.add(ATTR_PASSWORD_ALGORITHM, value)?
+        assert (try m.password_algorithm()).err() == .Some(.InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHM })
+    }
+}
+
+test "a password algorithm whose parameter length runs past its value is refused" {
+    let over = message(.Request)
+    over.add(ATTR_PASSWORD_ALGORITHM, [0, 1, 0, 5, 1, 2])?
+    assert (try over.password_algorithm()).err() == .Some(.InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHM })
+    let extra = message(.Request)
+    extra.add(ATTR_PASSWORD_ALGORITHM, [0, 1, 0, 0, 9, 9, 9, 9])?
+    let (algorithm, params) = extra.password_algorithm()?
+    assert algorithm == 1 && params.len() == 0
+}
+
+test "password algorithms refuse a truncated entry and a run past the end" {
+    let bad: Vec<Vec<u8>> = [[0u8, 1, 0].to_vec(), [0u8, 1, 0, 4, 0, 0, 0].to_vec(), [0u8, 1, 0, 0, 0, 2].to_vec()]
+    for value in bad {
+        let m = message(.Request)
+        m.add(ATTR_PASSWORD_ALGORITHMS, value)?
+        assert (try m.password_algorithms()).err() == .Some(.InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHMS })
+    }
+}
+
+test "an authorization attribute that is empty is refused on reading" {
+    let token = message(.Request)
+    token.add(ATTR_ACCESS_TOKEN, [])?
+    assert (try token.access_token()).err() == .Some(.InvalidAttribute { kind: ATTR_ACCESS_TOKEN })
+    let name = message(.Request)
+    name.add(ATTR_THIRD_PARTY_AUTHORIZATION, [])?
+    assert (try name.third_party_authorization()).err() == .Some(.InvalidAttribute { kind: ATTR_THIRD_PARTY_AUTHORIZATION })
+}
+
+test "an authorization server name keeps its limit" {
+    let m = message(.Request)
+    assert (try m.add_third_party_authorization("x".repeat(MAX_TEXT_BYTES + 1))).err() == .Some(.TooLong { kind: ATTR_THIRD_PARTY_AUTHORIZATION })
+    m.add_third_party_authorization("x".repeat(MAX_TEXT_BYTES))?
+    assert m.third_party_authorization()?.len() == MAX_TEXT_BYTES
+}

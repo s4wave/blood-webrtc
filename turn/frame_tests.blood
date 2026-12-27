@@ -25,3 +25,65 @@ test "a stream splits into channel frames and messages" {
     assert frame_length([0x40, 0, 0])? == .None
     assert (try frame_length([0x16, 3, 1, 0])) is .Err(.NotTurn)
 }
+
+test "channel numbers stop at both ends of the range" {
+    assert is_channel_data(encode_channel_data(MIN_CHANNEL, []))
+    assert is_channel_data(encode_channel_data(MAX_CHANNEL, []))
+    assert !is_channel_data([0x3f, 0xff, 0, 0])
+    assert !is_channel_data([0x50, 0x00, 0, 0])
+    assert !is_channel_data([0x4f, 0xff, 0])
+    assert MAX_CHANNEL.to_u64() - MIN_CHANNEL.to_u64() + 1 == 4096
+}
+
+test "padding rounds a frame up to whole words" {
+    for size in 0..9u64 {
+        let data = Vec.filled<u8>(size, 7)
+        let frame = encode_channel_data(0x4000, data)
+        assert frame.len() == CHANNEL_HEADER_SIZE + ((size + 3) / 4) * 4
+        assert channel_payload(frame)?.len() == size
+    }
+}
+
+test "a frame at the largest data length round trips" {
+    let data = Vec.filled<u8>(MAX_DATA_BYTES, 7)
+    let frame = encode_channel_data(0x4002, data)
+    assert frame.len() == CHANNEL_HEADER_SIZE + 65536
+    assert channel_number(frame) == 0x4002
+    assert channel_payload(frame)?.len() == MAX_DATA_BYTES
+    assert channel_payload(frame)?[0] == 7
+}
+
+test "an empty payload frame is four bytes and reads empty" {
+    let frame = encode_channel_data(0x4000, [])
+    assert frame == [0x40, 0, 0, 0]
+    assert channel_payload(frame)?.len() == 0
+}
+
+test "a frame shorter than its stated payload is refused" {
+    let frame = encode_channel_data(0x4000, [1, 2, 3, 4])
+    for end in 0..8u64 { assert (try channel_payload(frame[0..end])).is_err() }
+    assert channel_payload(frame[0..8])?.to_vec() == [1, 2, 3, 4]
+}
+
+test "a stream frame length is none until four bytes arrive" {
+    assert frame_length([])?.is_none()
+    assert frame_length([0x40])?.is_none()
+    assert frame_length([0x40, 0])?.is_none()
+    assert frame_length([0x40, 0, 0])?.is_none()
+    assert frame_length([0x40, 0, 0, 0])? == .Some(4)
+}
+
+test "a stream frame length pads channel frames and not messages" {
+    assert frame_length(encode_channel_data(0x4000, [1]))? == .Some(8)
+    assert frame_length(encode_channel_data(0x4000, [1, 2, 3, 4]))? == .Some(8)
+    assert frame_length(encode_channel_data(0x4000, [1, 2, 3, 4, 5]))? == .Some(12)
+    // A first byte under four is a STUN message, whose length leaves padding out.
+    assert frame_length([0, 0, 0, 4])? == .Some(24)
+    assert frame_length([3, 0, 0, 0])? == .Some(20)
+}
+
+test "a first byte between the two ranges ends the stream" {
+    for first in [0x04u8, 0x10, 0x3f, 0x50, 0xff] {
+        assert (try frame_length([first, 0, 0, 0])) is .Err(.NotTurn)
+    }
+}

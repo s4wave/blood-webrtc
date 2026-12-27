@@ -34,7 +34,7 @@ pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescr
     let _ = c.signaling.state().next(.Remote, d.kind)?
     if d.kind == .Rollback { return roll_back(mut c, .Remote)? }
     let description = d.parse()?
-    jsep.check_sections(description.session)?
+    jsep.check_sections_with_policy(description.session, c.config.require_rtcp_mux)?
     let remote = read_remote(c, description)?
     if d.kind == .Offer { check_offer(c, remote)? } else { check_remote_answer(c, description.session, remote)? }
 
@@ -52,12 +52,20 @@ pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescr
         c.exchange.remote = move remote
     } else if move remote is .Some(transport) {
         // In an answer the other side states its role.
+        let use_cryptex = match try jsep.negotiate_cryptex(c.config.rtp_header_encryption_policy, transport.cryptex) {
+            .Ok(enabled) => enabled,
+            .Err(e) => {
+                c.pipeline.restore(move before)
+                fail e
+            }
+        }
         let role: dtls.Role = if transport.setup == .Passive { .Client } else { .Server }
         let prepared = try prepare_secure(mut c, role, transport.fingerprints)
         if prepared is .Err(e) {
             c.pipeline.restore(move before)
             fail e
         }
+        c.exchange.cryptex_negotiated = use_cryptex
         for candidate in transport.candidates { hold_candidate(mut c.ice, candidate.clone()) }
         connect(mut c, transport, true, jsep.data_section(description.session).is_some(), now)
     } else {
@@ -124,6 +132,7 @@ priv fn check_offer(c: Connection, wanted: Option<jsep.RemoteTransport>) fails {
     // The first exchange settles the roles for good.
     let remote = wanted.clone() ?? return
     check_certificate(c, remote)?
+    let _ = jsep.negotiate_cryptex(c.config.rtp_header_encryption_policy, remote.cryptex)?
     if c.dtls_role().is_some() { return }
     let is_taken = match c.config.answering_role {
         .Some(.Client) => remote.setup == .Active,
@@ -156,6 +165,7 @@ priv fn check_remote_answer(c: Connection, session: sdp.Session, wanted: Option<
 
     // Both peers restart ICE or neither does.
     check_certificate(c, remote)?
+    let _ = jsep.negotiate_cryptex(c.config.rtp_header_encryption_policy, remote.cryptex)?
     if c.ice.remote.is_some() && c.ice.next_local.is_some() != is_restart(c.ice, remote.credentials) {
         fail .InvalidAccess("the offer and the answer do not agree on an ICE restart")
     }
@@ -196,6 +206,7 @@ priv fn accept(mut c: Connection, draft: Draft, now: u64) needs { blood_crypto.N
     }
 
     // A provisional answer may come before this one, and then nothing is left to do for ICE.
+    c.exchange.cryptex_negotiated = draft.cryptex
     if is_restart(c.ice, remote.credentials) { c.ice.next_local = draft.credentials.clone() }
     connect(mut c, remote, remote.is_lite, jsep.data_section(draft.session).is_some(), now)
 }

@@ -24,6 +24,10 @@ pub struct RemoteTransport {
     pub can_trickle: bool
     /// max_message_size is the largest message that the peer accepts, where zero means any size.
     pub max_message_size: u64
+    /// cryptex reports whether the description negotiates RFC 9335 encrypted header extensions.
+    pub cryptex: bool = false
+    /// rtcp_mux reports whether the transport section multiplexes RTCP onto the RTP port.
+    pub rtcp_mux: bool = true
 }
 
 /// read_transport reads the transport of a description. Attributes of the session come before those of a section, as in Pion.
@@ -50,9 +54,11 @@ pub fn read_transport(session: sdp.Session) -> RemoteTransport fails { rtcerr.Er
     if fingerprints.is_empty() { fingerprints = read_fingerprints(media.attributes) }
     if fingerprints.is_empty() { fail .InvalidAccess("the description has no sha-256 fingerprint") }
     let setup = sdp.ConnectionRole.parse(media.attribute(sdp.ATTR_SETUP) ?? session.attribute(sdp.ATTR_SETUP) ?? "actpass") ?? .Actpass
+    let rtcp_mux = media.kind == KIND_DATA || media.has_rtcp_mux()
     RemoteTransport {
         credentials: move credentials, candidates: move candidates, fingerprints: move fingerprints, setup,
-        is_lite: session.attribute(sdp.ATTR_ICE_LITE).is_some(), can_trickle: has_trickle(session, media), max_message_size: read_max_message_size(session)?,
+        is_lite: session.attribute(sdp.ATTR_ICE_LITE).is_some(), can_trickle: has_trickle(session, media),
+        max_message_size: read_max_message_size(session)?, cryptex: offers_cryptex(session), rtcp_mux,
     }
 }
 

@@ -70,6 +70,12 @@ pub const ATTR_EXTMAP_ALLOW_MIXED: str = "extmap-allow-mixed"
 /// ATTR_CRYPTEX offers encrypted RTP header extensions.
 pub const ATTR_CRYPTEX: str = "cryptex"
 
+/// ATTR_RTCP describes the separate port used when RTCP is not multiplexed with RTP.
+pub const ATTR_RTCP: str = "rtcp"
+
+/// URI_CRYPTEX names the RFC 9335 encrypted RTP header extension URI.
+pub const URI_CRYPTEX: str = "urn:ietf:params:rtp-hdrext:encrypt"
+
 /// ATTR_BUNDLE_ONLY marks a section with port zero that exists only inside its bundle.
 pub const ATTR_BUNDLE_ONLY: str = "bundle-only"
 
@@ -121,3 +127,29 @@ pub fn ConnectionRole.parse(text: str) -> Option<ConnectionRole> {
         _ => .None,
     }
 }
+
+/// has_cryptex reports whether a media section negotiates RFC 9335 encrypted header extensions.
+pub fn Media.has_cryptex(m: Media) -> bool {
+    if m.attribute(ATTR_CRYPTEX).is_some() { return true }
+    for a in m.attributes {
+        if a.key != ATTR_EXTMAP { continue }
+        let parsed = try ExtMap.parse(a.value)
+        if parsed is .Ok(ext) {
+            if ext.uri == URI_CRYPTEX { return true }
+        }
+    }
+    false
+}
+
+/// has_cryptex reports whether a session negotiates RFC 9335 encrypted header extensions at session or media level.
+pub fn Session.has_cryptex(s: Session) -> bool {
+    s.attribute(ATTR_CRYPTEX).is_some() || s.media.any({ media => media.has_cryptex() })
+}
+
+/// allows_mixed_extmap reports whether a session allows one-byte and two-byte header extensions in the same stream.
+pub fn Session.allows_mixed_extmap(s: Session) -> bool {
+    s.attribute(ATTR_EXTMAP_ALLOW_MIXED).is_some() || s.media.any({ media => media.attribute(ATTR_EXTMAP_ALLOW_MIXED).is_some() })
+}
+
+/// has_rtcp_mux reports whether a media section multiplexes RTCP onto the RTP port.
+pub fn Media.has_rtcp_mux(m: Media) -> bool { m.attribute(ATTR_RTCP_MUX).is_some() }

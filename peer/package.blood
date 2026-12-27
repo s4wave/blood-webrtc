@@ -5,6 +5,7 @@ Package {
         Dep { name: "datachannel" }
         Dep { name: "dtls", allow_ffi: true }
         Dep { name: "ice", allow_ffi: true }
+        Dep { name: "interceptor" }
         Dep { name: "interceptor.standard" }
         Dep { name: "interceptor.stats" }
         Dep { name: "jsep", allow_ffi: true }

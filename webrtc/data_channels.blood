@@ -9,9 +9,29 @@ pub fn PeerConnection.create_data_channel(pc: PeerConnection, options: datachann
     act(pc) { mut c => carried(try c.connection.create_data_channel(options, negotiated, std.sys.Clock.now()), mut c) }?
 }
 
+/// data_channels returns snapshots of all known data channels in creation order.
+pub fn PeerConnection.data_channels(pc: PeerConnection) -> Vec<webrtc_peer.DataChannel> {
+    pc.core.with_mutex { mut c => c.connection.data_channels().to_vec() }
+}
+
 /// data_channel returns a snapshot of a channel, or none if it never was or closed long ago.
 pub fn PeerConnection.data_channel(pc: PeerConnection, channel: u64) -> Option<webrtc_peer.DataChannel> {
     pc.core.with_mutex { mut c => c.connection.data_channel(channel) }
+}
+
+/// data_channel_id returns the wire stream identifier of a channel once assigned.
+pub fn PeerConnection.data_channel_id(pc: PeerConnection, channel: u64) -> Option<u16> {
+    pc.data_channel(channel).and_then { move c => c.id() }
+}
+
+/// data_channel_label returns the label of a channel.
+pub fn PeerConnection.data_channel_label(pc: PeerConnection, channel: u64) -> Option<str> {
+    pc.data_channel(channel).map { move c => c.label() }
+}
+
+/// data_channel_ready_state returns the current state of a channel.
+pub fn PeerConnection.data_channel_ready_state(pc: PeerConnection, channel: u64) -> Option<webrtc_peer.DataChannelState> {
+    pc.data_channel(channel).map { move c => c.ready_state() }
 }
 
 /// send_text queues a text on an open channel.
@@ -27,6 +47,11 @@ pub fn PeerConnection.send(pc: PeerConnection, channel: u64, data: [u8]) needs {
 /// buffered_amount returns the bytes of a channel that the remote peer has not acknowledged.
 pub fn PeerConnection.buffered_amount(pc: PeerConnection, channel: u64) -> u64 { pc.core.with_mutex { mut c => c.connection.buffered_amount(channel) } }
 
+/// buffered_amount_low_threshold returns the queue threshold in bytes for BufferedAmountLow.
+pub fn PeerConnection.buffered_amount_low_threshold(pc: PeerConnection, channel: u64) -> u64 {
+    pc.data_channel(channel).map({ move c => c.buffered_amount_low_threshold() }) ?? 0
+}
+
 /// set_buffered_amount_low_threshold chooses the queue size in bytes at which BufferedAmountLow comes. It starts at zero.
 pub fn PeerConnection.set_buffered_amount_low_threshold(pc: PeerConnection, channel: u64, threshold: u64) fails { rtcerr.Error } {
     let changed = pc.core.with_mutex { mut c => try c.connection.set_low_threshold(channel, threshold) }
@@ -36,5 +61,103 @@ pub fn PeerConnection.set_buffered_amount_low_threshold(pc: PeerConnection, chan
 /// close_data_channel closes a channel after its queued messages. Another call does nothing.
 pub fn PeerConnection.close_data_channel(pc: PeerConnection, channel: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
     act(pc) { mut c => carried(try c.connection.close_data_channel(channel, std.sys.Clock.now()), mut c) }?
+}
+
+/// DetachedDataChannel provides a stream-oriented read/write/close interface over a single data channel.
+pub linear struct DetachedDataChannel {
+    /// pc keeps the owning connection alive for writes and close.
+    priv pc: PeerConnection
+    /// channel is the connection-local channel number.
+    priv channel: u64
+    /// rx receives inbound messages and close signals bypassed from PeerConnection.recv.
+    priv rx: std.sync.Channel<DetachedInbound>
+}
+
+/// detach_data_channel returns a DetachedDataChannel that receives messages for channel outside PeerConnection.recv.
+pub fn PeerConnection.detach_data_channel(pc: PeerConnection, channel: u64) -> DetachedDataChannel fails { rtcerr.Error } {
+    // Allocate the stream channel and register its sink under the connection lock.
+    let rx: std.sync.Channel<DetachedInbound> = std.sync.Channel.unbounded()
+    let tx = rx.sink()
+    let attached = pc.core.with_mutex { mut c => try attach_detached(mut c, channel, move tx) }
+    if move attached is .Err(e) {
+        rx.release()
+        fail e
+    }
+    DetachedDataChannel { pc: pc.share(), channel, rx: move rx }
+}
+
+/// attach_detached registers a detached receiver sink for channel under the connection lock.
+priv fn attach_detached(mut c: Core, channel: u64, move tx: std.sync.Sink<DetachedInbound>) fails { rtcerr.Error } {
+    // Reject unknown or already-detached channels before mutating state.
+    let .Some(snapshot) = c.connection.data_channel(channel) else {
+        tx.release()
+        fail .InvalidAccess("there is no data channel $channel")
+    }
+    if detached_index(c, channel).is_some() {
+        tx.release()
+        fail .InvalidState("the data channel is already detached")
+    }
+
+    // Close the stream immediately if the channel has already ended.
+    if snapshot.state() == .Closed {
+        let _ = tx.try_send(.Closed)
+        tx.close()
+        tx.release()
+        return
+    }
+    c.detached.push_linear(DetachedRoute { channel, tx: move tx })
+}
+
+/// id returns the wire stream identifier of the detached channel once assigned.
+pub fn DetachedDataChannel.id(dc: DetachedDataChannel) -> Option<u16> { dc.pc.data_channel_id(dc.channel) }
+
+/// label returns the label of the detached channel.
+pub fn DetachedDataChannel.label(dc: DetachedDataChannel) -> Option<str> { dc.pc.data_channel_label(dc.channel) }
+
+/// ready_state returns the current state of the detached channel.
+pub fn DetachedDataChannel.ready_state(dc: DetachedDataChannel) -> Option<webrtc_peer.DataChannelState> { dc.pc.data_channel_ready_state(dc.channel) }
+
+/// read_message waits up to timeout nanoseconds for the next message and returns (is_text, data).
+pub fn DetachedDataChannel.read_message(dc: DetachedDataChannel, timeout: u64) -> (bool, Vec<u8>) fails { std.sync.RecvTimeoutError } {
+    match move dc.rx.recv_timeout(timeout) {
+        .Ok(.Message { is_text, data }) => (is_text, move data),
+        .Ok(.Closed) => fail .Closed,
+        .Err(e) => fail e,
+    }
+}
+
+/// read waits up to timeout nanoseconds for the next message payload bytes.
+pub fn DetachedDataChannel.read(dc: DetachedDataChannel, timeout: u64) -> Vec<u8> fails { std.sync.RecvTimeoutError } {
+    let (_, data) = dc.read_message(timeout)?
+    data
+}
+
+/// write queues binary bytes on the detached channel and returns the byte count written.
+pub fn DetachedDataChannel.write(dc: DetachedDataChannel, data: [u8]) -> u64 needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    dc.pc.send(dc.channel, data)?
+    data.len()
+}
+
+/// write_text queues UTF-8 text on the detached channel and returns the byte count written.
+pub fn DetachedDataChannel.write_text(dc: DetachedDataChannel, text: str) -> u64 needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    dc.pc.send_text(dc.channel, text)?
+    text.len()
+}
+
+/// close closes the underlying data channel after queued outbound messages.
+pub fn DetachedDataChannel.close(dc: DetachedDataChannel) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    dc.pc.close_data_channel(dc.channel)?
+}
+
+/// free detaches the stream route and releases the handle resources.
+pub fn DetachedDataChannel.free(move dc: DetachedDataChannel) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    let DetachedDataChannel { pc, channel, rx } = move dc
+    pc.core.with_mutex { mut c =>
+        if detached_index(c, channel) is .Some(at) {
+            if (try c.detached.swap_remove(at)) is .Ok(route) { close_detached_route(move route) }
+        }
+    }
+    rx.release()
+    pc.free()
 }
 

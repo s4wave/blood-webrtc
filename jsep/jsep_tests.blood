@@ -173,3 +173,41 @@ test "what a local transport writes a remote transport reads" {
         assert described.media[1].attribute(sdp.ATTR_END_OF_CANDIDATES).is_some() && back.can_trickle
     }
 }
+
+test "cryptex negotiation and rtcp-mux policy handle RFC 9335 and non-muxed sections" {
+    // Disabled never enables cryptex; Negotiate follows remote; Require rejects absence.
+    assert !negotiate_cryptex(.Disabled, false)? && !negotiate_cryptex(.Disabled, true)?
+    assert !negotiate_cryptex(.Negotiate, false)? && negotiate_cryptex(.Negotiate, true)?
+    assert negotiate_cryptex(.Require, true)?
+    assert error_name(try negotiate_cryptex(.Require, false)) == "NotSupportedError"
+
+    // Session-level and media-level cryptex round-trip through LocalTransport and read_transport.
+    let base = parse_as(.Offer, sample_offer())?.session
+    let told = read_transport(base)?
+    assert !told.cryptex && told.rtcp_mux && allows_mixed_extmap(base) == false
+    let local = LocalTransport {
+        credentials: told.credentials.clone(), candidates: [], is_gathered: false, fingerprint: told.fingerprints[0].clone(), setup: .Active,
+        repeats_fingerprint: false, max_message_size: 1024, cryptex: true,
+    }
+    let audio = sdp.Media.new_jsep("audio")
+    audio.add_value(sdp.ATTR_MID, "0")
+    audio.add_property(sdp.ATTR_RTCP_MUX)
+    local.write_section(mut audio)
+    local.write_media_cryptex(mut audio)
+    let data = local.new_data_section("1")
+    local.write_media_cryptex(mut data)
+    assert section_offers_cryptex(audio) && !section_offers_cryptex(data)
+
+    let session = sdp.Session.new_jsep(1, 1)
+    session.media.push(move audio)
+    session.media.push(move data)
+    local.finish_session(true, ["0", "1"], mut session)
+    let parsed = read_transport(parse_as(.Offer, session.marshal())?.session)?
+    assert parsed.cryptex && parsed.rtcp_mux && allows_mixed_extmap(session)
+
+    // check_sections_with_policy accepts missing rtcp-mux only when not required.
+    let no_mux = parse_as(.Offer, sample_offer().replace("a=rtcp-mux\r\n", ""))?.session
+    assert error_name(try check_sections_with_policy(no_mux, true)) == "InvalidAccessError"
+    check_sections_with_policy(no_mux, false)?
+    assert !read_transport(no_mux)?.rtcp_mux
+}

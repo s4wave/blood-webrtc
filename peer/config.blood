@@ -37,6 +37,10 @@ pub struct Config {
     pub interceptors: interceptor.standard.Config = interceptor.standard.Config { ssrc: 0 }
     /// close_timeout bounds the wait for the remote peer in a graceful close, in nanoseconds.
     pub close_timeout: u64 = 5_000_000_000
+    /// require_rtcp_mux rejects remote media sections without a=rtcp-mux when true.
+    pub require_rtcp_mux: bool = true
+    /// rtp_header_encryption_policy configures RFC 9335 cryptex negotiation.
+    pub rtp_header_encryption_policy: jsep.RtpHeaderEncryptionPolicy = jsep.RtpHeaderEncryptionPolicy.Disabled
 }
 
 /// Identity is what authenticates this peer.

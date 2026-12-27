@@ -29,6 +29,8 @@ pub struct SettingEngine {
     pub interceptors: interceptor.standard.Config = interceptor.standard.Config { ssrc: 0 }
     /// close_timeout bounds the wait for the remote peer in a graceful close, in nanoseconds.
     pub close_timeout: u64 = 5_000_000_000
+    /// detach_data_channels enables DetachedDataChannel stream wrappers for data channels.
+    pub detach_data_channels: bool = false
 }
 
 /// port_config returns the sockets for the settings.
@@ -46,15 +48,16 @@ priv fn connection_config(s: SettingEngine, c: Configuration, number: u64) -> we
     webrtc_peer.Config {
         connection: number, bundle_policy: c.bundle_policy, always_negotiates_data: c.always_negotiates_data, answering_role: s.answering_role,
         repeats_fingerprint: s.repeats_fingerprint, srtp_profiles: s.srtp_profiles.clone(), mtu: s.mtu, sctp: s.sctp.clone(),
-        interceptors: s.interceptors, close_timeout: s.close_timeout,
+        interceptors: s.interceptors, close_timeout: s.close_timeout, require_rtcp_mux: c.rtcp_mux_policy == .Require,
+        rtp_header_encryption_policy: c.rtp_header_encryption_policy,
     }
 }
 
 /// agent_config returns the settings of the ICE agent of one connection.
-priv fn agent_config(s: SettingEngine, policy: IceTransportPolicy, servers: Servers, credentials: ice.Credentials) -> ice_net.Config {
+priv fn agent_config(s: SettingEngine, c: Configuration, servers: Servers, credentials: ice.Credentials) -> ice_net.Config {
     ice_net.Config {
-        agent: s.ice.clone(), stun_servers: servers.stun.clone(), turn_servers: servers.turn.clone(), relay_only: policy == .Relay,
-        mdns: s.queries_mdns, active_tcp: s.opens_tcp, credentials: .Some(credentials.clone()), waits_to_gather: true,
+        agent: s.ice.clone(), stun_servers: servers.stun.clone(), turn_servers: servers.turn.clone(), relay_only: c.ice_transport_policy == .Relay,
+        mdns: s.queries_mdns, active_tcp: s.opens_tcp, credentials: .Some(credentials.clone()), waits_to_gather: c.ice_candidate_pool_size == 0,
     }
 }
 

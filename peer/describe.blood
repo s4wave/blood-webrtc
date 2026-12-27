@@ -8,6 +8,13 @@ pub struct OfferOptions {
     pub ice_restart: bool = false
 }
 
+/// AnswerOptions configures the next answer.
+@derive(Copy)
+pub struct AnswerOptions {
+    /// voice_activity_detection enables VAD negotiation hints for audio codecs.
+    pub voice_activity_detection: bool = true
+}
+
 /// DraftSection is what a description promises about one transceiver.
 @derive(Eq)
 priv struct DraftSection {
@@ -34,6 +41,8 @@ priv struct Draft {
     priv credentials: Option<ice.Credentials>
     /// setup says which side starts the DTLS handshake.
     priv setup: sdp.ConnectionRole
+    /// cryptex records whether this draft enables RFC 9335 encrypted header extensions.
+    priv cryptex: bool = false
 }
 
 /// create_offer describes what this peer wants. It changes nothing until the offer is applied.
@@ -44,8 +53,8 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
     // Only a running session can restart.
     check_open(c)?
     let credentials: Option<ice.Credentials> = if options.ice_restart && c.ice.remote.is_some() { .Some(ice.Credentials.from_random(random)) } else { .None }
-    let local = local_transport(c, credentials, .Actpass)
-    let draft = Draft { text: "", session: new_session(mut c), credentials: credentials.clone(), setup: .Actpass }
+    let local = local_transport(c, credentials, .Actpass, c.config.rtp_header_encryption_policy != .Disabled)
+    let draft = Draft { text: "", session: new_session(mut c), credentials: credentials.clone(), setup: .Actpass, cryptex: local.cryptex }
 
     // Sections keep their places for the life of the connection.
     let has_data = false
@@ -58,7 +67,7 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
                 has_data = true
                 draft.session.media.push(local.new_data_section(mid))
             } else if transceiver_named(c, mid) is .Some(index) {
-                add_media_section(c, local, index, mid, .Offer, mut draft)?
+                add_media_section(c, local, index, mid, .Offer, true, mut draft)?
             } else {
                 draft.session.media.push(jsep.new_rejected_section(media))
             }
@@ -69,7 +78,7 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
     let next = next_mid(c)
     for index in 0..c.pipeline.transceivers().len() {
         if c.pipeline.transceivers()[index].is_stopped() || c.pipeline.transceivers()[index].mid().is_some() { continue }
-        add_media_section(c, local, index, "$next", .Offer, mut draft)?
+        add_media_section(c, local, index, "$next", .Offer, true, mut draft)?
         next += 1
     }
     if !has_data && wants_data(c) { draft.session.media.push(local.new_data_section("$next")) }
@@ -95,6 +104,12 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
 ///
 /// The random bytes must come from a secure source and serve only once. They name the session of an ICE restart.
 pub fn Connection.create_answer(mut c: Connection, random: [u8]) -> jsep.SessionDescription fails { rtcerr.Error } requires random.len() == ice.RANDOM_BYTES {
+    c.create_answer_with_options(AnswerOptions {}, random)?
+}
+
+/// create_answer_with_options describes what this peer accepts of the open offer using options.
+pub fn Connection.create_answer_with_options(mut c: Connection, _options: AnswerOptions, random: [u8]) -> jsep.SessionDescription
+    fails { rtcerr.Error } requires random.len() == ice.RANDOM_BYTES {
     // There must be an offer to answer.
     check_open(c)?
     if c.signaling.state() != .HaveRemoteOffer && c.signaling.state() != .HaveLocalPranswer { fail .InvalidState("there is no remote offer to answer") }
@@ -103,10 +118,11 @@ pub fn Connection.create_answer(mut c: Connection, random: [u8]) -> jsep.Session
     let offer = move pending ?? fail .InvalidState("there is no remote offer to answer")
 
     // A restart of the remote peer needs new credentials here too.
+    let use_cryptex = jsep.negotiate_cryptex(c.config.rtp_header_encryption_policy, remote.cryptex)?
     let credentials: Option<ice.Credentials> = if is_restart(c.ice, remote.credentials) { .Some(ice.Credentials.from_random(random)) } else { .None }
     let setup = answer_setup(c, remote)
-    let local = local_transport(c, credentials, setup)
-    let draft = Draft { text: "", session: new_session(mut c), credentials: move credentials, setup }
+    let local = local_transport(c, credentials, setup, use_cryptex)
+    let draft = Draft { text: "", session: new_session(mut c), credentials: move credentials, setup, cryptex: use_cryptex }
 
     // Every section answers the one at its place.
     let offered = jsep.bundled_mids(offer.session)
@@ -125,7 +141,8 @@ pub fn Connection.create_answer(mut c: Connection, random: [u8]) -> jsep.Session
             draft.session.media.push(local.new_data_section(jsep.mid_of(media)))
         } else if transceiver is .Some(index) && answers_media(c, index) {
             accepted.push(mid.clone())
-            add_media_section(c, local, index, mid, .Answer, mut draft)?
+            let use_mux = c.config.require_rtcp_mux || media.has_rtcp_mux()
+            add_media_section(c, local, index, mid, .Answer, use_mux, mut draft)?
         } else {
             if transceiver is .Some(index) { draft.sections.push(DraftSection { transceiver: index, mid, direction: .Inactive, is_rejected: true }) }
             draft.session.media.push(jsep.new_rejected_section(media))
@@ -147,7 +164,7 @@ pub fn Connection.local_description(c: Connection) -> Option<jsep.SessionDescrip
 /// with_candidates completes a local description.
 pub fn Connection.with_candidates(c: Connection, description: Option<jsep.Description>) -> Option<jsep.SessionDescription> {
     let made = description.clone() ?? return .None
-    let session = local_transport(c, .None, .Actpass).with_candidates(made.session)
+    let session = local_transport(c, .None, .Actpass, c.exchange.cryptex_negotiated).with_candidates(made.session)
     .Some(jsep.SessionDescription { kind: made.kind, sdp: session.marshal() })
 }
 
@@ -158,23 +175,26 @@ priv fn new_session(mut c: Connection) -> sdp.Session {
 }
 
 /// local_transport returns what a description says about the transport of this peer.
-priv fn local_transport(c: Connection, credentials: Option<ice.Credentials>, setup: sdp.ConnectionRole) -> jsep.LocalTransport {
+priv fn local_transport(c: Connection, credentials: Option<ice.Credentials>, setup: sdp.ConnectionRole, cryptex: bool) -> jsep.LocalTransport {
     // An application that restarted ICE in an open offer still means that session.
     let running = c.ice.next_local.clone() ?? c.ice.local.clone()
     jsep.LocalTransport {
         credentials: credentials.clone() ?? move running, candidates: c.ice.candidates.clone(), is_gathered: c.ice.gathering == .Complete,
-        fingerprint: c.fingerprint.clone(), setup, repeats_fingerprint: c.config.repeats_fingerprint, max_message_size: c.config.sctp.max_receive,
+        fingerprint: c.fingerprint.clone(), setup, repeats_fingerprint: c.config.repeats_fingerprint, max_message_size: c.config.sctp.max_receive, cryptex,
     }
 }
 
 /// add_media_section describes a transceiver.
-priv fn add_media_section(c: Connection, local: jsep.LocalTransport, index: u64, mid: str, role: media_pipeline.Role, mut draft: Draft) fails { rtcerr.Error } {
+priv fn add_media_section(
+    c: Connection, local: jsep.LocalTransport, index: u64, mid: str, role: media_pipeline.Role, use_rtcp_mux: bool, mut draft: Draft,
+) fails { rtcerr.Error } {
     // The name of a new section is only proposed.
     let t: view media_pipeline.Transceiver = c.pipeline.transceivers()[index]
     let media = sdp.Media.new_jsep(t.kind().as_str())
     local.write_section(mut media)
-    media.add_property(sdp.ATTR_RTCP_MUX)
+    if use_rtcp_mux { media.add_property(sdp.ATTR_RTCP_MUX) }
     media.add_property(sdp.ATTR_RTCP_RSIZE)
+    local.write_media_cryptex(mut media)
 
     // The pipeline knows the codecs and the streams.
     if t.mid().is_none() { media.add_value(sdp.ATTR_MID, mid) }
@@ -228,6 +248,4 @@ priv fn next_mid(c: Connection) -> u64 {
 priv fn wants_data(c: Connection) -> bool { c.config.always_negotiates_data || !c.data.channels.is_empty() }
 
 /// allows_mixed reports whether a description lets one stream use both forms of header extensions.
-priv fn allows_mixed(session: sdp.Session) -> bool {
-    session.attribute(sdp.ATTR_EXTMAP_ALLOW_MIXED).is_some() || session.media.any({ media => media.attribute(sdp.ATTR_EXTMAP_ALLOW_MIXED).is_some() })
-}
+priv fn allows_mixed(session: sdp.Session) -> bool { jsep.allows_mixed_extmap(session) }

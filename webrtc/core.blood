@@ -7,6 +7,23 @@ priv const MAX_UNREAD: u64 = 4096
 /// NEVER is the time of a timer that is off.
 priv const NEVER: u64 = std.u64.MAX
 
+/// DetachedInbound is an event routed directly to a DetachedDataChannel.
+@derive(Eq, Show)
+priv enum DetachedInbound {
+    /// Message delivers one text or binary message payload.
+    Message { is_text: bool, data: Vec<u8> }
+    /// Closed signals that the channel or connection has ended.
+    Closed
+}
+
+/// DetachedRoute maps one data channel number to its detached receiver sink.
+priv linear struct DetachedRoute {
+    /// channel is the connection-local channel number.
+    priv channel: u64
+    /// tx delivers inbound messages and close notifications.
+    priv tx: std.sync.Sink<DetachedInbound>
+}
+
 /// Core joins the state machine of a connection with its ICE agent.
 priv linear struct Core {
     /// connection is the state machine.
@@ -29,6 +46,14 @@ priv linear struct Core {
     priv is_closing: bool
     /// is_over reports that nothing more happens.
     priv is_over: bool
+    /// is_gathered reports that the gathering latch has been released.
+    priv is_gathered: bool
+    /// needs_ice_restart reports that ICE configuration changed after starting and awaits an ICE restart.
+    priv needs_ice_restart: bool
+    /// detach_data_channels records whether the Api requested detached data channel mode.
+    priv detach_data_channels: bool
+    /// detached holds active detached channel routes.
+    priv detached: Vec<DetachedRoute>
     /// wakes_at is the time until which the task sleeps.
     priv wakes_at: u64
     /// events holds what the application has not read.
@@ -37,35 +62,71 @@ priv linear struct Core {
     priv reports: std.sync.Sink<webrtc_peer.Event>
     /// room gets an item when the application has read enough events, or when the task has to look at its timer.
     priv room: std.sync.Shared<std.sync.Channel<()>>
+    /// gathered opens once initial ICE gathering completes or the connection ends.
+    priv gathered: std.sync.Shared<std.sync.Latch>
     /// ended opens when nothing more happens.
     priv ended: std.sync.Shared<std.sync.Latch>
 }
 
 /// new_core joins a state machine that has not negotiated with the configuration of its ICE agent.
-priv fn new_core(move connection: webrtc_peer.Connection, move configuration: Configuration, move agent: ice_net.Config, unresolved: [str]) -> Core {
+priv fn new_core(
+    move connection: webrtc_peer.Connection, move configuration: Configuration, move agent: ice_net.Config, unresolved: [str], detach_data_channels: bool,
+) -> Core {
     let events: std.sync.Channel<webrtc_peer.Event> = std.sync.Channel.unbounded()
     let reports = events.sink()
     Core {
         connection: move connection, configuration: move configuration, agent: move agent, unresolved: unresolved.to_vec(), network: Vec.new_linear(),
-        handles: 1, has_task: false, has_agent: false, is_closing: false, is_over: false, wakes_at: NEVER, events: std.sync.Shared.new(move events),
-        reports: move reports, room: std.sync.Shared.new(std.sync.Channel.new(1)), ended: std.sync.Shared.new(std.sync.Latch.new(1)),
+        handles: 1, has_task: false, has_agent: false, is_closing: false, is_over: false, is_gathered: false, needs_ice_restart: false,
+        detach_data_channels, detached: Vec.new_linear(), wakes_at: NEVER, events: std.sync.Shared.new(move events),
+        reports: move reports, room: std.sync.Shared.new(std.sync.Channel.new(1)), gathered: std.sync.Shared.new(std.sync.Latch.new(1)),
+        ended: std.sync.Shared.new(std.sync.Latch.new(1)),
     }
 }
 
 /// free_core releases what a connection owns.
 priv fn free_core(move c: Core) needs { blood_crypto.Native } {
     // The agent ends by itself once nobody holds its handle.
-    let Core { connection, network, events, reports, room, ended, .. } = move c
+    let Core { connection, network, detached, events, reports, room, gathered, ended, .. } = move c
     network.drain_with { move endpoint => endpoint.close() }
+    detached.drain_with { move route => close_detached_route(move route) }
     connection.free()
+
+    // Release every shared queue and latch.
     reports.release()
     release_queue(move events)
     release_queue(move room)
+    gathered.release()
     ended.release()
 }
 
 /// release_queue gives up one use of a queue.
 priv fn release_queue<T: std.Portable>(move queue: std.sync.Shared<std.sync.Channel<T>>) { queue.release_with { move last => last.release() } }
+
+/// detached_index returns the index of a detached channel route.
+priv fn detached_index(c: Core, channel: u64) -> Option<u64> {
+    c.detached.find_index { route => route.channel == channel }
+}
+
+/// close_detached_route signals Closed on a detached route and releases its sink.
+priv fn close_detached_route(move route: DetachedRoute) {
+    let DetachedRoute { channel: _, tx } = move route
+    let _ = tx.try_send(.Closed)
+    tx.close()
+    tx.release()
+}
+
+/// close_all_detached closes and drops every active detached route.
+priv fn close_all_detached(mut c: Core) {
+    let routes = std.mem.replace(mut c.detached, Vec.new_linear())
+    routes.drain_with { move route => close_detached_route(move route) }
+}
+
+/// mark_gathered opens the gathering completion latch once.
+priv fn mark_gathered(mut c: Core) {
+    if c.is_gathered { return }
+    c.is_gathered = true
+    c.gathered.with { latch => latch.count_down() }
+}
 
 /// carry_out does what the state machine asks for, tells the application, and wakes the task if a timer comes earlier than it knows.
 priv fn carry_out(mut c: Core, now: u64) needs { blood_crypto.Native } {
@@ -117,6 +178,24 @@ priv fn pass_effect(mut c: Core, move effect: webrtc_peer.Effect) fails { ice_ne
 /// publish passes the events to the application in their order. Only media may get lost, and messages once the application closes.
 priv fn publish(mut c: Core) {
     for event in move c.connection.take_events() {
+        // Release the gathering waiter as soon as gathering completes.
+        if event is .IceGatheringStateChanged { state: .Complete } { mark_gathered(mut c) }
+
+        // Route messages for detached channels straight to their stream queue.
+        if event is .DataChannelMessage { channel, .. } {
+            if detached_index(c, channel) is .Some(at) {
+                if move event is .DataChannelMessage { is_text, data, .. } {
+                    let _ = c.detached[at].tx.try_send(.Message { is_text, data: move data })
+                }
+                continue
+            }
+        }
+        if event is .DataChannelClosed { channel } {
+            if detached_index(c, channel) is .Some(at) {
+                if (try c.detached.swap_remove(at)) is .Ok(route) { close_detached_route(move route) }
+            }
+        }
+
         // A closing connection reads on, so the remote peer no longer has to wait.
         let is_media = event is .Media { .. } || event is .Control(_)
         let can_drop = is_media || (c.is_closing && event is .DataChannelMessage { .. })
@@ -127,8 +206,12 @@ priv fn publish(mut c: Core) {
 
 /// end lets everybody go who waits for the connection.
 priv fn end(mut c: Core) {
+    // Stop reporting once and wake all waiters.
     if c.is_over { return }
     c.is_over = true
+    c.needs_ice_restart = false
+    mark_gathered(mut c)
+    close_all_detached(mut c)
     c.reports.close()
     c.ended.with { latch => latch.count_down() }
 }

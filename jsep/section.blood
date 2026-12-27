@@ -43,8 +43,34 @@ pub fn transport_section(session: sdp.Session) -> Option<u64> {
     if session.media.is_empty() { .None } else { .Some(0) }
 }
 
+/// allows_mixed_extmap reports whether a session allows one-byte and two-byte RTP header extensions together.
+pub fn allows_mixed_extmap(session: sdp.Session) -> bool { session.allows_mixed_extmap() }
+
+/// offers_cryptex reports whether a session advertises RFC 9335 encrypted header extensions.
+pub fn offers_cryptex(session: sdp.Session) -> bool { session.has_cryptex() }
+
+/// section_offers_cryptex reports whether a media section advertises RFC 9335 encrypted header extensions.
+pub fn section_offers_cryptex(media: sdp.Media) -> bool { media.has_cryptex() }
+
+/// negotiate_cryptex resolves whether cryptex is enabled for an exchange under the given policy.
+pub fn negotiate_cryptex(policy: RtpHeaderEncryptionPolicy, remote_offers: bool) -> bool fails { rtcerr.Error } {
+    match policy {
+        .Disabled => false,
+        .Negotiate => remote_offers,
+        .Require => {
+            if !remote_offers { fail .NotSupported("the remote description does not support cryptex header encryption") }
+            true
+        }
+    }
+}
+
 /// check_sections fails unless there are at most MAX_SECTIONS, each has a name of its own, and all media shares its port with RTCP.
 pub fn check_sections(session: sdp.Session) fails { rtcerr.Error } {
+    check_sections_with_policy(session, true)?
+}
+
+/// check_sections_with_policy validates section count, unique mids, and rtcp-mux when required.
+pub fn check_sections_with_policy(session: sdp.Session, require_rtcp_mux: bool) fails { rtcerr.Error } {
     // A large description must not cost more than this check.
     if session.media.len() > MAX_SECTIONS { fail .Operation("the description has more than $MAX_SECTIONS media sections") }
     let seen: Set<str> = Set.new()
@@ -53,7 +79,7 @@ pub fn check_sections(session: sdp.Session) fails { rtcerr.Error } {
         if mid.is_empty() { fail .InvalidAccess("a media section has no mid") }
         if !seen.insert(mid.clone()) { fail .InvalidAccess("two media sections have the mid $mid") }
         if media.kind == KIND_DATA || media.is_rejected() { continue }
-        if media.attribute(sdp.ATTR_RTCP_MUX).is_none() { fail .InvalidAccess("section $mid has no rtcp-mux") }
+        if require_rtcp_mux && media.attribute(sdp.ATTR_RTCP_MUX).is_none() { fail .InvalidAccess("section $mid has no rtcp-mux") }
     }
 }
 

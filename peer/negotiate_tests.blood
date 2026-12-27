@@ -272,3 +272,60 @@ test "an open offer holds a limited number of candidates and transceivers" {
         }?
     }
 }
+
+test "cryptex policy, answer options, rtcp-mux negotiate, and pre-offer gathering work" {
+    provide { blood_crypto.Native } {
+        // Negotiate and Require enable RFC 9335 cryptex when both peers support it.
+        with_sides<rtcerr.Error>(
+            Config { rtp_header_encryption_policy: .Negotiate },
+            Config { rtp_header_encryption_policy: .Require },
+        ) { mut a, mut b, mut now =>
+            let _ = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            assert offer.sdp.contains("a=cryptex\r\n")
+            a.c.set_local_description(offer, now)?
+            b.c.set_remote_description(offer, now)?
+            let answer = b.c.create_answer_with_options(AnswerOptions {}, random(mut b, ice.RANDOM_BYTES))?
+            assert answer.sdp.contains("a=cryptex\r\n")
+            b.c.set_local_description(answer, now)?
+            a.c.set_remote_description(answer, now)?
+            assert a.c.cryptex_negotiated() && b.c.cryptex_negotiated()
+        }?
+
+        // Require rejects an offer without cryptex.
+        with_sides<rtcerr.Error>(Config {}, Config { rtp_header_encryption_policy: .Require }) { mut a, mut b, mut now =>
+            let _ = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            assert !offer.sdp.contains("a=cryptex\r\n")
+            assert (try b.c.set_remote_description(offer, now)).is_err()
+        }?
+
+        // require_rtcp_mux: false accepts an offer without a=rtcp-mux and omits it in the answer.
+        with_sides<rtcerr.Error>(Config {}, Config { require_rtcp_mux: false }) { mut a, mut b, mut now =>
+            let _ = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            let no_mux = jsep.SessionDescription { kind: .Offer, sdp: offer.sdp.replace("a=rtcp-mux\r\n", "") }
+            b.c.set_remote_description(no_mux, now)?
+            let answer = b.c.create_answer_with_options(AnswerOptions { voice_activity_detection: false }, random(mut b, ice.RANDOM_BYTES))?
+            assert !answer.sdp.contains("a=rtcp-mux\r\n") && !b.c.cryptex_negotiated()
+        }?
+
+        // Pre-offer start_gathering emits Gather once and transitions to Gathering.
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut _b, mut now =>
+            a.c.start_gathering()
+            assert a.c.ice_transport().gathering_state() == .Gathering && a.c.take_effects() == [.Gather]
+            a.c.start_gathering()
+            assert a.c.take_effects().is_empty()
+
+            // DataChannel getters mirror options and state.
+            let ch = a.c.create_data_channel(datachannel.Options { label: "ctrl", protocol: "proto-v1" }, .None, now)?
+            a.c.set_low_threshold(ch, 512)?
+            let .Some(info) = a.c.data_channel(ch) else {
+                assert false
+                return
+            }
+            assert info.label() == "ctrl" && info.protocol() == "proto-v1"
+            assert info.ready_state() == .Connecting && info.buffered_amount_low_threshold() == 512
+        }?
+    }
+}

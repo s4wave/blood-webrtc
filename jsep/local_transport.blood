@@ -7,6 +7,17 @@ pub const ATTR_SCTP_PORT: str = "sctp-port"
 /// ATTR_MAX_MESSAGE_SIZE names the largest message that a peer accepts.
 pub const ATTR_MAX_MESSAGE_SIZE: str = "max-message-size"
 
+/// RtpHeaderEncryptionPolicy controls RFC 9335 cryptex negotiation for RTP header extensions.
+@derive(Copy, Eq, Show)
+pub enum RtpHeaderEncryptionPolicy {
+    /// Disabled omits cryptex from offers and answers.
+    Disabled
+    /// Negotiate offers cryptex and enables it when the remote peer supports it.
+    Negotiate
+    /// Require fails negotiation when the remote peer does not support cryptex.
+    Require
+}
+
 /// LocalTransport holds the parameters of ICE, DTLS and SCTP.
 @derive(Eq)
 pub struct LocalTransport {
@@ -24,6 +35,8 @@ pub struct LocalTransport {
     pub repeats_fingerprint: bool
     /// max_message_size is the largest message that this peer accepts.
     pub max_message_size: u64
+    /// cryptex enables RFC 9335 a=cryptex attributes on RTP media sections.
+    pub cryptex: bool = false
 }
 
 /// write_section appends the transport attributes to a section that is not rejected.
@@ -31,6 +44,11 @@ pub fn LocalTransport.write_section(t: LocalTransport, mut media: sdp.Media) {
     media.add_value(sdp.ATTR_SETUP, t.setup.as_str())
     media.add_ice_credentials(t.credentials.ufrag, t.credentials.password)
     if t.repeats_fingerprint { media.add_value(sdp.ATTR_FINGERPRINT, t.fingerprint.to_value()) }
+}
+
+/// write_media_cryptex appends a=cryptex to an RTP media section when cryptex is enabled.
+pub fn LocalTransport.write_media_cryptex(t: LocalTransport, mut media: sdp.Media) {
+    if t.cryptex && media.kind != KIND_DATA && !media.is_rejected() { media.add_property(sdp.ATTR_CRYPTEX) }
 }
 
 /// new_data_section returns the section for data channels.

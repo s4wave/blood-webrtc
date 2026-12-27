@@ -51,12 +51,13 @@ pub fn tcp_addresses(api: std.sync.Mutex<Api>) -> Vec<std.sys.SocketAddr> {
 
 /// new_peer_connection returns a connection that has not negotiated. It waits for the addresses of the ICE servers.
 pub fn new_peer_connection(api: std.sync.Mutex<Api>, configuration: Configuration) -> PeerConnection
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     // Other tasks can use the Api while this one waits.
     check_configuration(configuration)?
     let servers = resolve_servers(configuration.ice_servers)?
     let kept = configuration.clone()
     if kept.certificates.is_empty() { kept.certificates.push(generate_certificate()?) }
+    for cert in kept.certificates { let _ = cert.fingerprint()? }
     let (settings, media, number) = api.with { mut a =>
         a.made += 1
         (a.settings.clone(), a.media.renewed(), a.made)
@@ -71,10 +72,19 @@ pub fn new_peer_connection(api: std.sync.Mutex<Api>, configuration: Configuratio
     let start = webrtc_peer.Start { now: std.sys.Clock.now(), unix: std.num.max(std.time.wall_ns(), 0).to_u64() }
     let connection = webrtc_peer.Connection.new(connection_config(settings, kept, number), move media, identity, seed, start)?
 
-    // Nothing can fail from here on.
-    let agent = agent_config(settings, kept.ice_transport_policy, servers, own)
-    let core = new_core(move connection, move kept, move agent, servers.unresolved)
-    api.with { mut a => new_handle(move core, number, settings.close_timeout, a.ports, a.jobs) }
+    // Start pre-offer candidate gathering when a candidate pool is requested.
+    let pool_size = kept.ice_candidate_pool_size
+    let agent = agent_config(settings, kept, servers, own)
+    let core = new_core(move connection, move kept, move agent, servers.unresolved, settings.detach_data_channels)
+    let pc = api.with { mut a => new_handle(move core, number, settings.close_timeout, a.ports, a.jobs) }
+    if pool_size > 0 {
+        let started = try start_pool_gathering(pc)
+        if started is .Err(e) {
+            pc.free()
+            fail e
+        }
+    }
+    pc
 }
 
 /// random_bytes returns bytes of the secure random source.

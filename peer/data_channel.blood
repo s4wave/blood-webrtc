@@ -48,6 +48,18 @@ pub fn DataChannel.is_remote(c: DataChannel) -> bool { c.is_remote }
 /// state returns the progress of the channel.
 pub fn DataChannel.state(c: DataChannel) -> DataChannelState { c.state }
 
+/// ready_state returns the progress of the channel using the WebRTC specification name.
+pub fn DataChannel.ready_state(c: DataChannel) -> DataChannelState { c.state }
+
+/// label returns the application label of the channel.
+pub fn DataChannel.label(c: DataChannel) -> str { c.options.label.clone() }
+
+/// protocol returns the sub-protocol name of the channel.
+pub fn DataChannel.protocol(c: DataChannel) -> str { c.options.protocol.clone() }
+
+/// buffered_amount_low_threshold returns the queue threshold in bytes for BufferedAmountLow.
+pub fn DataChannel.buffered_amount_low_threshold(c: DataChannel) -> u64 { c.low_threshold }
+
 /// from_channels translates an error of the data channel layer.
 priv fn from_channels(e: datachannel.Error) -> rtcerr.Error {
     match e {

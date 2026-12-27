@@ -1,6 +1,20 @@
 /// The types in this file are snapshots of the transports below a connection. There is one of each, because all media shares them.
 namespace blood_webrtc
 
+/// GatheringComplete waits for initial ICE candidate gathering to finish without draining recv events.
+pub linear struct GatheringComplete {
+    /// gathered opens when ICE gathering reaches Complete or the connection ends.
+    priv gathered: std.sync.Shared<std.sync.Latch>
+}
+
+/// wait blocks until initial ICE gathering finishes or timeout nanoseconds elapse.
+pub fn GatheringComplete.wait(move promise: GatheringComplete, timeout: u64) -> bool {
+    let GatheringComplete { gathered } = move promise
+    let done = gathered.with { latch => latch.wait_timeout(std.time.nanos(timeout)) }
+    gathered.release()
+    done
+}
+
 /// IceGatherer is the search for local candidates.
 @derive(Eq, Show)
 pub struct IceGatherer {

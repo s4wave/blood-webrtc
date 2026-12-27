@@ -99,3 +99,27 @@ test "malformed extension maps are rejected" {
         assert parsed.is_err()
     }
 }
+
+test "cryptex and rtcp-mux helpers inspect session and media attributes" {
+    let plain = Session.new_jsep(1, 1)
+    let media = Media.new_jsep("audio")
+    plain.media.push(media)
+    assert !plain.has_cryptex() && !plain.allows_mixed_extmap() && !plain.media[0].has_rtcp_mux()
+
+    // Session-level attributes cover the whole session.
+    let session_cryptex = plain.clone()
+    session_cryptex.add_property(ATTR_CRYPTEX)
+    session_cryptex.add_property(ATTR_EXTMAP_ALLOW_MIXED)
+    assert session_cryptex.has_cryptex() && session_cryptex.allows_mixed_extmap()
+
+    // Media-level a=cryptex, encrypt URI, and a=rtcp-mux are recognized.
+    let media_cryptex = plain.clone()
+    media_cryptex.media[0].add_property(ATTR_CRYPTEX)
+    media_cryptex.media[0].add_property(ATTR_RTCP_MUX)
+    media_cryptex.media[0].add_property(ATTR_EXTMAP_ALLOW_MIXED)
+    assert media_cryptex.has_cryptex() && media_cryptex.media[0].has_rtcp_mux() && media_cryptex.allows_mixed_extmap()
+
+    let uri_cryptex = plain.clone()
+    uri_cryptex.media[0].add_ext_map(ExtMap { id: 1, uri: URI_CRYPTEX })
+    assert uri_cryptex.has_cryptex() && uri_cryptex.media[0].has_cryptex()
+}

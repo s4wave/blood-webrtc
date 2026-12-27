@@ -73,6 +73,15 @@ pub fn PeerConnection.write_sample(pc: PeerConnection, mut source: media_pipelin
     pc.write_packets(packets)?
 }
 
+/// write_padding sends padding-only packets of a sample track over this connection.
+pub fn PeerConnection.write_padding(pc: PeerConnection, mut source: media_pipeline.track.StaticSample, count: u64)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    let packets = media_pipeline.track.PacketBuffer.new()
+    let padded: Option<()> = try source.write_padding(count, mut packets, 0)
+    if padded.is_none() { fail .Operation("the padding could not be written") }
+    pc.write_packets(packets)?
+}
+
 /// write_rtp sends a packet of a track over this connection.
 pub fn PeerConnection.write_rtp(pc: PeerConnection, source: media_pipeline.track.StaticRtp, packet: rtp.Packet)
     needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {

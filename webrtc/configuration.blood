@@ -18,7 +18,7 @@ pub enum IceTransportPolicy {
 pub enum RtcpMuxPolicy {
     /// Require refuses a remote peer that wants two ports.
     Require
-    /// Negotiate would open a second port if the remote peer wants one. This implementation does not support it.
+    /// Negotiate allows a remote peer to omit a=rtcp-mux during negotiation.
     Negotiate
 }
 
@@ -53,8 +53,14 @@ pub struct Configuration {
     pub bundle_policy: webrtc_peer.BundlePolicy = webrtc_peer.BundlePolicy.Balanced
     /// rtcp_mux_policy says whether RTP and RTCP share a port.
     pub rtcp_mux_policy: RtcpMuxPolicy = RtcpMuxPolicy.Require
-    /// certificates holds the certificate of this peer. Without one the connection generates its own.
+    /// peer_identity names the expected identity provider subject when configured.
+    pub peer_identity: str = ""
+    /// certificates holds the certificates of this peer. Without one the connection generates its own.
     pub certificates: Vec<Certificate> = []
+    /// ice_candidate_pool_size triggers pre-offer candidate gathering when greater than zero.
+    pub ice_candidate_pool_size: u8 = 0
+    /// rtp_header_encryption_policy configures RFC 9335 cryptex negotiation.
+    pub rtp_header_encryption_policy: jsep.RtpHeaderEncryptionPolicy = jsep.RtpHeaderEncryptionPolicy.Disabled
     /// always_negotiates_data offers data channels before the application makes one.
     pub always_negotiates_data: bool = false
 }
@@ -68,10 +74,162 @@ pub fn generate_certificate() -> Certificate needs { blood_crypto.Native } fails
     }
 }
 
+/// from_pem constructs a certificate from PEM bytes after validating that its fingerprint can be computed.
+pub fn Certificate.from_pem(certificate_pem: [u8], key_pem: [u8]) -> Certificate needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let parsed = try dtls.Fingerprint.of_certificate(certificate_pem)
+    if parsed.is_err() { fail .InvalidAccess("the certificate is not usable") }
+    Certificate { certificate_pem: certificate_pem.to_vec(), key_pem: key_pem.to_vec() }
+}
+
+/// pem returns a copy of the certificate PEM bytes.
+pub fn Certificate.pem(cert: Certificate) -> Vec<u8> { cert.certificate_pem.clone() }
+
+/// equals reports whether two certificates contain identical PEM bytes and keys.
+pub fn Certificate.equals(cert: Certificate, other: Certificate) -> bool {
+    cert.certificate_pem == other.certificate_pem && cert.key_pem == other.key_pem
+}
+
+/// fingerprint returns the SHA-256 fingerprint of this certificate.
+pub fn Certificate.fingerprint(cert: Certificate) -> dtls.Fingerprint needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let parsed = try dtls.Fingerprint.of_certificate(cert.certificate_pem)
+    let .Ok(fp) = move parsed else { fail .InvalidAccess("the certificate is not usable") }
+    fp
+}
+
+/// fingerprints returns all SDP fingerprints for this certificate.
+pub fn Certificate.fingerprints(cert: Certificate) -> Vec<dtls.Fingerprint> needs { blood_crypto.Native } fails { rtcerr.Error } {
+    [cert.fingerprint()?]
+}
+
+/// expires parses the X.509 notAfter field and returns the expiration time in Unix nanoseconds.
+pub fn Certificate.expires(cert: Certificate) -> Option<u64> {
+    let der = decode_certificate_pem(cert.certificate_pem) ?? return .None
+    parse_not_after_ns(der)
+}
+
+/// decode_certificate_pem extracts and decodes the first PEM certificate block into DER bytes.
+priv fn decode_certificate_pem(pem: [u8]) -> Option<Vec<u8>> {
+    // Locate the first PEM CERTIFICATE block.
+    let text = std.text.from_utf8_lossy(pem)
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let end = "-----END CERTIFICATE-----"
+    let start = (try text.find(begin)).ok()? + begin.len()
+    let stop = (try text[start..].find(end)).ok()? + start
+
+    // Strip ASCII whitespace and decode standard base64.
+    let body = std.bytes.Bytes.new()
+    for i in start..stop {
+        let b = text.byte(i)
+        if b != '\r' && b != '\n' && b != ' ' && b != '\t' { body.push_byte(b) }
+    }
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(body.view_of(), .Standard)
+    decoded
+}
+
+/// der_read parses one DER TLV header and returns tag, content bounds, and next offset.
+priv fn der_read(data: [u8], pos: u64) -> Option<(u8, u64, u64, u64)> {
+    // Require room for tag and first length byte.
+    if pos + 2 > data.len() { return .None }
+    let tag = data[pos]
+    let first = data[pos + 1]
+    let i = pos + 2
+    let size: u64 = 0
+
+    // Decode short-form or definite long-form length.
+    if first < 0x80 {
+        size = first.to_u64()
+    } else {
+        let count = (first & 0x7f).to_u64()
+        if count == 0 || count > 4 || i + count > data.len() { return .None }
+        for _ in 0..count {
+            size = (size << 8) | data[i].to_u64()
+            i += 1
+        }
+    }
+    if i + size > data.len() { return .None }
+    .Some((tag, i, i + size, i + size))
+}
+
+/// parse_not_after_ns walks an X.509 DER certificate and returns validity.notAfter in Unix nanoseconds.
+priv fn parse_not_after_ns(der: [u8]) -> Option<u64> {
+    // Enter Certificate -> tbsCertificate.
+    let (cert_tag, cert_start, _, _) = der_read(der, 0)?
+    if cert_tag != 0x30 { return .None }
+    let (tbs_tag, tbs_start, tbs_end, _) = der_read(der, cert_start)?
+    if tbs_tag != 0x30 { return .None }
+
+    // Skip optional [0] version, serialNumber, signature, and issuer.
+    let pos = tbs_start
+    let (tag, _, _, next) = der_read(der, pos)?
+    if tag == 0xa0 { pos = next }
+    for _ in 0..3 {
+        let (_, _, _, after) = der_read(der, pos)?
+        pos = after
+    }
+    if pos >= tbs_end { return .None }
+
+    // Enter validity SEQUENCE, skip notBefore, and parse notAfter.
+    let (val_tag, val_start, val_end, _) = der_read(der, pos)?
+    if val_tag != 0x30 { return .None }
+    let (_, _, _, after_before) = der_read(der, val_start)?
+    if after_before >= val_end { return .None }
+    let (time_tag, time_start, time_end, _) = der_read(der, after_before)?
+    parse_asn1_time_ns(time_tag, der[time_start..time_end])
+}
+
+/// parse_asn1_time_ns parses DER UTCTime or GeneralizedTime bytes into Unix nanoseconds.
+priv fn parse_asn1_time_ns(tag: u8, bytes: [u8]) -> Option<u64> {
+    // Select year width from the ASN.1 time tag.
+    let year: u64 = 0
+    let off: u64 = 0
+    if tag == 0x17 && bytes.len() == 13 && bytes[12] == 'Z' {
+        let yy = parse_digits(bytes, 0, 2)?
+        year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        off = 2
+    } else if tag == 0x18 && bytes.len() == 15 && bytes[14] == 'Z' {
+        year = parse_digits(bytes, 0, 4)?
+        off = 4
+    } else {
+        return .None
+    }
+
+    // Parse month, day, hour, minute, and second fields.
+    let month = parse_digits(bytes, off, 2)?
+    let day = parse_digits(bytes, off + 2, 2)?
+    let hour = parse_digits(bytes, off + 4, 2)?
+    let minute = parse_digits(bytes, off + 6, 2)?
+    let second = parse_digits(bytes, off + 8, 2)?
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 || year < 1970 { return .None }
+
+    // Convert civil date to Unix days using Howard Hinnant's algorithm.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+
+    // Reject dates before the Unix epoch and scale seconds to nanoseconds.
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    if era * 146097 + doe < 719468 { return .None }
+    let days = era * 146097 + doe - 719468
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second
+    .Some(secs * 1_000_000_000)
+}
+
+/// parse_digits reads an ASCII decimal integer of exact length from bytes.
+priv fn parse_digits(bytes: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > bytes.len() { return .None }
+    let out: u64 = 0
+    for i in start..start + len {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
 /// check_configuration refuses what this implementation cannot do.
 priv fn check_configuration(c: Configuration) fails { rtcerr.Error } {
-    if c.rtcp_mux_policy == .Negotiate { fail .NotSupported("RTP and RTCP always share a port") }
-    if c.certificates.len() > 1 { fail .NotSupported("a connection has one certificate") }
     for server in c.ice_servers { for url in server.urls { let _ = read_server_url(server, url)? } }
 }
 
@@ -80,5 +238,6 @@ priv fn check_change(old: Configuration, new: Configuration) fails { rtcerr.Erro
     check_configuration(new)?
     if !new.certificates.is_empty() && new.certificates != old.certificates { fail .InvalidModification("the certificate cannot change") }
     if new.bundle_policy != old.bundle_policy { fail .InvalidModification("the bundle policy cannot change") }
+    if new.rtcp_mux_policy != old.rtcp_mux_policy { fail .InvalidModification("the rtcp-mux policy cannot change") }
 }
 

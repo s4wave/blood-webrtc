@@ -250,25 +250,126 @@ test "a configuration names servers and refuses what cannot work" {
     let nobody = try read_server_url(IceServer { urls: [] }, "turn:host")
     assert if nobody is .Err(e) { e.name() == "InvalidAccessError" } else { false }
 
-    // The configuration itself.
-    let negotiate = try check_configuration(Configuration { rtcp_mux_policy: .Negotiate })
-    assert if negotiate is .Err(e) { e.name() == "NotSupportedError" } else { false }
+    // The configuration itself allows Negotiate and multiple certificates, and forbids changing bundle/rtcp-mux policies.
+    check_configuration(Configuration { rtcp_mux_policy: .Negotiate })?
     let bundled = try check_change(Configuration {}, Configuration { bundle_policy: .MaxBundle })
     assert if bundled is .Err(e) { e.name() == "InvalidModificationError" } else { false }
+    let muxed = try check_change(Configuration { rtcp_mux_policy: .Require }, Configuration { rtcp_mux_policy: .Negotiate })
+    assert if muxed is .Err(e) { e.name() == "InvalidModificationError" } else { false }
 }
 
-test "servers change until the first description" {
+test "certificates support pem round-trip, fingerprints, equality, and expiry" {
+    provide { blood_crypto.Native } {
+        let cert = generate_certificate()?
+        let same = Certificate.from_pem(cert.pem(), cert.key_pem)?
+        let other = generate_certificate()?
+        assert cert.equals(same) && !cert.equals(other)
+        assert cert.fingerprints()? == [cert.fingerprint()?]
+        assert cert.expires().is_some()
+        check_configuration(Configuration { certificates: [cert, other] })?
+    }
+}
+
+test "servers change while active and mark ice restart needed" {
     provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
         with_parties<rtcerr.Error> { mut a, mut b =>
             // An unknown name only leaves its server out.
             let servers = Configuration { ice_servers: [IceServer { urls: ["stun:127.0.0.1:9", "stun:name.invalid"] }] }
             a.pc.set_configuration(servers)?
             assert a.pc.unresolved_servers() == ["stun:name.invalid"] && a.pc.configuration().certificates.len() == 1
+            assert !a.pc.needs_ice_restart() && !a.pc.id().is_empty()
             let _ = a.pc.create_data_channel(datachannel.Options {}, .None)?
             exchange(a, b, webrtc_peer.OfferOptions {})?
-            assert (try a.pc.set_configuration(Configuration {})).is_err()
             a.pc.set_configuration(servers)?
+            assert !a.pc.needs_ice_restart()
+            a.pc.set_configuration(Configuration {})?
+            assert a.pc.needs_ice_restart() && a.pc.configuration().ice_servers.is_empty()
             assert until(mut a, mut b) { a, b => is_connected(a, b) }?
+            a.pc.set_local_description(a.pc.create_offer(webrtc_peer.OfferOptions { ice_restart: true })?)?
+            assert !a.pc.needs_ice_restart()
+        }?
+    }
+}
+
+test "candidate pool pre-gathers and detached data channels bypass recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        let left = open_api()?
+        defer close(move left)
+        let right = open_api()?
+        defer close(move right)
+        scope {
+            let serving_left = fork { serve(left) }
+            let serving_right = fork { serve(right) }
+            defer std.tasks.Task.join_ok(move serving_left)
+            defer std.tasks.Task.join_ok(move serving_right)
+            defer stop(left)
+            defer stop(right)
+
+            // Pool size > 0 triggers gathering before any description is set.
+            let a_pc = new_peer_connection(left, Configuration { ice_candidate_pool_size: 2 })?
+            let a = Party { pc: move a_pc, events: [] }
+            defer free_party(move a)
+            let b_pc = new_peer_connection(right, Configuration {})?
+            let b = Party { pc: move b_pc, events: [] }
+            defer free_party(move b)
+            assert a.pc.gathering_complete_wait(PATIENCE)
+            let promise = a.pc.gathering_complete_promise()
+            assert promise.wait(PATIENCE)
+            assert a.pc.ice_gatherer().state == .Complete
+
+            // Create and detach a data channel, then exchange descriptions and AnswerOptions.
+            let chat = a.pc.create_data_channel(datachannel.Options { label: "stream" }, .None)?
+            a.pc.set_buffered_amount_low_threshold(chat, 128)?
+            assert a.pc.data_channels().len() == 1
+            assert a.pc.data_channel_label(chat) == .Some("stream")
+            assert a.pc.data_channel_ready_state(chat) == .Some(.Connecting)
+            assert a.pc.buffered_amount_low_threshold(chat) == 128
+            let detached = a.pc.detach_data_channel(chat)?
+            defer detached.free()
+            match move try a.pc.detach_data_channel(chat) {
+                .Ok(extra) => {
+                    extra.free()
+                    assert false
+                }
+                .Err(_) => {}
+            }
+
+            let offer = a.pc.create_offer(webrtc_peer.OfferOptions {})?
+            b.pc.set_remote_description(offer)?
+            let answer = b.pc.create_answer_with_options(webrtc_peer.AnswerOptions {})?
+            a.pc.set_local_description(offer)?
+            b.pc.set_local_description(answer)?
+            a.pc.set_remote_description(answer)?
+            assert until(mut a, mut b) { a, b => is_connected(a, b) && b.events.contains(.DataChannelAnnounced { channel: 0 }) }?
+            assert detached.label() == .Some("stream") && detached.ready_state() == .Some(.Open) && detached.id().is_some()
+
+            // Messages arrive on the detached channel and are not duplicated in a.pc.recv().
+            assert detached.write_text("ping")? == 4
+            b.pc.send_text(0, "pong")?
+            assert until(mut a, mut b) { _, b => messages(b, 0) == 1 }?
+            let (is_text, payload) = detached.read_message(PATIENCE)?
+            assert is_text && payload == std.bytes.of_str("pong")
+            assert messages(a, chat) == 0
+
+            // Binary write and close work through the detached handle.
+            assert detached.write([1u8, 2u8, 3u8])? == 3
+            assert until(mut a, mut b) { _, b => messages(b, 0) == 2 }?
+            detached.close()?
+            assert (try detached.read(PATIENCE)) == .Err(.Closed)
+        }
+    }
+}
+
+test "write_padding sends padding packets over a bound sample track" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<media_pipeline.track.Error> { mut a, mut b =>
+            let sender = a.pc.add_track(camera())?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
+            assert until(mut a, mut b) { a, b => is_connected(a, b) }?
+            let source = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 100, timestamp: 1 })?
+            a.pc.bind_track(sender, 0, mut source)?
+            a.pc.write_padding(mut source, 3)?
+            assert a.pc.unbind_track(sender, 0, mut source)
         }?
     }
 }

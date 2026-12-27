@@ -22,6 +22,8 @@ priv struct Exchange {
     priv transceivers: Vec<Option<u64>> = []
     /// is_needed reports that the application has been asked for another exchange.
     priv is_needed: bool = false
+    /// cryptex_negotiated reports whether RFC 9335 encrypted header extensions were negotiated.
+    priv cryptex_negotiated: bool = false
 }
 
 /// Connection is the state machine of one peer.
@@ -111,6 +113,19 @@ pub fn Connection.sctp_state(c: Connection) -> SctpState { c.data.state }
 
 /// max_message_size returns the largest message that the remote peer takes, as far as it is known.
 pub fn Connection.max_message_size(c: Connection) -> u64 { c.data.limits.max_send }
+
+/// cryptex_negotiated reports whether RFC 9335 header extension encryption was negotiated.
+pub fn Connection.cryptex_negotiated(c: Connection) -> bool { c.exchange.cryptex_negotiated }
+
+/// has_pending_ice_restart reports whether the open local offer proposes new ICE credentials.
+pub fn Connection.has_pending_ice_restart(c: Connection) -> bool { c.ice.next_local.is_some() }
+
+/// start_gathering begins gathering local candidates before the first description when none has started.
+pub fn Connection.start_gathering(mut c: Connection) {
+    if c.state == .Closed || c.ice.gathering != .New { return }
+    set_gathering(mut c, .Gathering)
+    c.effects.push(.Gather)
+}
 
 /// can_trickle reports whether the remote peer takes candidates after its description, or none before one.
 pub fn Connection.can_trickle(c: Connection) -> Option<bool> {

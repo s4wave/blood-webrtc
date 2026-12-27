@@ -82,6 +82,17 @@ test "a file that ends inside a header or frame fails" {
     }
 }
 
+test "a frame over the limit is refused before its bytes arrive" {
+    let r = Reader.new()
+    r.push(file_with([1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]))
+    assert (try r.next()).err() == .Some(.TooLong)
+
+    // A frame of exactly the limit is only incomplete.
+    let largest = Reader.new()
+    largest.push(file_with([0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]))
+    assert MAX_FRAME_SIZE == 0x4000000 && largest.next()?.is_none()
+}
+
 test "an absurd presentation time wraps" {
     let r = Reader.new()
     r.push(file_with([0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]))

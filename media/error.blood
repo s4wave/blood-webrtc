@@ -28,6 +28,6 @@ pub enum Error {
     AlreadyStarted
     /// UnknownTrack reports a packet of a stream that has no track, with the identifier of the stream.
     UnknownTrack { ssrc: u32 }
-    /// TooLong reports a value over the limit of its length field.
+    /// TooLong reports a value over the limit of its length field, or a frame over the limit of its reader.
     TooLong
 }

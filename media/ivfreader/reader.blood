@@ -4,6 +4,9 @@ namespace media.ivfreader
 /// FRAME_HEADER_SIZE is the size of the header in front of each frame.
 priv const FRAME_HEADER_SIZE: u64 = 12
 
+/// MAX_FRAME_SIZE bounds one frame, so a broken size cannot make a reader collect gigabytes. Real frames stay far below it.
+pub const MAX_FRAME_SIZE: u64 = 67_108_864
+
 /// Frame is one encoded video frame.
 @derive(Eq, Show)
 pub struct Frame {
@@ -56,12 +59,13 @@ pub fn Reader.file_header(mut r: Reader) -> Option<FileHeader> fails { media.Err
     r.header.clone()
 }
 
-/// next returns the next frame, or none until all of it arrives or when the file has no more.
+/// next returns the next frame, or none until all of it arrives or when the file has no more. It fails for a frame over MAX_FRAME_SIZE.
 pub fn Reader.next(mut r: Reader) -> Option<Frame> fails { media.Error } {
     // Wait for the headers and the whole frame, whose size leads its header.
     let .Some(header) = r.file_header()? else { return .None }
     if !r.input.has(FRAME_HEADER_SIZE)? { return .None }
     let size = std.bytes.load_u32_le(r.input.rest(), 0).to_u64()
+    if size > MAX_FRAME_SIZE { fail .TooLong }
     if !r.input.has(FRAME_HEADER_SIZE + size)? { return .None }
 
     // Scale the presentation time, which wraps for the absurd times of broken files.

@@ -56,6 +56,7 @@ priv fn listen(mut s: Side, other: Side) fails { Error } {
             .State(state) => s.states.push(state),
             .Selected { local, .. } => s.selected.push(local.transport),
             .Data(packet) => s.data.push(move packet),
+            .Woken => {}
         }
     }
 }

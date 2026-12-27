@@ -79,7 +79,7 @@ priv fn drive(ports: std.sync.Mutex<Ports>, id: u64, move session: Session, inbo
                 readers.push_linear(fork { read_private(handoff, inbox) })
             }
         }
-        step(mut session, .Gather, std.sys.Clock.now())
+        if !session.waits_to_gather { step(mut session, .Gather, std.sys.Clock.now()) }
 
         // One wait covers the mail and the earliest deadline of all state machines.
         loop {

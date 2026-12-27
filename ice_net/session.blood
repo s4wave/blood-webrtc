@@ -147,6 +147,8 @@ priv struct Session {
     priv deadline: u64
     /// is_over reports that the session has ended and ignores every input.
     priv is_over: bool
+    /// waits_to_gather reports that the user decides when Gather comes.
+    priv waits_to_gather: bool
     /// actions queues the work for the driver.
     priv actions: Vec<Action>
 }
@@ -155,7 +157,7 @@ priv struct Session {
 priv fn new_session(move config: Config, move sockets: Vec<LocalSocket>, credentials: ice.Credentials, seed: [u8]) -> Session
     needs { blood_crypto.Native } fails { ice.Error } requires seed.len() == seed_bytes(config) {
     // The agent and the gatherer always exist.
-    let Config { agent: timing, stun_servers, turn_servers, relay_only, mdns: uses_mdns, active_tcp: uses_active_tcp } = move config
+    let Config { agent: timing, stun_servers, turn_servers, relay_only, mdns: uses_mdns, active_tcp: uses_active_tcp, credentials: _, waits_to_gather } = move config
     let agent = ice.Agent.new(move timing, credentials.clone(), seed[0..SEED_BYTES].to_vec())?
     let gatherer = ice.Gatherer.new(seed[SEED_BYTES..2 * SEED_BYTES].to_vec())
 
@@ -172,7 +174,7 @@ priv fn new_session(move config: Config, move sockets: Vec<LocalSocket>, credent
         agent: move agent, gatherer: move gatherer, relays: move relays, resolver: mdns.Resolver.new(), is_hidden: relay_only,
         uses_mdns: uses_mdns && !relay_only, is_mdns_open: false, uses_active_tcp,
         sockets: if relay_only { [] } else { sockets }, stun_servers: move stun_servers, offers: [], learned: Set.new(),
-        is_gathering: false, deadline: std.u64.MAX, is_over: false, actions: [],
+        is_gathering: false, deadline: std.u64.MAX, is_over: false, waits_to_gather, actions: [],
     }
 }
 

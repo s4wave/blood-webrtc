@@ -1,0 +1,20 @@
+/// Events is the receiving half of an endpoint.
+namespace ice_net
+
+/// Events is a second handle, for a task that waits for the events while others use the endpoint.
+pub linear struct Events {
+    /// queue holds what the agent reports.
+    priv queue: std.sync.Shared<std.sync.Channel<Event>>
+}
+
+/// recv waits for the next event for a limited time in nanoseconds.
+pub fn Events.recv(e: Events, timeout: u64) -> Event fails { std.sync.RecvTimeoutError } {
+    let event = e.queue.with { queue => queue.recv_timeout(timeout) }
+    event?
+}
+
+/// release gives up the handle.
+pub fn Events.release(move e: Events) {
+    let Events { queue } = move e
+    release_events(move queue)
+}

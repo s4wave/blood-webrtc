@@ -118,6 +118,7 @@ priv fn report(agent: ice_net.Endpoint, move event: ice_net.Event) needs { std.s
         .State(state) => say("state $state"),
         .Selected { local, remote } => say("selected ${local.kind}/${local.transport} ${remote.kind}/${remote.transport}"),
         .Data(packet) => { if (try agent.send(move packet)).is_err() { say("closed") } }
+        .Woken => {}
     }
 }
 

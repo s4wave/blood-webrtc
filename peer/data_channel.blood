@@ -1,5 +1,5 @@
 /// DataChannel is one channel as the application sees it.
-namespace peer
+namespace webrtc_peer
 
 /// DataChannel carries messages in both directions. Its number in the connection never changes.
 @derive(Eq, Show)

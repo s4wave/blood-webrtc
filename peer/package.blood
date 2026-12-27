@@ -1,6 +1,6 @@
 /// peer joins every layer of a WebRTC connection into one state machine without sockets and timers.
 Package {
-    name: "peer"
+    name: "webrtc_peer"
     deps: [
         Dep { name: "datachannel" }
         Dep { name: "dtls", allow_ffi: true }

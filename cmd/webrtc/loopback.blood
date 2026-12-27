@@ -22,7 +22,7 @@ priv enum PeerTag {
 /// PairEvent carries an event from either loopback peer onto one shared channel.
 priv enum PairEvent {
     /// Event delivers a PeerConnection event tagged with its side.
-    Event { side: PeerTag, event: peer.Event }
+    Event { side: PeerTag, event: webrtc_peer.Event }
     /// Closed reports that one side's event queue closed.
     Closed { side: PeerTag }
 }
@@ -90,7 +90,7 @@ priv fn run_loopback_exchange(
     // Gather and apply the offer through the base64 JSON signal codec.
     let ch = (try a.create_data_channel(datachannel.Options { label: label.clone() }, .None)).ok()
         ?? fail blood_cli.ExitError { message: "cannot create data channel" }
-    let offer = (try a.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
+    let offer = (try a.create_offer(webrtc_peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
     if (try a.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply offer" } }
     let encoded_offer = encode_signal((try gather_local_description(a, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "offer gathering failed" })
     let decoded_offer = (try decode_signal(encoded_offer)).ok() ?? fail blood_cli.ExitError { message: "offer signal decode failed" }

@@ -1,5 +1,5 @@
 /// The functions in this file take a snapshot of everything that a connection counts.
-namespace peer
+namespace webrtc_peer
 
 /// TRANSPORT_ID names the one transport in a report.
 priv const TRANSPORT_ID: str = "transport"

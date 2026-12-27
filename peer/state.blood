@@ -1,5 +1,5 @@
 /// The states in this file are those that an application can watch.
-namespace peer
+namespace webrtc_peer
 
 /// ConnectionState sums up ICE and DTLS.
 @derive(Copy, Eq, Show)

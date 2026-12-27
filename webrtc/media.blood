@@ -6,14 +6,14 @@ namespace blood_webrtc
 /// The track sends after the next exchange. Then bind it.
 pub fn PeerConnection.add_track(pc: PeerConnection, info: media_pipeline.track.TrackInfo) -> u64
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
-    let random = random_bytes(peer.TRACK_RANDOM_BYTES)?
+    let random = random_bytes(webrtc_peer.TRACK_RANDOM_BYTES)?
     act(pc) { mut c => carried(try c.connection.add_track(info.clone(), random), mut c) }?
 }
 
 /// add_layer sends a track over a certain transceiver, or adds a simulcast layer to it.
 pub fn PeerConnection.add_layer(pc: PeerConnection, transceiver: u64, info: media_pipeline.track.TrackInfo)
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
-    let random = random_bytes(peer.TRACK_RANDOM_BYTES)?
+    let random = random_bytes(webrtc_peer.TRACK_RANDOM_BYTES)?
     act(pc) { mut c => carried(try c.connection.add_layer(transceiver, info.clone(), random), mut c) }?
 }
 

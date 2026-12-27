@@ -1,5 +1,5 @@
 /// The tests in this file join two connections in memory and move data, media and statistics.
-namespace peer
+namespace webrtc_peer
 
 /// SECOND is one second in nanoseconds.
 priv const SECOND: u64 = 1_000_000_000

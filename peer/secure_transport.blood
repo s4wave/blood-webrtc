@@ -1,5 +1,5 @@
 /// SecureTransport protects everything that the connection sends.
-namespace peer
+namespace webrtc_peer
 
 /// SecureTransport is the DTLS connection with the media keys that come out of it.
 priv linear struct SecureTransport {

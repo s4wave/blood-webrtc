@@ -151,7 +151,7 @@ priv fn run_ivf_pair(
 /// negotiate_media_pair exchanges gathered base64 JSON SDP with sender offering and receiver answering.
 priv fn negotiate_media_pair(sender: blood_webrtc.PeerConnection, receiver: blood_webrtc.PeerConnection)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { blood_cli.ExitError } {
-    let offer = (try sender.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "create_offer" }
+    let offer = (try sender.create_offer(webrtc_peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "create_offer" }
     if (try sender.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "sender set_local" } }
     let offer_sig = encode_signal((try gather_local_description(sender, 10_000_000_000)).ok() ?? fail blood_cli.ExitError { message: "offer gather" })
     let remote_offer = (try decode_signal(offer_sig)).ok() ?? fail blood_cli.ExitError { message: "decode offer" }

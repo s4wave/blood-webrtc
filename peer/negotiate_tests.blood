@@ -1,5 +1,5 @@
 /// The tests in this file change what two connected peers have agreed on.
-namespace peer
+namespace webrtc_peer
 
 /// voice returns the name of an audio track.
 priv fn voice() -> media_pipeline.track.TrackInfo {

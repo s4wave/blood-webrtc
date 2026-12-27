@@ -11,7 +11,7 @@ Package {
         Dep { name: "media_engine" }
         Dep { name: "media_pipeline" }
         Dep { name: "media_pipeline.track" }
-        Dep { name: "peer", allow_ffi: true }
+        Dep { name: "webrtc_peer", allow_ffi: true }
         Dep { name: "rtcerr" }
         Dep { name: "sdp" }
         Dep { name: "stats" }

@@ -50,7 +50,7 @@ pub struct Configuration {
     /// ice_transport_policy limits the candidates.
     pub ice_transport_policy: IceTransportPolicy = IceTransportPolicy.All
     /// bundle_policy says how a first offer treats a remote peer that cannot share one transport.
-    pub bundle_policy: peer.BundlePolicy = peer.BundlePolicy.Balanced
+    pub bundle_policy: webrtc_peer.BundlePolicy = webrtc_peer.BundlePolicy.Balanced
     /// rtcp_mux_policy says whether RTP and RTCP share a port.
     pub rtcp_mux_policy: RtcpMuxPolicy = RtcpMuxPolicy.Require
     /// certificates holds the certificate of this peer. Without one the connection generates its own.

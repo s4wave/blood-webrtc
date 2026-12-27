@@ -246,7 +246,7 @@ priv fn play_session(
     let tx = (try pc.add_track(info)).ok() ?? fail blood_cli.ExitError { message: "cannot add video track" }
 
     // Offer the track and gather candidates before printing the base64 JSON offer.
-    let offer = (try pc.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
+    let offer = (try pc.create_offer(webrtc_peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
     if (try pc.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply local offer" } }
     let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
     std.sys.Stdio.eprintln("Copy this base64 offer to save-to-disk or a browser, then paste the base64 answer:")

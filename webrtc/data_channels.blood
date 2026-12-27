@@ -10,7 +10,7 @@ pub fn PeerConnection.create_data_channel(pc: PeerConnection, options: datachann
 }
 
 /// data_channel returns a snapshot of a channel, or none if it never was or closed long ago.
-pub fn PeerConnection.data_channel(pc: PeerConnection, channel: u64) -> Option<peer.DataChannel> {
+pub fn PeerConnection.data_channel(pc: PeerConnection, channel: u64) -> Option<webrtc_peer.DataChannel> {
     pc.core.with_mutex { mut c => c.connection.data_channel(channel) }
 }
 

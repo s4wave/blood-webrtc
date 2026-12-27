@@ -1,5 +1,5 @@
 /// Effects are for the host of a connection, and events are for its application.
-namespace peer
+namespace webrtc_peer
 
 /// Effect is an action that the host carries out, in order.
 @derive(Eq)

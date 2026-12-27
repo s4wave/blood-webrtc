@@ -10,7 +10,7 @@ priv const NEVER: u64 = std.u64.MAX
 /// Core joins the state machine of a connection with its ICE agent.
 priv linear struct Core {
     /// connection is the state machine.
-    priv connection: peer.Connection
+    priv connection: webrtc_peer.Connection
     /// configuration holds the wishes of the application.
     priv configuration: Configuration
     /// agent is the configuration of the ICE agent.
@@ -32,9 +32,9 @@ priv linear struct Core {
     /// wakes_at is the time until which the task sleeps.
     priv wakes_at: u64
     /// events holds what the application has not read.
-    priv events: std.sync.Shared<std.sync.Channel<peer.Event>>
+    priv events: std.sync.Shared<std.sync.Channel<webrtc_peer.Event>>
     /// reports is the way into it.
-    priv reports: std.sync.Sink<peer.Event>
+    priv reports: std.sync.Sink<webrtc_peer.Event>
     /// room gets an item when the application has read enough events, or when the task has to look at its timer.
     priv room: std.sync.Shared<std.sync.Channel<()>>
     /// ended opens when nothing more happens.
@@ -42,8 +42,8 @@ priv linear struct Core {
 }
 
 /// new_core joins a state machine that has not negotiated with the configuration of its ICE agent.
-priv fn new_core(move connection: peer.Connection, move configuration: Configuration, move agent: ice_net.Config, unresolved: [str]) -> Core {
-    let events: std.sync.Channel<peer.Event> = std.sync.Channel.unbounded()
+priv fn new_core(move connection: webrtc_peer.Connection, move configuration: Configuration, move agent: ice_net.Config, unresolved: [str]) -> Core {
+    let events: std.sync.Channel<webrtc_peer.Event> = std.sync.Channel.unbounded()
     let reports = events.sink()
     Core {
         connection: move connection, configuration: move configuration, agent: move agent, unresolved: unresolved.to_vec(), network: Vec.new_linear(),
@@ -98,7 +98,7 @@ priv fn note_room(room: std.sync.Shared<std.sync.Channel<()>>) {
 }
 
 /// pass_effect hands one effect to the ICE agent.
-priv fn pass_effect(mut c: Core, move effect: peer.Effect) fails { ice_net.Error } {
+priv fn pass_effect(mut c: Core, move effect: webrtc_peer.Effect) fails { ice_net.Error } {
     // Without an agent there is nobody to tell.
     if c.network.len_linear() == 0 { return }
     match move effect {

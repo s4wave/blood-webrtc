@@ -2,7 +2,7 @@
 ///
 /// It opens no socket and arms no timer. After each call the host carries out take_effects, hands take_events to the
 /// application and calls tick when next_deadline comes. Times are nanoseconds of a monotonic clock.
-namespace peer
+namespace webrtc_peer
 
 /// Exchange holds what an open exchange of descriptions needs until it ends.
 priv struct Exchange {

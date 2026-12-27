@@ -1,5 +1,5 @@
 /// The functions in this file write the offers and answers of this peer.
-namespace peer
+namespace webrtc_peer
 
 /// OfferOptions changes the next offer.
 @derive(Copy)

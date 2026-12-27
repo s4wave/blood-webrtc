@@ -2,7 +2,7 @@
 ///
 /// An offer only prepares. The transports and the media change when a provisional or final answer accepts it, so a rollback
 /// can undo every open offer, even one that restarts ICE.
-namespace peer
+namespace webrtc_peer
 
 /// set_local_description applies the newest offer or answer of this peer, or takes the open offer back.
 ///

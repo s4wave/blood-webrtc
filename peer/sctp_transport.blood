@@ -1,5 +1,5 @@
 /// SctpTransport carries the data channels over one association inside DTLS.
-namespace peer
+namespace webrtc_peer
 
 /// MAX_CLOSED is how many closed channels stay known. A remote peer can open and close channels without end.
 priv const MAX_CLOSED: u64 = 256

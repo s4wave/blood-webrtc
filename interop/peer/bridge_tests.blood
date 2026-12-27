@@ -25,7 +25,7 @@ priv linear struct Bridge {
     /// pc is the connection of this side.
     priv pc: blood_webrtc.PeerConnection
     /// events lists what it reported.
-    priv events: Vec<peer.Event>
+    priv events: Vec<webrtc_peer.Event>
     /// child is the process.
     priv child: std.sys.IoChild
     /// text holds the beginning of its next line.
@@ -33,7 +33,7 @@ priv linear struct Bridge {
     /// lines lists its reports without the candidates.
     priv lines: Vec<str>
     /// waiting lists candidates of the process that came before a description.
-    priv waiting: Vec<peer.IceCandidate>
+    priv waiting: Vec<webrtc_peer.IceCandidate>
 }
 
 /// has_go reports whether the tests can compile the other side.
@@ -87,7 +87,7 @@ priv fn listen(mut b: Bridge) needs { std.sys.Clock, blood_crypto.Native } fails
             let words = line.split(" ")
             let skipped = words[0].len() + words[1].len() + words[2].len() + 3
             let ufrag: Option<str> = if words[1] == "-" { .None } else { .Some(words[1].clone()) }
-            b.waiting.push(peer.IceCandidate { candidate: line[skipped..].clone(), sdp_mid: .Some(words[2].clone()), username_fragment: ufrag })
+            b.waiting.push(webrtc_peer.IceCandidate { candidate: line[skipped..].clone(), sdp_mid: .Some(words[2].clone()), username_fragment: ufrag })
         } else {
             if line.starts_with("failed ") { fail .TooSlow { known: move line } }
             b.lines.push(move line)
@@ -123,7 +123,7 @@ priv fn answer_to(mut b: Bridge, word: str) -> str needs { std.sys.Clock, blood_
 }
 
 /// offer_to_pion runs one exchange that this side begins.
-priv fn offer_to_pion(mut b: Bridge, options: peer.OfferOptions)
+priv fn offer_to_pion(mut b: Bridge, options: webrtc_peer.OfferOptions)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error, BridgeError } {
     b.pc.set_local_description(b.pc.create_offer(options)?)?
     let offer = b.pc.local_description() ?? fail .Ended

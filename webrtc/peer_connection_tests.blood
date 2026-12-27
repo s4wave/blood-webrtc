@@ -14,7 +14,7 @@ priv linear struct Party {
     /// pc is the connection.
     priv pc: PeerConnection
     /// events lists what it reported.
-    priv events: Vec<peer.Event>
+    priv events: Vec<webrtc_peer.Event>
 }
 
 /// listen notes the events of one side and passes its candidates to the other one.
@@ -40,7 +40,7 @@ priv fn until(mut a: Party, mut b: Party, condition: (Party, Party) -> bool) -> 
 }
 
 /// exchange lets the first side offer and the second one answer. The descriptions leave without candidates.
-priv fn exchange(a: Party, b: Party, options: peer.OfferOptions)
+priv fn exchange(a: Party, b: Party, options: webrtc_peer.OfferOptions)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     // Candidates follow only when both sides have both descriptions.
     let offer = a.pc.create_offer(options)?
@@ -100,7 +100,7 @@ test "data channels work over real sockets and end on both sides" {
             // The candidates follow the descriptions.
             let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
             assert a.pc.signaling_state() == .Stable && a.pc.local_description() == .None
-            exchange(a, b, peer.OfferOptions {})?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
             assert until(mut a, mut b) { a, b => is_connected(a, b) && b.events.contains(.DataChannelAnnounced { channel: 0 }) }?
             assert a.pc.data_channel(chat).map({ move c => c.state() }) == .Some(.Open) && a.pc.data_channel(7).is_none()
             assert b.pc.data_channel(0).map({ move c => c.options().label.clone() }) == .Some("chat") && a.pc.can_trickle_ice_candidates() == .Some(true)
@@ -133,7 +133,7 @@ test "a graceful close waits for the queue and ends the task" {
     provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
         with_parties<rtcerr.Error> { mut a, mut b =>
             let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
-            exchange(a, b, peer.OfferOptions {})?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
             assert until(mut a, mut b) { a, _ => a.events.contains(.DataChannelOpened { channel: 0 }) }?
             for i in 0..100u64 { a.pc.send(chat, Vec.filled(10000, i.to_u8()))? }
             assert a.pc.graceful_close() && a.pc.connection_state() == .Closed
@@ -141,14 +141,14 @@ test "a graceful close waits for the queue and ends the task" {
             // Everything was delivered, and both queues end.
             assert until(mut a, mut b) { _, b => messages(b, 0) == 100 && b.pc.connection_state() == .Closed }?
             assert (try a.pc.recv(PATIENCE)) == .Err(.Closed) && b.pc.graceful_close() && (try a.pc.send(chat, [1])).is_err()
-            let more = try a.pc.create_offer(peer.OfferOptions {})
+            let more = try a.pc.create_offer(webrtc_peer.OfferOptions {})
             assert more.is_err()
         }?
 
         // A connection that never negotiated has nothing to wait for.
         with_parties<rtcerr.Error> { mut a, mut b =>
             assert a.pc.graceful_close() && (try a.pc.recv(0)) == .Ok(.ConnectionStateChanged { state: .Closed }) && (try a.pc.recv(0)) == .Err(.Closed)
-            let _ = b.pc.create_offer(peer.OfferOptions {})?
+            let _ = b.pc.create_offer(webrtc_peer.OfferOptions {})?
         }?
     }
 }
@@ -164,7 +164,7 @@ test "an application that does not read makes the sender wait" {
         with_parties<rtcerr.Error> { mut a, mut b =>
             // The unread events stop at the limit, although much more is on the way.
             let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
-            exchange(a, b, peer.OfferOptions {})?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
             assert until(mut a, mut b) { a, _ => a.events.contains(.DataChannelOpened { channel: 0 }) }?
             for i in 0..20_000u64 { a.pc.send(chat, [(i >> 8).to_u8(), (i & 255).to_u8()])? }
             fill_queue(a, b)
@@ -194,17 +194,17 @@ test "media, a renegotiation, a rollback and an ICE restart work over real socke
         with_parties<media_pipeline.track.Error> { mut a, mut b =>
             // Connect with data first and add a camera later.
             let _ = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
-            exchange(a, b, peer.OfferOptions {})?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
             assert until(mut a, mut b) { a, b => is_connected(a, b) }?
             let sender = b.pc.add_track(camera())?
             assert until(mut a, mut b) { _, b => b.events.contains(.NegotiationNeeded) }?
 
             // The first offer goes back.
-            b.pc.set_local_description(b.pc.create_offer(peer.OfferOptions { ice_restart: true })?)?
+            b.pc.set_local_description(b.pc.create_offer(webrtc_peer.OfferOptions { ice_restart: true })?)?
             assert b.pc.pending_local_description().is_some() && b.pc.current_local_description().is_some()
             b.pc.set_local_description(jsep.SessionDescription { kind: .Rollback })?
             assert b.pc.pending_local_description().is_none() && b.pc.signaling_state() == .Stable
-            exchange(b, a, peer.OfferOptions {})?
+            exchange(b, a, webrtc_peer.OfferOptions {})?
             let source = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 65530, timestamp: 1 })?
             b.pc.bind_track(sender, 0, mut source)?
             for i in 0..50u8 {
@@ -218,7 +218,7 @@ test "media, a renegotiation, a rollback and an ICE restart work over real socke
 
             // Media goes on after a restart over a new session.
             let old = a.pc.current_local_description()
-            exchange(a, b, peer.OfferOptions { ice_restart: true })?
+            exchange(a, b, webrtc_peer.OfferOptions { ice_restart: true })?
             assert a.pc.current_local_description() != old
             a.events.clear()
             assert until(mut a, mut b) { a, b => a.pc.ice_transport().state == .Connected && b.pc.ice_transport().state == .Connected }?
@@ -263,7 +263,7 @@ test "servers change until the first description" {
             a.pc.set_configuration(servers)?
             assert a.pc.unresolved_servers() == ["stun:name.invalid"] && a.pc.configuration().certificates.len() == 1
             let _ = a.pc.create_data_channel(datachannel.Options {}, .None)?
-            exchange(a, b, peer.OfferOptions {})?
+            exchange(a, b, webrtc_peer.OfferOptions {})?
             assert (try a.pc.set_configuration(Configuration {})).is_err()
             a.pc.set_configuration(servers)?
             assert until(mut a, mut b) { a, b => is_connected(a, b) }?

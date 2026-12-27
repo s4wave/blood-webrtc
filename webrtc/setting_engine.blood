@@ -42,8 +42,8 @@ priv fn port_config(s: SettingEngine) -> ice_net.PortsConfig needs { std.sys.Net
 }
 
 /// connection_config returns the settings of one connection.
-priv fn connection_config(s: SettingEngine, c: Configuration, number: u64) -> peer.Config {
-    peer.Config {
+priv fn connection_config(s: SettingEngine, c: Configuration, number: u64) -> webrtc_peer.Config {
+    webrtc_peer.Config {
         connection: number, bundle_policy: c.bundle_policy, always_negotiates_data: c.always_negotiates_data, answering_role: s.answering_role,
         repeats_fingerprint: s.repeats_fingerprint, srtp_profiles: s.srtp_profiles.clone(), mtu: s.mtu, sctp: s.sctp.clone(),
         interceptors: s.interceptors, close_timeout: s.close_timeout,

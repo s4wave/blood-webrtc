@@ -93,7 +93,7 @@ scope {
         datachannel.Options { label: "chat" },
         .None,
     )?
-    let offer = pc.create_offer(peer.OfferOptions {})?
+    let offer = pc.create_offer(webrtc_peer.OfferOptions {})?
     pc.set_local_description(offer)?
 
     // Handle ICE candidates and data channel events until recv times out.
@@ -115,7 +115,7 @@ and pass the remote answer to `set_remote_description`. Data channels, tracks,
 and transceivers keep fixed numeric IDs for the life of the connection. To use a
 connection from multiple tasks, call `share` and send each task a handle over a
 channel. Descriptions, events, and codecs keep their package names, such as
-`jsep.SessionDescription`, `peer.Event`, and `media_engine.Codec`, so add those
+`jsep.SessionDescription`, `webrtc_peer.Event`, and `media_engine.Codec`, so add those
 packages to your dependencies when you reference them.
 
 Use the `blood_crypto` commit pinned in this repository's `package.lock`. To

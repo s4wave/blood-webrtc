@@ -8,7 +8,7 @@ pub linear struct PeerConnection {
     /// core holds the state that the task of the connection shares.
     priv core: std.sync.Shared<std.sync.Mutex<Core>>
     /// events holds what the application has not read.
-    priv events: std.sync.Shared<std.sync.Channel<peer.Event>>
+    priv events: std.sync.Shared<std.sync.Channel<webrtc_peer.Event>>
     /// room tells the task that the application has read events.
     priv room: std.sync.Shared<std.sync.Channel<()>>
     /// ended opens when nothing more happens.
@@ -62,7 +62,7 @@ pub fn PeerConnection.free(move pc: PeerConnection) needs { std.sys.Net, std.sys
 /// recv waits for the next event for a limited time in nanoseconds. It fails with Closed after the last event of a closed connection.
 ///
 /// An application that stops reading makes the remote peer wait, and loses media.
-pub fn PeerConnection.recv(pc: PeerConnection, timeout: u64) -> peer.Event fails { std.sync.RecvTimeoutError } {
+pub fn PeerConnection.recv(pc: PeerConnection, timeout: u64) -> webrtc_peer.Event fails { std.sync.RecvTimeoutError } {
     // The task of the connection may wait for a shorter queue.
     let event = pc.events.with { queue => queue.recv_timeout(timeout) }
     if pc.events.with({ queue => queue.len() <= MAX_UNREAD / 2 }) { note_room(pc.room) }
@@ -90,7 +90,7 @@ pub fn PeerConnection.graceful_close(pc: PeerConnection) -> bool needs { std.sys
 }
 
 /// create_offer describes what this peer wants. It changes nothing until set_local_description.
-pub fn PeerConnection.create_offer(pc: PeerConnection, options: peer.OfferOptions) -> jsep.SessionDescription
+pub fn PeerConnection.create_offer(pc: PeerConnection, options: webrtc_peer.OfferOptions) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     let random = random_bytes(ice.RANDOM_BYTES)?
     act(pc) { mut c => carried(try c.connection.create_offer(options, random), mut c) }?
@@ -120,7 +120,7 @@ pub fn PeerConnection.set_remote_description(pc: PeerConnection, d: jsep.Session
 }
 
 /// add_ice_candidate offers a candidate of the remote peer. An empty one says that no more follow.
-pub fn PeerConnection.add_ice_candidate(pc: PeerConnection, candidate: peer.IceCandidate)
+pub fn PeerConnection.add_ice_candidate(pc: PeerConnection, candidate: webrtc_peer.IceCandidate)
     needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
     act(pc) { mut c => carried(try c.connection.add_ice_candidate(candidate), mut c) }?
 }
@@ -162,7 +162,7 @@ pub fn PeerConnection.unresolved_servers(pc: PeerConnection) -> Vec<str> { pc.co
 pub fn PeerConnection.signaling_state(pc: PeerConnection) -> jsep.SignalingState { pc.core.with_mutex { mut c => c.connection.signaling().state() } }
 
 /// connection_state sums up ICE and DTLS.
-pub fn PeerConnection.connection_state(pc: PeerConnection) -> peer.ConnectionState { pc.core.with_mutex { mut c => c.connection.state() } }
+pub fn PeerConnection.connection_state(pc: PeerConnection) -> webrtc_peer.ConnectionState { pc.core.with_mutex { mut c => c.connection.state() } }
 
 /// local_description returns the newest local description with the candidates that are known by now.
 pub fn PeerConnection.local_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {

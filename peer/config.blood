@@ -1,5 +1,5 @@
 /// Config tunes a connection.
-namespace peer
+namespace webrtc_peer
 
 /// SEED_SIZE is the number of random bytes that a connection needs.
 pub const SEED_SIZE: u64 = 52

@@ -5,7 +5,7 @@ namespace blood_webrtc
 @derive(Eq, Show)
 pub struct IceGatherer {
     /// state is its progress.
-    pub state: peer.IceGatheringState
+    pub state: webrtc_peer.IceGatheringState
     /// candidates lists what it found so far.
     pub candidates: Vec<ice.Candidate>
 }
@@ -18,14 +18,14 @@ pub struct IceTransport {
     /// is_controlling reports whether this peer selects the pair, or none before the checks have started.
     pub is_controlling: Option<bool>
     /// selected is the pair that carries the datagrams.
-    pub selected: Option<peer.CandidatePair>
+    pub selected: Option<webrtc_peer.CandidatePair>
 }
 
 /// DtlsTransport is the protection of the path.
 @derive(Copy, Eq, Show)
 pub struct DtlsTransport {
     /// state is its progress.
-    pub state: peer.DtlsState
+    pub state: webrtc_peer.DtlsState
     /// role is the side of this peer in the handshake, once the peers have settled it.
     pub role: Option<dtls.Role>
 }
@@ -34,7 +34,7 @@ pub struct DtlsTransport {
 @derive(Copy, Eq, Show)
 pub struct SctpTransport {
     /// state is its progress.
-    pub state: peer.SctpState
+    pub state: webrtc_peer.SctpState
     /// max_message_size is the largest message that the remote peer takes.
     pub max_message_size: u64
     /// max_channels is the number of channels that can be open at once.

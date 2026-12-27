@@ -89,7 +89,7 @@ priv fn exchange_data(mut b: Bridge, is_offering: bool)
     // Either side makes the first offer.
     let chat = b.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
     tell(mut b, "channel theirs")?
-    if is_offering { offer_to_pion(mut b, peer.OfferOptions {})? } else { answer_pion(mut b, "offer")? }
+    if is_offering { offer_to_pion(mut b, webrtc_peer.OfferOptions {})? } else { answer_pion(mut b, "offer")? }
     until(mut b) { b => is_connected(b) && b.lines.contains("open theirs") && b.lines.contains("announced chat") }?
     until(mut b) { b => b.events.contains(.DataChannelAnnounced { channel: 1 }) && b.events.contains(.DataChannelOpened { channel: 0 }) }?
     assert b.pc.data_channel(1).map({ move c => c.options().label.clone() }) == .Some("theirs")
@@ -150,7 +150,7 @@ priv fn exchange_media(mut b: Bridge)
     }
     let sender = b.pc.add_track(camera)?
     let speaker = b.pc.add_track(voice)?
-    offer_to_pion(mut b, peer.OfferOptions {})?
+    offer_to_pion(mut b, webrtc_peer.OfferOptions {})?
     let made: Option<media_pipeline.track.StaticSample> = try media_pipeline.track.StaticSample.new(camera, media_pipeline.track.Start { sequence: 65500, timestamp: 1 })
     let source = move made ?? fail .Ended
     b.pc.bind_track(sender, 0, mut source)?
@@ -167,7 +167,7 @@ priv fn exchange_media(mut b: Bridge)
     until_sent(mut b, mut sound, "track audio microphone blood")?
 
     // Both sides offer at once, and this one gives way.
-    b.pc.set_local_description(b.pc.create_offer(peer.OfferOptions { ice_restart: true })?)?
+    b.pc.set_local_description(b.pc.create_offer(webrtc_peer.OfferOptions { ice_restart: true })?)?
     assert b.pc.signaling_state() == .HaveLocalOffer
     b.pc.set_local_description(jsep.SessionDescription { kind: .Rollback })?
     tell(mut b, "track screen")?
@@ -182,7 +182,7 @@ priv fn exchange_media(mut b: Bridge)
     for is_offering in [true, false] {
         let old = b.pc.ice_gatherer().candidates.len()
         b.events.clear()
-        if is_offering { offer_to_pion(mut b, peer.OfferOptions { ice_restart: true })? } else { answer_pion(mut b, "offer restart")? }
+        if is_offering { offer_to_pion(mut b, webrtc_peer.OfferOptions { ice_restart: true })? } else { answer_pion(mut b, "offer restart")? }
         until(mut b) { b => b.events.contains(.IceGatheringStateChanged { state: .Complete }) && b.pc.ice_transport().state == .Connected }?
         b.events.clear()
         until(mut b) { b => media(b) > 50 }?
@@ -202,7 +202,7 @@ priv fn exchange_media(mut b: Bridge)
     assert b.pc.transceivers()[sender].current_direction() == .Some(.SendOnly)
     let _ = b.pc.unbind_track(sender, 0, mut source)
     b.pc.stop_transceiver(sender)?
-    offer_to_pion(mut b, peer.OfferOptions {})?
+    offer_to_pion(mut b, webrtc_peer.OfferOptions {})?
     assert b.pc.transceivers()[sender].is_stopped() && b.pc.signaling_state() == .Stable
 }
 

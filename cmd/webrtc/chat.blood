@@ -31,7 +31,7 @@ priv enum ChatEvent {
     /// InputClosed reports EOF on standard input.
     InputClosed
     /// Peer delivers one event from the PeerConnection.
-    Peer { event: peer.Event }
+    Peer { event: webrtc_peer.Event }
     /// PeerClosed reports that the PeerConnection event queue closed.
     PeerClosed
 }
@@ -130,7 +130,7 @@ priv fn negotiate_chat(
     if is_offer {
         let created = try pc.create_data_channel(datachannel.Options { label: label.clone() }, .None)
         if created is .Err(e) { fail blood_cli.ExitError { message: "cannot create data channel: $e" } }
-        let offer = (try pc.create_offer(peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
+        let offer = (try pc.create_offer(webrtc_peer.OfferOptions {})).ok() ?? fail blood_cli.ExitError { message: "cannot create offer" }
         if (try pc.set_local_description(offer)).is_err() { fail blood_cli.ExitError { message: "cannot apply local offer" } }
         let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
         std.sys.Stdio.eprintln("Copy this base64 offer to the remote peer, then paste the base64 answer:")
@@ -224,7 +224,7 @@ priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>)
 }
 
 /// handle_chat_event updates the active channel and prints inbound messages and state transitions.
-priv fn handle_chat_event(move event: peer.Event, current: Option<u64>) -> Option<u64>
+priv fn handle_chat_event(move event: webrtc_peer.Event, current: Option<u64>) -> Option<u64>
     needs { std.sys.Stdio } fails { blood_cli.ExitError } {
     match move event {
         .ConnectionStateChanged { state } => {

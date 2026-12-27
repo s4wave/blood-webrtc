@@ -1,5 +1,5 @@
 /// The functions in this file change the media that this peer wants and move its packets.
-namespace peer
+namespace webrtc_peer
 
 /// TRACK_RANDOM_BYTES is the number of random bytes that name the streams of a track.
 pub const TRACK_RANDOM_BYTES: u64 = 10

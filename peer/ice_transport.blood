@@ -1,5 +1,5 @@
 /// IceTransport is what signaling knows about the ICE agent, which the host runs.
-namespace peer
+namespace webrtc_peer
 
 /// CandidatePair is the path that carries the datagrams.
 @derive(Eq, Show)

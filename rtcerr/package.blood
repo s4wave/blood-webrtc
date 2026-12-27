@@ -1,0 +1,5 @@
+/// rtcerr defines the typed errors that the WebRTC specification names.
+Package {
+    name: "rtcerr"
+    caps: []
+}

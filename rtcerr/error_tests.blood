@@ -1,0 +1,37 @@
+namespace rtcerr
+
+test "every kind shows its specification name and cause" {
+    let shown = [
+        "${Error.Unknown("boom")}",
+        "${Error.InvalidState("boom")}",
+        "${Error.InvalidAccess("boom")}",
+        "${Error.NotSupported("boom")}",
+        "${Error.InvalidModification("boom")}",
+        "${Error.Syntax("boom")}",
+        "${Error.Type("boom")}",
+        "${Error.Operation("boom")}",
+        "${Error.NotReadable("boom")}",
+        "${Error.Range("boom")}",
+    ]
+    assert shown == [
+        "UnknownError: boom",
+        "InvalidStateError: boom",
+        "InvalidAccessError: boom",
+        "NotSupportedError: boom",
+        "InvalidModificationError: boom",
+        "SyntaxError: boom",
+        "TypeError: boom",
+        "OperationError: boom",
+        "NotReadableError: boom",
+        "RangeError: boom",
+    ]
+}
+
+test "kinds and causes tell errors apart" {
+    let closed = Error.InvalidState("connection closed")
+    assert closed == Error.InvalidState("connection closed")
+    assert closed != Error.InvalidState("not started")
+    assert closed != Error.InvalidAccess("connection closed")
+    assert closed.name() == "InvalidStateError"
+    assert closed.cause() == "connection closed"
+}

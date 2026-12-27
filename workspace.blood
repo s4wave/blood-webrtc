@@ -1,1 +1,1 @@
-Workspace { members: [".", "fmtp", "mux", "rtp", "sdp", "stun"] }
+Workspace { members: [".", "fmtp", "mux", "rtcerr", "rtp", "sdp", "stun"] }

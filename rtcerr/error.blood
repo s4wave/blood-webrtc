@@ -1,0 +1,68 @@
+/// Error carries the reason for a failed WebRTC operation under the error name of the specification.
+namespace rtcerr
+
+/// Error is a failure of a WebRTC operation, with the text of its cause.
+@derive(Eq)
+pub enum Error {
+    /// Unknown reports an operation that failed for an unknown transient reason.
+    Unknown(str)
+    /// InvalidState reports an object in the wrong state for the operation.
+    InvalidState(str)
+    /// InvalidAccess reports an operation or argument that the object does not support.
+    InvalidAccess(str)
+    /// NotSupported reports an operation that this implementation does not support.
+    NotSupported(str)
+    /// InvalidModification reports an object that cannot be modified in this way.
+    InvalidModification(str)
+    /// Syntax reports text that does not match the expected pattern.
+    Syntax(str)
+    /// Type reports a value of an unexpected type.
+    Type(str)
+    /// Operation reports an operation that failed for a reason specific to it.
+    Operation(str)
+    /// NotReadable reports an input or output read that failed.
+    NotReadable(str)
+    /// Range reports a value outside the allowed set or range.
+    Range(str)
+}
+
+/// name returns the error name that the WebRTC specification gives this kind.
+pub fn Error.name(e: Error) -> str {
+    match e {
+        .Unknown(_) => "UnknownError",
+        .InvalidState(_) => "InvalidStateError",
+        .InvalidAccess(_) => "InvalidAccessError",
+        .NotSupported(_) => "NotSupportedError",
+        .InvalidModification(_) => "InvalidModificationError",
+        .Syntax(_) => "SyntaxError",
+        .Type(_) => "TypeError",
+        .Operation(_) => "OperationError",
+        .NotReadable(_) => "NotReadableError",
+        .Range(_) => "RangeError",
+    }
+}
+
+/// cause returns the text that explains the failure.
+pub fn Error.cause(e: Error) -> view str {
+    match e {
+        .Unknown(cause) => cause,
+        .InvalidState(cause) => cause,
+        .InvalidAccess(cause) => cause,
+        .NotSupported(cause) => cause,
+        .InvalidModification(cause) => cause,
+        .Syntax(cause) => cause,
+        .Type(cause) => cause,
+        .Operation(cause) => cause,
+        .NotReadable(cause) => cause,
+        .Range(cause) => cause,
+    }
+}
+
+impl std.Show for Error {
+    /// show writes the name, a colon and the cause.
+    fn show(x: Self, mut out: str) {
+        out.push(x.name())
+        out.push(": ")
+        out.push(x.cause())
+    }
+}

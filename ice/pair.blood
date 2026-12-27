@@ -25,7 +25,7 @@ priv struct Remote {
 
 /// PairState is the progress of one pair.
 @derive(Copy, Eq, Show)
-priv enum PairState {
+pub enum PairState {
     /// Waiting has not been checked.
     Waiting
     /// InProgress waits for an answer.
@@ -37,7 +37,6 @@ priv enum PairState {
 }
 
 /// Pair is a possible path.
-@derive(Copy)
 priv struct Pair {
     /// local is the index of our candidate.
     priv local: u64
@@ -55,6 +54,18 @@ priv struct Pair {
     priv nominated: bool
     /// round_trip is the time that the last answer took.
     priv round_trip: Option<u64>
+    /// total_round_trip is the sum of all measured round trip times in nanoseconds.
+    priv total_round_trip: u64 = 0
+    /// requests_sent is the number of connectivity check requests sent on this pair.
+    priv requests_sent: u64 = 0
+    /// responses_received is the number of connectivity check responses received on this pair.
+    priv responses_received: u64 = 0
+    /// requests_received is the number of connectivity check requests received on this pair.
+    priv requests_received: u64 = 0
+    /// responses_sent is the number of connectivity check responses sent on this pair.
+    priv responses_sent: u64 = 0
+    /// consent_requests_sent is the number of consent freshness requests sent on this pair.
+    priv consent_requests_sent: u64 = 0
 }
 
 /// add_local stores one of our candidates and pairs it with the peer's.

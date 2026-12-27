@@ -50,8 +50,12 @@ priv fn receive_request(mut a: Agent, link: u64, from: std.sys.SocketAddr, messa
         let .Some(at) = add_remote(mut a, move candidate, from, now) else { return }
         at
     }
+
+    // Answer the check and record the pair's request and response counters.
     let .Some(at) = add_pair(mut a, local, remote, now) else { return }
+    a.pairs[at].requests_received += 1
     send_answer(mut a, message, link, from)?
+    a.pairs[at].responses_sent += 1
     if is_selected_remote(a, remote) {
         a.heard_at = now
         if a.config.lite { a.consent_at = now }
@@ -78,10 +82,15 @@ priv fn receive_success(mut a: Agent, link: u64, from: std.sys.SocketAddr, messa
     // An answer from another address means that a NAT treats the two directions differently.
     if !is_signed_by_peer(a, message) { return }
     let .Some(pending) = take_pending(mut a, link, from, message.transaction_id()) else { return }
+
+    // Record the working pair and its round trip time.
     let at = pending.pair
+    let round_trip = now - std.num.min(pending.sent_at, now)
     a.pairs[at].state = .Succeeded
     a.pairs[at].checks = 0
-    a.pairs[at].round_trip = .Some(now - std.num.min(pending.sent_at, now))
+    a.pairs[at].round_trip = .Some(round_trip)
+    a.pairs[at].total_round_trip += round_trip
+    a.pairs[at].responses_received += 1
 
     // Only an answer renews the peer's consent.
     if a.selected == .Some(at) {
@@ -147,8 +156,8 @@ priv fn is_signed_by_peer(a: Agent, message: stun.Message) -> bool needs { blood
 /// take_pending removes the check that an answer belongs to, if the answer came back on the same path.
 priv fn take_pending(mut a: Agent, link: u64, from: std.sys.SocketAddr, id: [u8]) -> Option<Pending> {
     let .Some(at) = a.pending.find_index { pending => pending.id[0..12] == id } else { return .None }
-    let pair = a.pairs[a.pending[at].pair]
-    if a.locals[pair.local].link != link || a.remotes[pair.remote].address != from { return .None }
+    let pair = a.pending[at].pair
+    if a.locals[a.pairs[pair].local].link != link || a.remotes[a.pairs[pair].remote].address != from { return .None }
     (try std.Vec.swap_remove(mut a.pending, at)).ok()
 }
 

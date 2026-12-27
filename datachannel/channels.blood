@@ -153,6 +153,9 @@ pub fn Channels.close(mut c: Channels, id: u16, now: u64) fails { Error } {
 /// buffered returns the bytes of a channel that the peer has not acknowledged, including those not sent yet.
 pub fn Channels.buffered(c: Channels, id: u16) -> u64 { c.association.buffered(id) }
 
+/// sctp_stats returns a snapshot of the underlying SCTP association's counters.
+pub fn Channels.sctp_stats(c: Channels) -> sctp.Stats { c.association.stats() }
+
 /// is_connected reports whether both sides can exchange messages.
 pub fn Channels.is_connected(c: Channels) -> bool { c.association.is_connected() }
 

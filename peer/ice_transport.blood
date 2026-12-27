@@ -30,6 +30,8 @@ pub struct IceTransport {
     priv waiting: Vec<ice.Candidate> = []
     /// selected is the pair that carries the datagrams.
     priv selected: Option<CandidatePair> = .None
+    /// pair_stats holds the latest connectivity check snapshot of the selected pair.
+    priv pair_stats: Option<ice.PairStats> = .None
 }
 
 /// state returns the state of the agent.
@@ -61,6 +63,7 @@ priv fn start_ice(mut t: IceTransport, remote: ice.Credentials, controlling: boo
     if next is .Some(local) {
         t.local = local.clone()
         t.candidates.clear()
+        t.pair_stats = .None
         effects.push(.RestartIce { local: local.clone() })
     }
     t.remote = .Some(remote.clone())

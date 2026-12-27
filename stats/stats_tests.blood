@@ -1,0 +1,77 @@
+/// The tests in this file verify StatsReport lookup and extended Pion v4 statistics fields.
+namespace stats
+
+test "candidate pair and sctp stats carry round trip times and counters" {
+    let report = StatsReport { at: 1_000_000_000 }
+    report.add("transport", .Transport(TransportStats {
+        traffic: Traffic { packets_sent: 10, packets_received: 8, bytes_sent: 1200, bytes_received: 960 },
+        ice_role: "controlling",
+        ice_state: "connected",
+        ice_local_username_fragment: "ufrag1234",
+        dtls_state: "connected",
+        dtls_role: "server",
+        tls_version: .Some("FEFD"),
+        srtp_cipher: .Some("SRTP_AEAD_AES_256_GCM"),
+        selected_pair_id: .Some("candidate-pair"),
+        local_certificate_id: "certificate-local",
+        remote_certificate_id: .Some("certificate-remote"),
+    }))
+    report.add("candidate-pair", .CandidatePair(CandidatePairStats {
+        local_candidate_id: "local-1",
+        remote_candidate_id: "remote-1",
+        traffic: Traffic { packets_sent: 10, packets_received: 8 },
+        state: "succeeded",
+        nominated: true,
+        current_round_trip_time: .Some(25_000_000),
+        total_round_trip_time: 75_000_000,
+        requests_sent: 4,
+        responses_received: 3,
+        requests_received: 2,
+        responses_sent: 2,
+        consent_requests_sent: 1,
+    }))
+    report.add("sctp-transport", .SctpTransport(SctpTransportStats {
+        state: "connected",
+        max_message_size: 65536,
+        buffered_amount: 0,
+        smoothed_round_trip_time: .Some(40_000_000),
+        congestion_window: 4404,
+        receiver_window: 1048576,
+        mtu: 1191,
+        unack_data: 0,
+        bytes_sent: 2048,
+        bytes_received: 1024,
+    }))
+    report.add("local-1", .LocalCandidate(CandidateStats {
+        address: "127.0.0.1",
+        port: 5000,
+        protocol: "udp",
+        candidate_type: "host",
+        priority: 2113929215,
+        foundation: "12345",
+        network_type: "udp4",
+    }))
+    report.add("certificate-local", .Certificate(CertificateStats {
+        fingerprint: "AA:BB",
+        fingerprint_algorithm: "sha-256",
+    }))
+
+    assert report.of_kind("transport") == ["transport"]
+    assert report.of_kind("candidate-pair") == ["candidate-pair"]
+    assert report.of_kind("sctp-transport") == ["sctp-transport"]
+    if report.find("candidate-pair") is .Some(.CandidatePair(pair)) {
+        assert pair.state == "succeeded" && pair.nominated
+        assert pair.current_round_trip_time == .Some(25_000_000) && pair.total_round_trip_time == 75_000_000
+        assert pair.requests_sent == 4 && pair.responses_received == 3 && pair.consent_requests_sent == 1
+    } else { assert false }
+    if report.find("sctp-transport") is .Some(.SctpTransport(sctp)) {
+        assert sctp.smoothed_round_trip_time == .Some(40_000_000) && sctp.congestion_window == 4404
+        assert sctp.receiver_window == 1048576 && sctp.mtu == 1191 && sctp.bytes_sent == 2048 && sctp.bytes_received == 1024
+    } else { assert false }
+    if report.find("transport") is .Some(.Transport(t)) {
+        assert t.dtls_role == "server" && t.ice_local_username_fragment == "ufrag1234" && t.tls_version == .Some("FEFD")
+    } else { assert false }
+    if report.find("local-1") is .Some(.LocalCandidate(cand)) {
+        assert cand.foundation == "12345" && cand.network_type == "udp4" && !cand.deleted
+    } else { assert false }
+}

@@ -38,8 +38,16 @@ pub struct TransportStats {
     pub ice_role: str
     /// ice_state is the state of ICE.
     pub ice_state: str
+    /// ice_local_username_fragment is the local ICE username fragment.
+    pub ice_local_username_fragment: str = ""
     /// dtls_state is the state of DTLS.
     pub dtls_state: str
+    /// dtls_role is client, server or unknown.
+    pub dtls_role: str = "unknown"
+    /// dtls_cipher names the DTLS cipher suite once it is known.
+    pub dtls_cipher: Option<str> = .None
+    /// tls_version names the negotiated TLS or DTLS protocol version once connected.
+    pub tls_version: Option<str> = .None
     /// srtp_cipher names the protection of the media once it is known.
     pub srtp_cipher: Option<str> = .None
     /// selected_pair_id names the pair that carries the datagrams.
@@ -59,6 +67,24 @@ pub struct CandidatePairStats {
     pub remote_candidate_id: str
     /// traffic counts the datagrams of the transport since it began.
     pub traffic: Traffic
+    /// state is the state of the pair: waiting, in-progress, succeeded or failed.
+    pub state: str = "succeeded"
+    /// nominated reports whether the pair was nominated for use.
+    pub nominated: bool = false
+    /// current_round_trip_time is the latest connectivity check round trip time in nanoseconds.
+    pub current_round_trip_time: Option<u64> = .None
+    /// total_round_trip_time is the sum of all connectivity check round trip times in nanoseconds.
+    pub total_round_trip_time: u64 = 0
+    /// requests_sent is the number of connectivity check requests sent on the pair.
+    pub requests_sent: u64 = 0
+    /// responses_received is the number of connectivity check responses received on the pair.
+    pub responses_received: u64 = 0
+    /// requests_received is the number of connectivity check requests received on the pair.
+    pub requests_received: u64 = 0
+    /// responses_sent is the number of connectivity check responses sent on the pair.
+    pub responses_sent: u64 = 0
+    /// consent_requests_sent is the number of consent freshness requests sent on the pair.
+    pub consent_requests_sent: u64 = 0
 }
 
 /// CandidateStats is one address.
@@ -74,6 +100,22 @@ pub struct CandidateStats {
     pub candidate_type: str
     /// priority orders the candidates.
     pub priority: u32
+    /// foundation groups candidates that are likely to work or fail together.
+    pub foundation: str = ""
+    /// network_type is udp4, udp6, tcp4, tcp6 or empty when unknown.
+    pub network_type: str = ""
+    /// related_address is the base address behind a reflexive or relayed candidate.
+    pub related_address: Option<str> = .None
+    /// related_port is the base port behind a reflexive or relayed candidate.
+    pub related_port: Option<u16> = .None
+    /// tcp_type is active, passive or so for TCP candidates.
+    pub tcp_type: Option<str> = .None
+    /// relay_protocol is the transport protocol used to reach a TURN server, if known.
+    pub relay_protocol: Option<str> = .None
+    /// url is the STUN or TURN server URL that produced this candidate, if known.
+    pub url: Option<str> = .None
+    /// deleted reports whether this local candidate has been released.
+    pub deleted: bool = false
 }
 
 /// CertificateStats is the certificate of either peer.
@@ -83,6 +125,10 @@ pub struct CertificateStats {
     pub fingerprint: str
     /// fingerprint_algorithm names the hash.
     pub fingerprint_algorithm: str
+    /// base64_certificate is the base64-encoded DER certificate, if available.
+    pub base64_certificate: str = ""
+    /// issuer_certificate_id names the issuer certificate in the same report, if any.
+    pub issuer_certificate_id: Option<str> = .None
 }
 
 /// SctpTransportStats describes the association of the data channels.
@@ -94,6 +140,20 @@ pub struct SctpTransportStats {
     pub max_message_size: u64
     /// buffered_amount is the number of bytes that the remote peer has not acknowledged.
     pub buffered_amount: u64
+    /// smoothed_round_trip_time is the smoothed round trip time in nanoseconds, if measured.
+    pub smoothed_round_trip_time: Option<u64> = .None
+    /// congestion_window is the current congestion window in bytes.
+    pub congestion_window: u64 = 0
+    /// receiver_window is the peer's last advertised receiver window in bytes.
+    pub receiver_window: u64 = 0
+    /// mtu is the maximum packet size in bytes.
+    pub mtu: u64 = 0
+    /// unack_data is the number of bytes currently in flight awaiting acknowledgment.
+    pub unack_data: u64 = 0
+    /// bytes_sent is the total number of SCTP packet bytes transmitted.
+    pub bytes_sent: u64 = 0
+    /// bytes_received is the total number of SCTP packet bytes received.
+    pub bytes_received: u64 = 0
 }
 
 /// DataChannelStats counts the messages of a channel.

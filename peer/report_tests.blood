@@ -1,0 +1,187 @@
+/// The tests in this file verify non-zero RTT and Pion v4 stats fields across ICE, SCTP and RTP in peer reports.
+namespace webrtc_peer
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// DelayedPacket is a datagram waiting for its simulated arrival time.
+priv struct DelayedPacket {
+    /// deliver_at is the monotonic time when the packet arrives.
+    priv deliver_at: u64
+    /// to_b reports whether the packet travels from side a to side b.
+    priv to_b: bool
+    /// packet is the raw datagram.
+    priv packet: Vec<u8>
+}
+
+/// run_delayed moves datagrams between two sides with a fixed one-way latency until a deadline.
+priv fn run_delayed(mut a: Side, mut b: Side, mut now: u64, until: u64, delay: u64) needs { blood_crypto.Native } {
+    let flight: Vec<DelayedPacket> = []
+    loop {
+        // Queue newly emitted datagrams with the simulated one-way delay.
+        let from_a = host(mut a)
+        let from_b = host(mut b)
+        find_path(mut a, mut b, now)
+        for packet in move from_a { flight.push(DelayedPacket { deliver_at: now + delay, to_b: true, packet: move packet }) }
+        for packet in move from_b { flight.push(DelayedPacket { deliver_at: now + delay, to_b: false, packet: move packet }) }
+
+        // Deliver any packets whose arrival time has come.
+        let remaining: Vec<DelayedPacket> = []
+        let delivered = false
+        for item in move flight {
+            if item.deliver_at <= now {
+                delivered = true
+                if item.to_b { b.c.receive(item.packet, now) } else { a.c.receive(item.packet, now) }
+            } else {
+                remaining.push(move item)
+            }
+        }
+        flight = move remaining
+        if delivered || !a.c.effects.is_empty() || !b.c.effects.is_empty() { continue }
+
+        // Advance to the next packet arrival or layer timer.
+        a.events.append_move(a.c.take_events())
+        b.events.append_move(b.c.take_events())
+        let next = std.num.min(a.c.next_deadline(now) ?? std.u64.MAX, b.c.next_deadline(now) ?? std.u64.MAX)
+        for item in flight { next = std.num.min(next, item.deliver_at) }
+        if next > until {
+            now = until
+            return
+        }
+        now = std.num.max(now, next)
+        a.c.tick(now)
+        b.c.tick(now)
+    }
+}
+
+/// connect_ice_agents runs two real ICE agents with simulated one-way latency and returns the controlling pair stats.
+priv fn connect_ice_agents(delay: u64) -> ice.PairStats needs { blood_crypto.Native } fails { ice.Error } {
+    let addr_a = std.sys.SocketAddr.localhost(5100)
+    let addr_b = std.sys.SocketAddr.localhost(5200)
+    let creds_a = ice.Credentials.from_random(Vec.filled(ice.RANDOM_BYTES, 11u8))
+    let creds_b = ice.Credentials.from_random(Vec.filled(ice.RANDOM_BYTES, 22u8))
+    let a = ice.Agent.new(ice.Config {}, creds_a.clone(), Vec.filled(32, 33u8))?
+    let b = ice.Agent.new(ice.Config {}, creds_b.clone(), Vec.filled(32, 44u8))?
+    let cand_a = ice.Candidate.from_socket(.Host, .Udp, .None, addr_a)
+    let cand_b = ice.Candidate.from_socket(.Host, .Udp, .None, addr_b)
+
+    let now = SECOND
+    a.apply(.AddLocal { candidate: cand_a.clone(), link: 1 }, now)?
+    b.apply(.AddLocal { candidate: cand_b.clone(), link: 2 }, now)?
+    a.apply(.AddRemote { candidate: cand_b }, now)?
+    b.apply(.AddRemote { candidate: cand_a }, now)?
+    a.apply(.Start { controlling: true, remote: creds_b }, now)?
+    b.apply(.Start { controlling: false, remote: creds_a }, now)?
+
+    // Deliver STUN checks with simulated one-way delay until connected plus one consent keepalive.
+    let flight: Vec<DelayedPacket> = []
+    let limit = now + 4 * SECOND
+    while now <= limit {
+        for eff in move a.take_effects() {
+            if eff is .Transmit { packet, .. } { flight.push(DelayedPacket { deliver_at: now + delay, to_b: true, packet: move packet }) }
+        }
+        for eff in move b.take_effects() {
+            if eff is .Transmit { packet, .. } { flight.push(DelayedPacket { deliver_at: now + delay, to_b: false, packet: move packet }) }
+        }
+
+        let remaining: Vec<DelayedPacket> = []
+        let delivered = false
+        for item in move flight {
+            if item.deliver_at <= now {
+                delivered = true
+                if item.to_b {
+                    b.apply(.Packet { link: 2, from: addr_a, packet: item.packet }, now)?
+                } else {
+                    a.apply(.Packet { link: 1, from: addr_b, packet: item.packet }, now)?
+                }
+            } else {
+                remaining.push(move item)
+            }
+        }
+        flight = move remaining
+        if delivered { continue }
+
+        let next = std.num.min(a.next_deadline() ?? std.u64.MAX, b.next_deadline() ?? std.u64.MAX)
+        for item in flight { next = std.num.min(next, item.deliver_at) }
+        if next > limit { break }
+        now = std.num.max(now, next)
+        a.apply(.Timer, now)?
+        b.apply(.Timer, now)?
+    }
+    a.selected_pair_stats() ?? ice.PairStats { state: .Failed, nominated: false }
+}
+
+test "report exposes non-zero RTT and Pion fields for ICE, SCTP and RTP" {
+    provide { blood_crypto.Native } {
+        // Measure a real ICE pair with 15ms one-way delay (30ms RTT) and consent keepalive.
+        let ice_stats = connect_ice_agents(15 * MS)?
+        assert ice_stats.state == .Succeeded && ice_stats.nominated
+        assert ice_stats.current_round_trip_time == .Some(30 * MS)
+        assert ice_stats.total_round_trip_time >= 30 * MS
+        assert ice_stats.requests_sent >= 2 && ice_stats.responses_received >= 2
+        assert ice_stats.requests_received >= 1 && ice_stats.responses_sent >= 1
+        assert ice_stats.consent_requests_sent >= 1
+
+        // Run two full peer connections with 20ms one-way delay (40ms RTT) carrying data and media.
+        with_sides<media_pipeline.track.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            let chat = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            let left = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let right = b.c.add_track(camera(), random(mut b, TRACK_RANDOM_BYTES))?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            let first = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
+            let second = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
+            first.bind(a.c.binding(left, 0)?)?
+            second.bind(b.c.binding(right, 0)?)?
+            run_delayed(mut a, mut b, mut now, now + SECOND, 20 * MS)
+            a.c.ice_pair_stats(ice_stats.clone())
+
+            // Send data channel traffic so SCTP measures RTT and byte counters.
+            a.c.send_data(chat, true, Vec.filled(64, 9), now)?
+            b.c.send_data(0, true, Vec.filled(32, 8), now)?
+
+            // Send bidirectional video so RTCP SR/RR measures RTT for both remote-inbound and remote-outbound.
+            for i in 0..10u8 {
+                send_frame(mut a, mut first, [16, i, 1, 2], now)?
+                send_frame(mut b, mut second, [16, i, 1, 2, 3], now)?
+                run_delayed(mut a, mut b, mut now, now + 33 * MS, 20 * MS)
+            }
+            run_delayed(mut a, mut b, mut now, now + 3 * SECOND, 20 * MS)
+
+            // Verify every stats object in the report.
+            let report = a.c.get_stats(now)
+            if report.find("transport") is .Some(.Transport(t)) {
+                assert t.dtls_role == "server" && t.tls_version == .Some("FEFD")
+                assert t.ice_local_username_fragment == a.local.ufrag
+            } else { assert false }
+
+            if report.find("candidate-pair") is .Some(.CandidatePair(p)) {
+                assert p.state == "succeeded" && p.nominated
+                assert p.current_round_trip_time == .Some(30 * MS) && p.total_round_trip_time >= 30 * MS
+                assert p.responses_received >= 2 && p.consent_requests_sent >= 1
+                if report.find(p.local_candidate_id) is .Some(.LocalCandidate(cand)) {
+                    assert !cand.foundation.is_empty() && cand.network_type == "udp4"
+                } else { assert false }
+            } else { assert false }
+
+            if report.find("sctp-transport") is .Some(.SctpTransport(s)) {
+                let .Some(srtt) = s.smoothed_round_trip_time else { assert false; return }
+                assert srtt >= 40 * MS && s.congestion_window > 0 && s.receiver_window > 0 && s.mtu > 0
+                assert s.bytes_sent > 0 && s.bytes_received > 0
+            } else { assert false }
+
+            let remote_in_ids = report.of_kind("remote-inbound-rtp")
+            assert remote_in_ids.len() == 1
+            if report.find(remote_in_ids[0]) is .Some(.RemoteInboundRtp(r)) {
+                let .Some(rtt) = r.counters.round_trip else { assert false; return }
+                assert rtt > 38 * MS && rtt < 42 * MS && r.counters.round_trip_count >= 1
+            } else { assert false }
+
+            let remote_out_ids = report.of_kind("remote-outbound-rtp")
+            assert remote_out_ids.len() == 1
+            if report.find(remote_out_ids[0]) is .Some(.RemoteOutboundRtp(r)) {
+                let .Some(rtt) = r.counters.round_trip else { assert false; return }
+                assert rtt > 38 * MS && rtt < 42 * MS && r.counters.round_trip_count >= 1
+            } else { assert false }
+        }?
+    }
+}

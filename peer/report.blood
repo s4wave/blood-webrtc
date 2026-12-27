@@ -34,19 +34,33 @@ pub fn Connection.get_stats(c: Connection, now: u64) -> stats.StatsReport {
     report
 }
 
+/// ice_pair_stats stores the latest connectivity check snapshot of the selected candidate pair.
+pub fn Connection.ice_pair_stats(mut c: Connection, move stats: ice.PairStats) {
+    if c.state != .Closed { c.ice.pair_stats = .Some(move stats) }
+}
+
 /// report_transport describes DTLS and the certificates.
 priv fn report_transport(c: Connection, mut report: stats.StatsReport) {
-    // The remote certificate is known after the handshake.
+    // The remote certificate and DTLS role are known once the handshake starts or finishes.
     let role = match c.ice.is_controlling() {
         .Some(true) => "controlling",
         .Some(false) => "controlled",
         .None => "unknown",
     }
+    let dtls_role = match c.dtls_role() {
+        .Some(.Client) => "client",
+        .Some(.Server) => "server",
+        .None => "unknown",
+    }
+    let tls_version: Option<str> = if c.dtls_state == .Connected { .Some("FEFD") } else { .None }
     let profile: Option<blood_crypto.SrtpProfile> = if c.secure.len_linear() > 0 { c.secure[0].profile } else { .None }
     let pair: Option<str> = if c.ice.selected.is_some() { .Some("candidate-pair") } else { .None }
     let remote: Option<str> = if c.dtls_state == .Connected { .Some(REMOTE_CERTIFICATE_ID) } else { .None }
+
+    // Emit the transport and its certificates.
     report.add(TRANSPORT_ID, .Transport(stats.TransportStats {
-        traffic: c.traffic, ice_role: move role, ice_state: name_of(c.ice.state), dtls_state: name_of(c.dtls_state),
+        traffic: c.traffic, ice_role: move role, ice_state: name_of(c.ice.state), ice_local_username_fragment: c.ice.local.ufrag.clone(),
+        dtls_state: name_of(c.dtls_state), dtls_role: move dtls_role, tls_version: move tls_version,
         srtp_cipher: profile.map { move p => cipher_name(p) }, selected_pair_id: move pair,
         local_certificate_id: LOCAL_CERTIFICATE_ID, remote_certificate_id: move remote,
     }))
@@ -79,7 +93,28 @@ priv fn report_ice(c: Connection, mut report: stats.StatsReport) {
     let remote = candidate_id("remote", pair.remote)
     if report.find(local).is_none() { report.add(local, .LocalCandidate(describe_candidate(pair.local))) }
     report.add(remote, .RemoteCandidate(describe_candidate(pair.remote)))
-    report.add("candidate-pair", .CandidatePair(stats.CandidatePairStats { local_candidate_id: move local, remote_candidate_id: move remote, traffic: c.traffic }))
+
+    // Attach connectivity check counters and round trip times when the host reported them.
+    let pair_stats = match c.ice.pair_stats {
+        .Some(p) => stats.CandidatePairStats {
+            local_candidate_id: move local, remote_candidate_id: move remote, traffic: c.traffic,
+            state: pair_state_name(p.state), nominated: p.nominated, current_round_trip_time: p.current_round_trip_time,
+            total_round_trip_time: p.total_round_trip_time, requests_sent: p.requests_sent, responses_received: p.responses_received,
+            requests_received: p.requests_received, responses_sent: p.responses_sent, consent_requests_sent: p.consent_requests_sent,
+        },
+        .None => stats.CandidatePairStats { local_candidate_id: move local, remote_candidate_id: move remote, traffic: c.traffic, nominated: true },
+    }
+    report.add("candidate-pair", .CandidatePair(move pair_stats))
+}
+
+/// pair_state_name returns the statistics API name of a candidate pair state.
+priv fn pair_state_name(state: ice.PairState) -> str {
+    match state {
+        .Waiting => "waiting",
+        .InProgress => "in-progress",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+    }
 }
 
 /// candidate_id names a candidate by what makes it unique.
@@ -90,12 +125,28 @@ priv fn candidate_id(side: str, c: ice.Candidate) -> str {
 
 /// describe_candidate reads the fields of a candidate.
 priv fn describe_candidate(c: ice.Candidate) -> stats.CandidateStats {
+    let network_type = match c.address {
+        .Ip(.V4(_)) => if c.transport == .Udp { "udp4" } else { "tcp4" },
+        .Ip(.V6(_)) => if c.transport == .Udp { "udp6" } else { "tcp6" },
+        .Name(_) => "",
+    }
+    let tcp_type: Option<str> = match c.tcp_type {
+        .Some(.Active) => .Some("active"),
+        .Some(.Passive) => .Some("passive"),
+        .Some(.SimultaneousOpen) => .Some("so"),
+        .None => .None,
+    }
     stats.CandidateStats {
         address: match c.address { .Ip(ip) => ip.text(), .Name(name) => name.clone() },
         port: c.port,
         protocol: if c.transport == .Udp { "udp" } else { "tcp" },
         candidate_type: match c.kind { .Host => "host", .ServerReflexive => "srflx", .PeerReflexive => "prflx", .Relay => "relay" },
         priority: c.priority,
+        foundation: c.foundation.clone(),
+        network_type: move network_type,
+        related_address: match c.related { .Some(r) => .Some(r.address.clone()), .None => .None },
+        related_port: match c.related { .Some(r) => .Some(r.port), .None => .None },
+        tcp_type: move tcp_type,
     }
 }
 
@@ -111,9 +162,17 @@ priv fn report_channels(c: Connection, mut report: stats.StatsReport) {
             messages_sent: channel.messages_sent, bytes_sent: channel.bytes_sent, messages_received: channel.messages_received, bytes_received: channel.bytes_received,
         }))
     }
+
+    // Report the SCTP association counters once data channels are negotiated.
     if c.data.state == .New && !c.data.is_agreed { return }
     let limit = c.data.limits.max_send
-    report.add("sctp-transport", .SctpTransport(stats.SctpTransportStats { state: name_of(c.data.state), max_message_size: limit, buffered_amount: waiting }))
+    let sctp = if c.data.associations.is_empty() { sctp.Stats {} } else { c.data.associations[0].sctp_stats() }
+    report.add("sctp-transport", .SctpTransport(stats.SctpTransportStats {
+        state: name_of(c.data.state), max_message_size: limit, buffered_amount: waiting,
+        smoothed_round_trip_time: sctp.smoothed_round_trip_time, congestion_window: sctp.congestion_window,
+        receiver_window: sctp.receiver_window, mtu: sctp.mtu, unack_data: sctp.unack_data,
+        bytes_sent: sctp.bytes_sent, bytes_received: sctp.bytes_received,
+    }))
 }
 
 /// codec_id names a codec by its payload type.

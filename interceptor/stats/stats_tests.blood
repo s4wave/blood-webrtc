@@ -1,0 +1,79 @@
+/// The tests in this file verify RTP statistics counters, retransmission tracking and round trip times.
+namespace interceptor.stats
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// START is a Unix timestamp in nanoseconds.
+priv const START: u64 = 1_700_000_000_000_000_000
+
+/// media_packet returns a test RTP packet with a given SSRC, sequence number and payload length.
+priv fn media_packet(ssrc: u32, sequence: u16, size: u64) -> rtp.Packet {
+    rtp.Packet {
+        header: rtp.Header { payload_type: 96, sequence_number: sequence, timestamp: sequence.to_u32() * 3000, ssrc },
+        payload: Vec.filled(size, 7),
+    }
+}
+
+test "remote inbound and remote outbound stats record round trip time" {
+    let s = Stats.new()
+    s.bind_local(interceptor.Stream { ssrc: 100, clock_rate: 90000 }, START)
+    s.bind_remote(interceptor.Stream { ssrc: 200, clock_rate: 90000 }, START)
+
+    // Send a packet and a sender report on local stream 100.
+    let p = media_packet(100, 1, 20)
+    s.write_rtp(mut p, START)?
+    let sr_ntp = rtp.ntp_from_unix_nanos(START + 100 * MS)
+    let lsr = ((sr_ntp >> 16) & 0xffff_ffff).to_u32()
+    s.write_rtcp([.SenderReport(rtcp.SenderReport { ssrc: 100, ntp_time: sr_ntp, rtp_time: 3000, packet_count: 1, octet_count: 20 })], START + 100 * MS)
+
+    // Receive a compound SenderReport from remote stream 200 containing a reception block for local stream 100.
+    // Total elapsed = 150ms, DLSR = 100ms -> RTT = 50ms.
+    let dlsr = ((100 * MS) << 16) / interceptor.NANOS_PER_SECOND
+    let out = interceptor.Outbox {}
+    let remote_sr = rtcp.SenderReport {
+        ssrc: 200,
+        ntp_time: rtp.ntp_from_unix_nanos(START + 225 * MS),
+        rtp_time: 6000,
+        packet_count: 4,
+        octet_count: 80,
+        reports: [rtcp.ReceptionReport { ssrc: 100, last_sequence: 1, last_sender_report: lsr, delay: dlsr.to_u32() }],
+    }
+    s.read_rtcp([.SenderReport(move remote_sr)], START + 250 * MS, mut out)
+
+    let .Some(local_stats) = s.get(100) else { assert false; return }
+    let .Some(remote_stats) = s.get(200) else { assert false; return }
+    let .Some(in_rtt) = local_stats.remote_inbound.round_trip else { assert false; return }
+    let .Some(out_rtt) = remote_stats.remote_outbound.round_trip else { assert false; return }
+    assert in_rtt > 49 * MS && in_rtt < 51 * MS
+    assert out_rtt == in_rtt
+    assert remote_stats.remote_outbound.total_round_trip == out_rtt && remote_stats.remote_outbound.round_trip_count == 1
+    assert remote_stats.remote_outbound.packets_sent == 4 && remote_stats.remote_outbound.payload_bytes == 80 && remote_stats.remote_outbound.report_count == 1
+}
+
+test "retransmissions sent and received are counted on the media stream" {
+    let s = Stats.new()
+    let local = interceptor.Stream {
+        ssrc: 10,
+        clock_rate: 90000,
+        repair: .Some(interceptor.Repair { ssrc: 11, payload_type: 97, first_sequence: 500 }),
+    }
+    s.bind_local(local, START)
+    s.bind_remote(interceptor.Stream { ssrc: 20, clock_rate: 90000 }, START)
+
+    // Send one primary packet and one RTX packet on the repair SSRC.
+    let p1 = media_packet(10, 1, 30)
+    let rtx = media_packet(11, 500, 32)
+    s.write_rtp(mut p1, START)?
+    s.write_rtp(mut rtx, START + 10 * MS)?
+
+    // Receive one primary packet and one recovered retransmission.
+    s.read_rtp(media_packet(20, 1, 25), START + 20 * MS)
+    s.recover_rtp(media_packet(20, 2, 25), START + 30 * MS)
+
+    let .Some(sent) = s.get(10) else { assert false; return }
+    let .Some(got) = s.get(20) else { assert false; return }
+    assert sent.outbound.packets_sent == 1 && sent.outbound.payload_bytes == 30
+    assert sent.outbound.retransmitted_packets_sent == 1 && sent.outbound.retransmitted_bytes_sent == 32
+    assert got.inbound.packets_received == 1 && got.inbound.retransmitted_packets_received == 1 && got.inbound.retransmitted_bytes_received == 25
+}

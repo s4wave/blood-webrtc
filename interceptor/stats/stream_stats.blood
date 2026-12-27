@@ -22,6 +22,18 @@ pub struct Inbound {
     pub pli_count: u32 = 0
     /// fir_count is the number of full intra requests sent.
     pub fir_count: u32 = 0
+    /// sli_count is the number of slice loss indications sent.
+    pub sli_count: u32 = 0
+    /// retransmitted_packets_received is the number of retransmitted packets received.
+    pub retransmitted_packets_received: u64 = 0
+    /// retransmitted_bytes_received is the number of retransmitted payload bytes received.
+    pub retransmitted_bytes_received: u64 = 0
+    /// fec_packets_received is the number of forward error correction packets received.
+    pub fec_packets_received: u64 = 0
+    /// fec_packets_discarded is the number of forward error correction packets discarded.
+    pub fec_packets_discarded: u64 = 0
+    /// packets_discarded is the number of received packets discarded by the jitter buffer or receiver.
+    pub packets_discarded: u64 = 0
 }
 
 /// Outbound counts a stream that this peer sends.
@@ -39,6 +51,12 @@ pub struct Outbound {
     pub pli_count: u32 = 0
     /// fir_count is the number of full intra requests received.
     pub fir_count: u32 = 0
+    /// sli_count is the number of slice loss indications received.
+    pub sli_count: u32 = 0
+    /// retransmitted_packets_sent is the number of retransmitted packets sent.
+    pub retransmitted_packets_sent: u64 = 0
+    /// retransmitted_bytes_sent is the number of retransmitted payload bytes sent.
+    pub retransmitted_bytes_sent: u64 = 0
 }
 
 /// RemoteInbound is what the peer reports about a stream that this peer sends.
@@ -71,6 +89,12 @@ pub struct RemoteOutbound {
     pub reported_at: Option<u64> = .None
     /// report_count is the number of reports.
     pub report_count: u64 = 0
+    /// round_trip is the latest round trip time in nanoseconds.
+    pub round_trip: Option<u64> = .None
+    /// total_round_trip is the sum of all round trip times in nanoseconds.
+    pub total_round_trip: u64 = 0
+    /// round_trip_count is the number of round trip times.
+    pub round_trip_count: u64 = 0
 }
 
 /// StreamStats holds both views of one stream.

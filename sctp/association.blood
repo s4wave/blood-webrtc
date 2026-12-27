@@ -33,6 +33,25 @@ priv enum Phase {
     Ended
 }
 
+/// Stats is a read-only snapshot of an association's transport counters and congestion state.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// smoothed_round_trip_time is the smoothed round trip time in nanoseconds, if measured.
+    pub smoothed_round_trip_time: Option<u64> = .None
+    /// congestion_window is the current congestion window in bytes.
+    pub congestion_window: u64 = 0
+    /// receiver_window is the peer's last advertised receiver window in bytes.
+    pub receiver_window: u64 = 0
+    /// mtu is the maximum packet size in bytes.
+    pub mtu: u64 = 0
+    /// unack_data is the number of bytes currently in flight awaiting acknowledgment.
+    pub unack_data: u64 = 0
+    /// bytes_sent is the total number of SCTP packet bytes transmitted.
+    pub bytes_sent: u64 = 0
+    /// bytes_received is the total number of SCTP packet bytes received.
+    pub bytes_received: u64 = 0
+}
+
 /// Association owns the state of both directions.
 ///
 /// Every input takes the current time from a monotonic clock. After each one, the host carries out take_effects and
@@ -73,6 +92,10 @@ pub struct Association {
     priv inbound: Inbound
     /// reconfig holds the stream resets.
     priv reconfig: Reconfig
+    /// bytes_sent counts the total bytes of SCTP packets transmitted.
+    priv bytes_sent: u64 = 0
+    /// bytes_received counts the total bytes of valid SCTP packets received.
+    priv bytes_received: u64 = 0
     /// effects queues the actions for the host.
     priv effects: Vec<Effect>
 }
@@ -98,6 +121,15 @@ pub fn Association.is_connected(a: Association) -> bool { a.phase == .Connected 
 /// buffered returns the bytes of a stream that the peer has not acknowledged, including those not sent yet.
 pub fn Association.buffered(a: Association, stream: u16) -> u64 {
     if a.outbound.index.lookup(stream) is .Some(lane) { a.outbound.lanes[lane].buffered } else { 0 }
+}
+
+/// stats returns a snapshot of the association's round trip time, windows and byte counters.
+pub fn Association.stats(a: Association) -> Stats {
+    let srtt: Option<u64> = if a.outbound.round_trip > 0 { .Some(a.outbound.round_trip) } else { .None }
+    Stats {
+        smoothed_round_trip_time: srtt, congestion_window: a.outbound.window, receiver_window: a.outbound.peer_window,
+        mtu: a.config.max_packet, unack_data: a.outbound.flying, bytes_sent: a.bytes_sent, bytes_received: a.bytes_received,
+    }
 }
 
 /// connect opens the association. Both sides may call it, and a side that does not still accepts the peer.
@@ -188,6 +220,7 @@ pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
     let reflected = a.peer_tag != 0 && (first == ABORT || first == SHUTDOWN_COMPLETE) && packet[HEADER_SIZE + 1] & 1 != 0
     let expected = if first == INIT { 0 } else if reflected { a.peer_tag } else { a.tag }
     if tag != expected { return }
+    a.bytes_received += packet.len()
 
     // Read the chunks in order.
     let at = HEADER_SIZE
@@ -273,6 +306,7 @@ priv fn send_chunk(mut a: Association, kind: u8, flags: u8, value: [u8]) {
 /// transmit completes a packet and gives it to the host.
 priv fn transmit(mut a: Association, move packet: Vec<u8>) {
     seal_packet(mut packet)
+    a.bytes_sent += packet.len()
     a.effects.push(.Transmit { packet: move packet })
 }
 

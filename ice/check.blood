@@ -45,6 +45,7 @@ priv fn run_checks(mut a: Agent, now: u64) needs { blood_crypto.Native } fails {
     // The keepalive also renews the peer's consent.
     if a.selected is .Some(at) && now >= a.keepalive_at {
         a.keepalive_at = now + a.config.keepalive_interval
+        a.pairs[at].consent_requests_sent += 1
         send_check(mut a, at, now)?
     }
 }
@@ -53,7 +54,8 @@ priv fn run_checks(mut a: Agent, now: u64) needs { blood_crypto.Native } fails {
 priv fn send_check(mut a: Agent, at: u64, now: u64) needs { blood_crypto.Native } fails { Error } {
     // A controlling agent nominates its choice, or every pair in aggressive mode.
     let .Some(remote) = a.remote_credentials else { return }
-    let pair = a.pairs[at]
+    let local = a.pairs[at].local
+    let remote_at = a.pairs[at].remote
     let nominates = a.controlling && (a.nominating == .Some(at) || a.config.nomination == .Aggressive && a.selected != .Some(at))
     let id = a.ids.next() ?? fail .CryptoUnavailable
     let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, id)
@@ -61,7 +63,7 @@ priv fn send_check(mut a: Agent, at: u64, now: u64) needs { blood_crypto.Native 
     // Sign it with the password of the receiver.
     let signed = try {
         message.add_text(stun.ATTR_USERNAME, "${remote.ufrag}:${a.local_credentials.ufrag}")?
-        message.add(stun.ATTR_PRIORITY, be32(a.locals[pair.local].candidate.peer_reflexive_priority()))?
+        message.add(stun.ATTR_PRIORITY, be32(a.locals[local].candidate.peer_reflexive_priority()))?
         message.add(if a.controlling { stun.ATTR_ICE_CONTROLLING } else { stun.ATTR_ICE_CONTROLLED }, be64(a.tie_breaker))?
         if nominates { message.add(stun.ATTR_USE_CANDIDATE, [])? }
         message.add_integrity(std.bytes.of_str(remote.password))?
@@ -70,8 +72,9 @@ priv fn send_check(mut a: Agent, at: u64, now: u64) needs { blood_crypto.Native 
     if signed.is_err() { fail .CryptoUnavailable }
 
     // Remember it until the answer arrives.
+    a.pairs[at].requests_sent += 1
     a.pending.push(Pending { id, pair: at, sent_at: now, controlling: a.controlling, nominates })
-    a.effects.push(.Transmit { link: a.locals[pair.local].link, to: a.remotes[pair.remote].address, packet: message.into_vec() })
+    a.effects.push(.Transmit { link: a.locals[local].link, to: a.remotes[remote_at].address, packet: message.into_vec() })
 }
 
 /// send_answer tells the peer which address its check came from.

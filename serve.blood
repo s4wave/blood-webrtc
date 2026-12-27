@@ -119,23 +119,21 @@ priv fn drive(core: std.sync.Shared<std.sync.Mutex<Core>>, inbox: ice_net.Events
     let (events, room) = core.with_mutex { mut c => (c.events.share(), c.room.share()) }
     defer release_queue(move events)
     defer release_queue(move room)
+    let next = core.with_mutex { mut c => run_timers(mut c) }
     loop {
-        // Everything that is due runs first, and then the time of the next timer is known.
-        let next = core.with_mutex { mut c => run_timers(mut c) }
         let at = next ?? break
         let wait = std.num.min(at.saturating_sub(std.sys.Clock.now()), LONGEST)
 
         // An application that does not read makes the remote peer wait, while the timers go on.
         if events.with({ queue => queue.len() >= MAX_UNREAD }) && core.with_mutex({ mut c => !c.is_closing }) {
             let _ = room.with { queue => queue.recv_timeout(wait) }
+            next = core.with_mutex { mut c => run_timers(mut c) }
             continue
         }
+
+        // The task holds the lock only once something has arrived or is due.
         let received = try inbox.recv(wait)
-        match move received {
-            .Ok(event) => core.with_mutex { mut c => take_events(mut c, event, inbox) },
-            .Err(.Timeout) => {}
-            .Err(.Closed) => core.with_mutex { mut c => c.connection.close(std.sys.Clock.now()) },
-        }
+        next = core.with_mutex { mut c => take_events(mut c, move received, inbox) }
     }
 
     // The agent sends what is queued before it reports its end.
@@ -149,16 +147,23 @@ priv fn drive(core: std.sync.Shared<std.sync.Mutex<Core>>, inbox: ice_net.Events
     core.with_mutex { mut c => end(mut c) }
 }
 
-/// take_events handles an event and those that wait behind it, so that a burst of datagrams takes the lock once.
-priv fn take_events(mut c: Core, first: ice_net.Event, inbox: ice_net.Events) needs { std.sys.Clock, blood_crypto.Native } {
+/// take_events handles the result of a wait and the events behind it, runs the timers, and returns the time of the next one.
+///
+/// A burst of datagrams takes the lock of the connection once.
+priv fn take_events(mut c: Core, move received: Result<ice_net.Event, std.sync.RecvTimeoutError>, inbox: ice_net.Events) -> Option<u64>
+    needs { std.sys.Clock, blood_crypto.Native } {
     let now = std.sys.Clock.now()
-    take_event(mut c, first.clone(), now)
-    for _ in 1..MAX_BATCH {
-        // The end of the agent is for the task to see.
-        if c.connection.state() == .Closed { return }
-        let .Ok(event) = try inbox.recv(0) else { return }
-        take_event(mut c, move event, now)
+    if received == .Err(.Closed) { c.connection.close(now) }
+    if move received is .Ok(first) {
+        take_event(mut c, move first, now)
+        for _ in 1..MAX_BATCH {
+            // The end of the agent is for the task to see.
+            if c.connection.state() == .Closed { break }
+            let .Ok(event) = try inbox.recv(0) else { break }
+            take_event(mut c, move event, now)
+        }
     }
+    run_timers(mut c)
 }
 
 /// run_timers does what is due and returns the time of the next timer, or none when the connection is closed.

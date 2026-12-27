@@ -6,7 +6,7 @@ namespace blood_webrtc
 /// Give an id for a channel that the remote application makes under the same id. Otherwise the remote peer learns of the channel by itself.
 pub fn PeerConnection.create_data_channel(pc: PeerConnection, options: datachannel.Options, negotiated: Option<u16>) -> u64
     needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
-    act(pc) { mut c => try c.connection.create_data_channel(options, negotiated, std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.create_data_channel(options, negotiated, std.sys.Clock.now()), mut c) }?
 }
 
 /// data_channel returns a snapshot of a channel, or none if it never was or closed long ago.
@@ -16,12 +16,12 @@ pub fn PeerConnection.data_channel(pc: PeerConnection, channel: u64) -> Option<p
 
 /// send_text queues a text on an open channel.
 pub fn PeerConnection.send_text(pc: PeerConnection, channel: u64, text: str) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
-    act(pc) { mut c => try c.connection.send_data(channel, true, std.bytes.of_str(text), std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.send_data(channel, true, std.bytes.of_str(text), std.sys.Clock.now()), mut c) }?
 }
 
 /// send queues bytes on an open channel.
 pub fn PeerConnection.send(pc: PeerConnection, channel: u64, data: [u8]) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
-    act(pc) { mut c => try c.connection.send_data(channel, false, data.to_vec(), std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.send_data(channel, false, data.to_vec(), std.sys.Clock.now()), mut c) }?
 }
 
 /// buffered_amount returns the bytes of a channel that the remote peer has not acknowledged.
@@ -35,6 +35,6 @@ pub fn PeerConnection.set_buffered_amount_low_threshold(pc: PeerConnection, chan
 
 /// close_data_channel closes a channel after its queued messages. Another call does nothing.
 pub fn PeerConnection.close_data_channel(pc: PeerConnection, channel: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
-    act(pc) { mut c => try c.connection.close_data_channel(channel, std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.close_data_channel(channel, std.sys.Clock.now()), mut c) }?
 }
 

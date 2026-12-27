@@ -93,14 +93,14 @@ pub fn PeerConnection.graceful_close(pc: PeerConnection) -> bool needs { std.sys
 pub fn PeerConnection.create_offer(pc: PeerConnection, options: peer.OfferOptions) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     let random = random_bytes(ice.RANDOM_BYTES)?
-    act(pc) { mut c => try c.connection.create_offer(options, random) }?
+    act(pc) { mut c => carried(try c.connection.create_offer(options, random), mut c) }?
 }
 
 /// create_answer describes what this peer accepts of the open offer. It changes nothing until set_local_description.
 pub fn PeerConnection.create_answer(pc: PeerConnection) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     let random = random_bytes(ice.RANDOM_BYTES)?
-    act(pc) { mut c => try c.connection.create_answer(random) }?
+    act(pc) { mut c => carried(try c.connection.create_answer(random), mut c) }?
 }
 
 /// set_local_description applies the newest offer or answer of this peer, or takes the open offer back. An empty text stands for the newest one.
@@ -109,20 +109,20 @@ pub fn PeerConnection.create_answer(pc: PeerConnection) -> jsep.SessionDescripti
 pub fn PeerConnection.set_local_description(pc: PeerConnection, d: jsep.SessionDescription)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     start(pc)?
-    act(pc) { mut c => try c.connection.set_local_description(d, std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.set_local_description(d, std.sys.Clock.now()), mut c) }?
 }
 
 /// set_remote_description applies a description of the remote peer. A failed call changes nothing.
 pub fn PeerConnection.set_remote_description(pc: PeerConnection, d: jsep.SessionDescription)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     start(pc)?
-    act(pc) { mut c => try c.connection.set_remote_description(d, std.sys.Clock.now()) }?
+    act(pc) { mut c => carried(try c.connection.set_remote_description(d, std.sys.Clock.now()), mut c) }?
 }
 
 /// add_ice_candidate offers a candidate of the remote peer. An empty one says that no more follow.
 pub fn PeerConnection.add_ice_candidate(pc: PeerConnection, candidate: peer.IceCandidate)
     needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
-    act(pc) { mut c => try c.connection.add_ice_candidate(candidate) }?
+    act(pc) { mut c => carried(try c.connection.add_ice_candidate(candidate), mut c) }?
 }
 
 /// configuration returns the configuration with the certificate that the connection uses.
@@ -208,13 +208,16 @@ priv fn as_text(d: Option<jsep.Description>) -> Option<jsep.SessionDescription> 
     .Some(jsep.SessionDescription.of(known))
 }
 
-/// act runs one call on the state machine and carries out what follows from it, even if the call fails.
-///
-/// Another task may use the connection between the two, but the effects keep their order in its queue.
-priv fn act<R>(pc: PeerConnection, call: (mut Core) -> Result<R, rtcerr.Error>) -> R needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+/// act runs one call under the lock of the connection. The call ends with carried.
+priv fn act<R>(pc: PeerConnection, call: (mut Core) -> Result<R, rtcerr.Error>) -> R needs { blood_crypto.Native } fails { rtcerr.Error } {
     let result = pc.core.with_mutex(call)
-    pc.core.with_mutex { mut c => carry_out(mut c, std.sys.Clock.now()) }
     result?
+}
+
+/// carried carries out what follows from a call on the state machine, even if it failed, and returns its result.
+priv fn carried<R>(move result: Result<R, rtcerr.Error>, mut c: Core) -> Result<R, rtcerr.Error> needs { std.sys.Clock, blood_crypto.Native } {
+    carry_out(mut c, std.sys.Clock.now())
+    result
 }
 
 /// start makes the ICE agent and the task of the connection before its first description.

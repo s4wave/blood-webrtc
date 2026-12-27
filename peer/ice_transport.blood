@@ -50,20 +50,22 @@ pub fn IceTransport.selected_pair(t: IceTransport) -> view Option<CandidatePair>
 /// is_restart reports whether credentials of the remote peer begin a new session.
 priv fn is_restart(t: IceTransport, remote: ice.Credentials) -> bool { t.remote is .Some(old) && old != remote }
 
-/// start_ice begins or restarts the session after both peers have described it.
-priv fn start_ice(mut t: IceTransport, remote: ice.Credentials, controlling: bool, mut effects: Vec<Effect>) {
+/// start_ice begins or restarts the session after both peers have described it, and reports whether the local candidates come anew.
+priv fn start_ice(mut t: IceTransport, remote: ice.Credentials, controlling: bool, mut effects: Vec<Effect>) -> bool {
     // The same credentials continue the session.
     let next = std.mem.take(mut t.next_local)
-    if t.remote == .Some(remote.clone()) { return }
+    if t.remote == .Some(remote.clone()) { return false }
     if t.remote.is_none() { t.is_controlling = controlling }
 
     // A restart keeps the roles, as RFC 8445 section 9 asks.
     if next is .Some(local) {
         t.local = local.clone()
+        t.candidates.clear()
         effects.push(.RestartIce { local: local.clone() })
     }
     t.remote = .Some(remote.clone())
     effects.push(.StartIce { controlling: t.is_controlling, remote: remote.clone() })
+    next.is_some()
 }
 
 /// release_candidates passes on the remote candidates that waited for the end of the exchange.

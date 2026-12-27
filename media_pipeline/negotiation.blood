@@ -22,7 +22,7 @@ pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, ses
             numbers.push(.None)
             continue
         }
-        if is_refused(media) && !has_section(p, media, kind) {
+        if media.is_rejected() && !has_section(p, media, kind) {
             numbers.push(.None)
             continue
         }
@@ -31,8 +31,8 @@ pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, ses
         if p.transceivers[index].is_stopped { continue }
 
         // The section limits the codecs and announces the tracks.
-        p.transceivers[index].remote_direction = .Some(if is_refused(media) { .Inactive } else { direction_in(media) })
-        if is_refused(media) { continue }
+        p.transceivers[index].remote_direction = .Some(if media.is_rejected() { .Inactive } else { direction_in(media) })
+        if media.is_rejected() { continue }
         p.transceivers[index].accepted = .Some([f.payload_type for f in media_engine.read_formats(media)?])
         expect_tracks(mut p, index, read_tracks(media))
     }
@@ -170,9 +170,6 @@ priv fn end_transceiver<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u
     p.transceivers[index].is_stopped = true
     p.transceivers[index].current = .Some(.Inactive)
 }
-
-/// is_refused reports a section with port zero that is not merely part of a bundle, as RFC 9143 section 6 describes.
-priv fn is_refused(media: sdp.Media) -> bool { media.port == 0 && media.attribute("bundle-only").is_none() }
 
 /// direction_in returns the direction of a section, where silence means both ways.
 pub fn direction_in(media: sdp.Media) -> sdp.Direction {

@@ -28,16 +28,21 @@ pub fn Pipeline.remove_layers<I: interceptor.Interceptor>(mut p: Pipeline<I>, in
     p.transceivers[index].sender.encodings.clear()
 }
 
-/// bind_track lets a track send a layer that the peers have settled.
+/// binding returns what a track needs to send a layer that the peers have settled.
+pub fn Pipeline.binding<I>(p: Pipeline<I>, index: u64, layer: u64) -> media_pipeline.track.Binding fails { Error } {
+    // The layer must exist and send.
+    check_live(p, index)?
+    if layer >= p.transceivers[index].sender.encodings.len() { fail .NoTrack }
+    let encoding: view Encoding = p.transceivers[index].sender.encodings[layer]
+    let .Some(format) = encoding.format else { fail .NotSending }
+    media_pipeline.track.Binding { connection: p.config.connection, ssrc: encoding.numbers.ssrc, format: format.clone() }
+}
+
+/// bind_track gives the binding of a layer to a track.
 pub fn Pipeline.bind_track<I, T: media_pipeline.track.TrackLocal>(
     p: Pipeline<I>, index: u64, layer: u64, mut source: T,
 ) fails { Error, media_pipeline.track.Error } {
-    // The layer must exist and send.
-    check_live(p, index)?
-    if layer >= p.transceivers[index].sender.encodings.len() { fail Error.NoTrack }
-    let encoding: view Encoding = p.transceivers[index].sender.encodings[layer]
-    let .Some(format) = encoding.format else { fail Error.NotSending }
-    source.bind(media_pipeline.track.Binding { connection: p.config.connection, ssrc: encoding.numbers.ssrc, format: format.clone() })?
+    source.bind(p.binding(index, layer)?)?
 }
 
 /// unbind_track ends what bind_track began and reports whether the track was bound.

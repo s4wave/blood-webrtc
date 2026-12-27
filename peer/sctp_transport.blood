@@ -1,7 +1,10 @@
 /// SctpTransport carries the data channels over one association inside DTLS.
 namespace peer
 
-/// SctpTransport holds the association and all channels that ever were.
+/// MAX_CLOSED is how many closed channels stay known. A remote peer can open and close channels without end.
+priv const MAX_CLOSED: u64 = 256
+
+/// SctpTransport holds the association and its channels.
 pub struct SctpTransport {
     /// state is the progress of the association.
     priv state: SctpState
@@ -13,8 +16,14 @@ pub struct SctpTransport {
     priv is_agreed: bool
     /// associations holds the association once DTLS is connected, so it has at most one item.
     priv associations: Vec<datachannel.Channels>
-    /// channels holds the channels by their numbers.
+    /// channels holds the channels in the order of their numbers.
     priv channels: Vec<DataChannel>
+    /// closed lists the numbers of closed channels in the order of their end.
+    priv closed: Vec<u64>
+    /// next_number is the number of the next channel.
+    priv next_number: u64
+    /// counts sums up the channels for the statistics.
+    priv counts: stats.PeerConnectionStats
     /// numbers finds a channel that is not closed by its id.
     priv numbers: Map<u16, u64>
     /// watched lists the channels whose queue is above its threshold.
@@ -24,17 +33,54 @@ pub struct SctpTransport {
 /// new_data returns a transport without channels.
 priv fn new_data(limits: sctp.Config, move seed: Vec<u8>) -> SctpTransport {
     SctpTransport {
-        state: .New, limits: limits.clone(), seed: move seed, is_agreed: false, associations: [], channels: [], numbers: Map.new(), watched: [],
+        state: .New, limits: limits.clone(), seed: move seed, is_agreed: false, associations: [], channels: [], closed: [], next_number: 0,
+        counts: stats.PeerConnectionStats {}, numbers: Map.new(), watched: [],
     }
 }
 
-/// data_channels returns the channels by their numbers. Closed ones keep their place.
+/// data_channels returns the channels in the order of their numbers, with the newest closed ones among them.
 pub fn Connection.data_channels(c: Connection) -> [DataChannel] { c.data.channels.view_of() }
+
+/// data_channel returns a channel by its number, or none if it never was or closed long ago.
+pub fn Connection.data_channel(c: Connection, channel: u64) -> Option<DataChannel> { .Some(c.data.channels[place_of(c.data, channel) ?? return .None].clone()) }
+
+/// place_of finds the place of a channel in the ordered list.
+priv fn place_of(d: SctpTransport, number: u64) -> Option<u64> {
+    // Half of the rest goes in every round.
+    let (low, high) = (0u64, d.channels.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if d.channels[middle].number < number { low = middle + 1 } else { high = middle }
+    }
+    if low < d.channels.len() && d.channels[low].number == number { .Some(low) } else { .None }
+}
+
+/// known_place finds a channel or refuses the call.
+priv fn known_place(d: SctpTransport, number: u64) -> u64 fails { rtcerr.Error } { place_of(d, number) ?? fail .InvalidAccess("there is no data channel $number") }
+
+/// add_channel stores a new channel and returns its place.
+priv fn add_channel(mut d: SctpTransport, move channel: DataChannel) -> u64 {
+    d.channels.push(DataChannel { number: d.next_number, ..channel })
+    d.next_number += 1
+    d.channels.len() - 1
+}
+
+/// forget_closed drops the oldest closed channels over the limit.
+priv fn forget_closed(mut d: SctpTransport) {
+    // Places move here, so nobody may hold one.
+    if d.closed.len() <= MAX_CLOSED { return }
+    let gone: Set<u64> = Set.new()
+    let kept = d.closed.len() - MAX_CLOSED / 2
+    for number in d.closed[..kept] { gone.insert(number) }
+    d.closed = d.closed[kept..].to_vec()
+    d.channels.retain { channel => !gone.contains(channel.number) }
+}
 
 /// buffered_amount returns the bytes of a channel that the remote peer has not acknowledged.
 pub fn Connection.buffered_amount(c: Connection, channel: u64) -> u64 {
-    if channel >= c.data.channels.len() || c.data.associations.is_empty() { return 0 }
-    c.data.associations[0].buffered(c.data.channels[channel].id ?? return 0)
+    if c.data.associations.is_empty() { return 0 }
+    let at = place_of(c.data, channel) ?? return 0
+    c.data.associations[0].buffered(c.data.channels[at].id ?? return 0)
 }
 
 /// create_data_channel makes a channel and returns its number.
@@ -52,71 +98,73 @@ pub fn Connection.create_data_channel(mut c: Connection, options: datachannel.Op
     if c.data.state == .Closed { fail .InvalidState("the data channels have ended") }
 
     // An association that runs takes the channel at once.
-    let number = c.data.channels.len()
-    c.data.channels.push(DataChannel { options: options.clone(), id: negotiated, is_negotiated: negotiated.is_some() })
+    let at = add_channel(mut c.data, DataChannel { number: 0, options: options.clone(), id: negotiated, is_negotiated: negotiated.is_some() })
+    let number = c.data.channels[at].number
     if negotiated is .Some(id) { c.data.numbers.insert(id, number) }
     if !c.data.associations.is_empty() {
-        let result = try open_channel(mut c.data, number, now)
+        let result = try open_channel(mut c.data, at, now)
         if result is .Err(e) {
-            forget_channel(mut c.data, number)
+            forget_newest(mut c.data)
             fail from_channels(e)
         }
-        if c.data.state == .Connected { note_open(mut c, number) }
+        if c.data.state == .Connected { note_open(mut c, at) }
         pump(mut c, now)
     }
+    c.data.counts.data_channels_requested += 1
     update_needed(mut c)
     number
 }
 
-/// forget_channel removes the newest channel after its opening failed.
-priv fn forget_channel(mut d: SctpTransport, number: u64) {
-    if d.channels[number].id is .Some(id) { let _ = d.numbers.remove(id) }
-    d.channels.truncate(number)
+/// forget_newest removes the newest channel after its opening failed.
+priv fn forget_newest(mut d: SctpTransport) {
+    let last = d.channels.len() - 1
+    if d.channels[last].id is .Some(id) { let _ = d.numbers.remove(id) }
+    d.channels.truncate(last)
 }
 
 /// send_data queues a message on an open channel.
 pub fn Connection.send_data(mut c: Connection, channel: u64, is_text: bool, move data: Vec<u8>, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
     // Only an open channel has a place in the association.
-    if channel >= c.data.channels.len() { fail .InvalidAccess("there is no data channel $channel") }
-    if c.data.channels[channel].state != .Open { fail from_channels(.Closing) }
-    let id = c.data.channels[channel].id ?? fail from_channels(.UnknownChannel)
+    let at = known_place(c.data, channel)?
+    if c.data.channels[at].state != .Open { fail from_channels(.Closing) }
+    let id = c.data.channels[at].id ?? fail from_channels(.UnknownChannel)
     let size = data.len()
     let result = try c.data.associations[0].send(id, is_text, move data, now)
     if result is .Err(e) { fail from_channels(e) }
 
     // The application wants to know when the queue is short again.
-    c.data.channels[channel].messages_sent += 1
-    c.data.channels[channel].bytes_sent += size
-    let is_above = c.data.associations[0].buffered(id) > c.data.channels[channel].low_threshold
+    c.data.channels[at].messages_sent += 1
+    c.data.channels[at].bytes_sent += size
+    let is_above = c.data.associations[0].buffered(id) > c.data.channels[at].low_threshold
     if is_above && !c.data.watched.contains(channel) { c.data.watched.push(channel) }
     pump(mut c, now)
 }
 
 /// set_low_threshold chooses the queue size in bytes at which BufferedAmountLow comes. It starts at zero.
 pub fn Connection.set_low_threshold(mut c: Connection, channel: u64, threshold: u64) fails { rtcerr.Error } {
-    if channel >= c.data.channels.len() { fail .InvalidAccess("there is no data channel $channel") }
-    c.data.channels[channel].low_threshold = threshold
+    let at = known_place(c.data, channel)?
+    c.data.channels[at].low_threshold = threshold
 }
 
 /// close_data_channel closes a channel after its queued messages. Another call does nothing.
 pub fn Connection.close_data_channel(mut c: Connection, channel: u64, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
     // Closing twice is no error.
-    if channel >= c.data.channels.len() { fail .InvalidAccess("there is no data channel $channel") }
-    match c.data.channels[channel].state {
+    let at = known_place(c.data, channel)?
+    match c.data.channels[at].state {
         .Closing | .Closed => return,
         .Connecting | .Open => {}
     }
 
     // A channel that never reached the association just ends.
-    let id = c.data.channels[channel].id
+    let id = c.data.channels[at].id
     let is_started = !c.data.associations.is_empty()
     if is_started && id is .Some(known) {
-        c.data.channels[channel].state = .Closing
+        c.data.channels[at].state = .Closing
         let result = try c.data.associations[0].close(known, now)
         if result is .Err(e) { fail from_channels(e) }
         pump(mut c, now)
     } else {
-        note_closed(mut c, channel)
+        note_closed(mut c, at)
     }
 }
 
@@ -129,26 +177,26 @@ priv fn start_association(mut c: Connection, now: u64) {
     c.data.associations.push(datachannel.Channels.new(c.data.limits.clone(), role, c.data.seed))
 
     // The channels of the application come first, in their order.
-    for number in 0..c.data.channels.len() {
-        if c.data.channels[number].state != .Connecting { continue }
-        if (try open_channel(mut c.data, number, now)).is_err() { note_closed(mut c, number) }
+    for at in 0..c.data.channels.len() {
+        if c.data.channels[at].state != .Connecting { continue }
+        if (try open_channel(mut c.data, at, now)).is_err() { note_closed(mut c, at) }
     }
     c.data.associations[0].connect(now)
 }
 
 /// open_channel gives a channel of this peer to the association.
-priv fn open_channel(mut d: SctpTransport, number: u64, now: u64) fails { datachannel.Error } {
+priv fn open_channel(mut d: SctpTransport, at: u64, now: u64) fails { datachannel.Error } {
     // The application chose the id of a negotiated channel.
-    let options = d.channels[number].options.clone()
-    if d.channels[number].is_negotiated {
-        d.associations[0].open_negotiated(d.channels[number].id ?? fail .UnknownChannel, options)?
+    let options = d.channels[at].options.clone()
+    if d.channels[at].is_negotiated {
+        d.associations[0].open_negotiated(d.channels[at].id ?? fail .UnknownChannel, options)?
         return
     }
 
     // The association picks a free one.
     let id = d.associations[0].open(options, now)?
-    d.channels[number].id = .Some(id)
-    d.numbers.insert(id, number)
+    d.channels[at].id = .Some(id)
+    d.numbers.insert(id, d.channels[at].number)
 }
 
 /// carry_channel_effect does what the association asks for.
@@ -157,21 +205,24 @@ priv fn carry_channel_effect(mut c: Connection, move effect: datachannel.Effect,
         .Transmit(packet) => { if (try c.secure[0].transport.send(packet)).is_err() { return } }
         .Connected => {
             c.data.state = .Connected
-            for number in 0..c.data.channels.len() { if c.data.channels[number].state == .Connecting { note_open(mut c, number) } }
+            for at in 0..c.data.channels.len() { if c.data.channels[at].state == .Connecting { note_open(mut c, at) } }
         }
         .Opened { id, options } => {
-            let number = c.data.channels.len()
-            c.data.channels.push(DataChannel { options: move options, id: .Some(id), is_remote: true, state: .Open, was_open: true })
+            let at = add_channel(mut c.data, DataChannel { number: 0, options: move options, id: .Some(id), is_remote: true, state: .Open, was_open: true })
+            let number = c.data.channels[at].number
             c.data.numbers.insert(id, number)
+            c.data.counts.data_channels_accepted += 1
+            c.data.counts.data_channels_opened += 1
             c.events.push(.DataChannelAnnounced { channel: number })
         }
         .Message { id, text, data } => {
             let number = c.data.numbers.get_cloned(id) ?? return
-            c.data.channels[number].messages_received += 1
-            c.data.channels[number].bytes_received += data.len()
+            let at = place_of(c.data, number) ?? return
+            c.data.channels[at].messages_received += 1
+            c.data.channels[at].bytes_received += data.len()
             c.events.push(.DataChannelMessage { channel: number, is_text: text, data: move data })
         }
-        .ChannelClosed(id) => { if c.data.numbers.get_cloned(id) is .Some(number) { note_closed(mut c, number) } }
+        .ChannelClosed(id) => { note_closed(mut c, place_of(c.data, c.data.numbers.get_cloned(id) ?? return) ?? return) }
         .Closed(_) => {
             // A graceful close goes on with DTLS.
             end_channels(mut c)
@@ -181,18 +232,22 @@ priv fn carry_channel_effect(mut c: Connection, move effect: datachannel.Effect,
 }
 
 /// note_open reports that a channel of this peer carries messages.
-priv fn note_open(mut c: Connection, number: u64) {
-    c.data.channels[number].state = .Open
-    c.data.channels[number].was_open = true
-    c.events.push(.DataChannelOpened { channel: number })
+priv fn note_open(mut c: Connection, at: u64) {
+    c.data.channels[at].state = .Open
+    c.data.channels[at].was_open = true
+    c.data.counts.data_channels_opened += 1
+    c.events.push(.DataChannelOpened { channel: c.data.channels[at].number })
 }
 
 /// note_closed reports the end of a channel, whose id may serve again.
-priv fn note_closed(mut c: Connection, number: u64) {
+priv fn note_closed(mut c: Connection, at: u64) {
     // Each channel ends once.
-    if c.data.channels[number].state == .Closed { return }
-    c.data.channels[number].state = .Closed
-    if c.data.channels[number].id is .Some(id) { let _ = c.data.numbers.remove(id) }
+    if c.data.channels[at].state == .Closed { return }
+    c.data.channels[at].state = .Closed
+    if c.data.channels[at].was_open { c.data.counts.data_channels_closed += 1 }
+    if c.data.channels[at].id is .Some(id) { let _ = c.data.numbers.remove(id) }
+    let number = c.data.channels[at].number
+    c.data.closed.push(number)
     c.data.watched.retain { other => other != number }
     c.events.push(.DataChannelClosed { channel: number })
 }
@@ -200,7 +255,7 @@ priv fn note_closed(mut c: Connection, number: u64) {
 /// end_channels closes everything that the association carried.
 priv fn end_channels(mut c: Connection) {
     c.data.state = .Closed
-    for number in 0..c.data.channels.len() { note_closed(mut c, number) }
+    for at in 0..c.data.channels.len() { note_closed(mut c, at) }
 }
 
 /// report_low_queues tells the application which queues fell to their threshold. It looks only at queues that were above it.
@@ -209,7 +264,8 @@ priv fn report_low_queues(mut c: Connection) {
     if c.data.watched.is_empty() { return }
     let kept: Vec<u64> = []
     for number in move std.mem.take(mut c.data.watched) {
-        if c.buffered_amount(number) > c.data.channels[number].low_threshold { kept.push(number) } else { c.events.push(.BufferedAmountLow { channel: number }) }
+        let at = place_of(c.data, number) ?? continue
+        if c.buffered_amount(number) > c.data.channels[at].low_threshold { kept.push(number) } else { c.events.push(.BufferedAmountLow { channel: number }) }
     }
     c.data.watched = move kept
 }

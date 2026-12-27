@@ -117,8 +117,9 @@ pub fn MediaEngine.parameters(e: MediaEngine, kind: MediaKind, direction: sdp.Di
 /// apply_remote settles the codecs and extensions with the media sections of a remote description.
 pub fn MediaEngine.apply_remote(mut e: MediaEngine, session: sdp.Session) fails { Error } {
     for media in session.media {
-        // Only the first section of a kind settles its codecs, but every section may add extensions.
+        // Only the first section of a kind that is not rejected settles its codecs, but every section may add extensions.
         let .Some(kind) = MediaKind.parse(media.kind) else { continue }
+        if media.is_rejected() { continue }
         let settled = e.is_agreed(kind)
         e.extensions.negotiate(read_extensions(media), kind)
         if settled && !e.every_section { continue }

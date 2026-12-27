@@ -44,6 +44,9 @@ pub fn Media.attribute(m: Media, key: str) -> Option<str> {
     find_attribute(m.attributes, key)
 }
 
+/// is_rejected reports a section that carries nothing. Port zero also stands in sections that only a bundle carries, as RFC 9143 section 6 describes.
+pub fn Media.is_rejected(m: Media) -> bool { m.port == 0 && m.attribute(ATTR_BUNDLE_ONLY).is_none() }
+
 /// add_property appends the attribute "a=key".
 pub fn Media.add_property(mut m: Media, key: str) {
     m.attributes.push(Attribute { key: key.clone() })

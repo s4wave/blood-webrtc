@@ -1,0 +1,22 @@
+/// PacketBuffer keeps the packets of a track until connections send them.
+namespace media_pipeline.track
+
+/// PacketBuffer lets one frame go out over several connections, none of which the track has to know.
+pub struct PacketBuffer {
+    /// packets holds each packet with the number of its connection.
+    priv packets: Vec<(u64, rtp.Packet)>
+}
+
+/// new returns an empty buffer.
+pub fn PacketBuffer.new() -> PacketBuffer { PacketBuffer { packets: [] } }
+
+/// packets_for returns the packets for one connection in their order.
+pub fn PacketBuffer.packets_for(b: PacketBuffer, connection: u64) -> Vec<rtp.Packet> {
+    [entry.1.clone() for entry in b.packets if entry.0 == connection]
+}
+
+impl TrackWriter for PacketBuffer {
+    /// write_rtp stores a packet.
+    fn write_rtp(mut x: Self, connection: u64, move packet: rtp.Packet, _now: u64) fails { Error, rtp.Error } { x.packets.push((connection, move packet)) }
+}
+

@@ -70,6 +70,9 @@ pub const ATTR_EXTMAP_ALLOW_MIXED: str = "extmap-allow-mixed"
 /// ATTR_CRYPTEX offers encrypted RTP header extensions.
 pub const ATTR_CRYPTEX: str = "cryptex"
 
+/// ATTR_BUNDLE_ONLY marks a section with port zero that exists only inside its bundle.
+pub const ATTR_BUNDLE_ONLY: str = "bundle-only"
+
 /// SEMANTIC_LIP_SYNC groups media sections for lip synchronization.
 pub const SEMANTIC_LIP_SYNC: str = "LS"
 

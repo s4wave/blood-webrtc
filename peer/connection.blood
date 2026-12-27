@@ -109,6 +109,17 @@ pub fn Connection.dtls_role(c: Connection) -> Option<dtls.Role> { if c.secure.le
 /// sctp_state returns the progress of the association that carries the data channels.
 pub fn Connection.sctp_state(c: Connection) -> SctpState { c.data.state }
 
+/// max_message_size returns the largest message that the remote peer takes, as far as it is known.
+pub fn Connection.max_message_size(c: Connection) -> u64 { c.data.limits.max_send }
+
+/// can_trickle reports whether the remote peer takes candidates after its description, or none before one.
+pub fn Connection.can_trickle(c: Connection) -> Option<bool> {
+    let remote = c.signaling.remote().to_owned()
+    let description = move remote ?? return .None
+    let transport: Option<jsep.RemoteTransport> = try jsep.read_transport(description.session)
+    transport.map { move t => t.can_trickle }
+}
+
 /// transceivers returns the media transceivers by their numbers. Stopped ones keep their place.
 pub fn Connection.transceivers(c: Connection) -> [media_pipeline.Transceiver] { c.pipeline.transceivers() }
 
@@ -120,7 +131,7 @@ pub fn Connection.take_events(mut c: Connection) -> Vec<Event> { std.mem.take(mu
 
 /// local_candidate stores a candidate that the ICE agent found, and gives it to the application.
 pub fn Connection.local_candidate(mut c: Connection, move candidate: ice.Candidate) {
-    // A restart offers the known addresses again.
+    // Two ways can lead to the same address.
     let text = candidate.text()
     if c.state == .Closed || c.ice.candidates.any({ known => known.text() == text }) { return }
     c.ice.candidates.push(move candidate)
@@ -289,6 +300,7 @@ priv fn pump(mut c: Connection, now: u64) needs { blood_crypto.Native } {
         if !has_moved { break }
     }
     report_low_queues(mut c)
+    forget_closed(mut c.data)
 }
 
 /// transmit hands a datagram to the host.

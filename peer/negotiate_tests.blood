@@ -68,6 +68,7 @@ test "an ICE restart keeps the session and its data" {
             // Either side can restart.
             negotiate(mut b, mut a, OfferOptions { ice_restart: true }, now)?
             run(mut a, mut b, mut now, now + SECOND)
+            assert (a.events.count { e => e is .CandidateFound { .. } }) == 2 && a.c.ice_transport().gathering_state() == .Complete
             assert a.starts == 2 && b.starts == 2 && a.local.ufrag != before && a.c.state() == .Connected && b.c.state() == .Connected
             assert flows(mut a, mut b, 2, mut now)?
             negotiate(mut a, mut b, OfferOptions { ice_restart: true }, now)?
@@ -186,6 +187,56 @@ test "a description that does not fit changes nothing" {
             a.c.set_remote_description(answer, now)?
             run(mut a, mut b, mut now, now + SECOND)
             assert a.c.state() == .Connected && b.c.state() == .Connected
+        }?
+    }
+}
+
+test "a peer without the codecs rejects a section and keeps the others" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            // The answer rejects the video, whose section keeps its place in later exchanges.
+            let video = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(offer, now)?
+            let foreign = jsep.SessionDescription { kind: .Offer, sdp: offer.sdp.replace("/90000", "/90001") }
+            b.c.set_remote_description(foreign, now)?
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            assert answer.sdp.contains("m=video 0 UDP/TLS/RTP/SAVPF 0") && answer.sdp.contains("a=group:BUNDLE 1")
+            b.c.set_local_description(answer, now)?
+            a.c.set_remote_description(answer, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && a.c.sctp_state() == .Connected && a.c.transceivers()[video].current_direction() == .Some(.Inactive)
+        }?
+    }
+}
+
+test "an exchange can reject everything" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // The first answer may leave nothing to connect.
+            let video = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(offer, now)?
+            b.c.set_remote_description(jsep.SessionDescription { kind: .Offer, sdp: offer.sdp.replace("/90000", "/90001") }, now)?
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(answer, now)?
+            let bare = std.text.join(answer.sdp.split("
+").filter { line => !line.starts_with("a=ice-") }, "
+")
+            a.c.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: move bare }, now)?
+            assert a.c.signaling().state() == .Stable && a.c.transceivers()[video].current_direction() == .Some(.Inactive) && a.c.dtls_role() == .None
+        }?
+
+        // The last section can end while the transport goes on.
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            let video = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && b.c.state() == .Connected
+            a.c.stop_transceiver(video)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && b.c.state() == .Connected && !is_waiting(a) && !is_waiting(b) && a.starts == 1
         }?
     }
 }

@@ -74,35 +74,27 @@ pub fn Connection.stop_transceiver(mut c: Connection, index: u64) fails { rtcerr
     update_needed(mut c)
 }
 
-/// bind_track lets a track send a layer that the peers have settled.
-pub fn Connection.bind_track<T: media_pipeline.track.TrackLocal>(c: Connection, index: u64, layer: u64, mut source: T) fails { rtcerr.Error } {
-    try { c.pipeline.bind_track(index, layer, mut source)? } catch {
-        media_pipeline.track.Error.UnsupportedCodec => { fail .InvalidAccess("the track has another codec than the transceiver") },
-        media_pipeline.track.Error.NoPayloader => { fail .NotSupported("the codec has no payloader") },
-        media_pipeline.track.Error.NotBound => { fail .InvalidState("the layer does not send") },
-        e => { fail from_pipeline(e) },
+/// binding returns what a track needs to send a layer that the peers have settled.
+pub fn Connection.binding(c: Connection, index: u64, layer: u64) -> media_pipeline.track.Binding fails { rtcerr.Error } {
+    let found = try c.pipeline.binding(index, layer)
+    match move found {
+        .Ok(binding) => binding,
+        .Err(e) => { fail from_pipeline(e) },
     }
 }
 
-/// unbind_track ends what bind_track began and reports whether the track was bound.
-pub fn Connection.unbind_track<T: media_pipeline.track.TrackLocal>(c: Connection, index: u64, layer: u64, mut source: T) -> bool {
-    c.pipeline.unbind_track(index, layer, mut source)
-}
-
-/// write_sample sends a frame of a track that is bound to this connection alone.
-pub fn Connection.write_sample(mut c: Connection, mut source: media_pipeline.track.StaticSample, sample: media_pipeline.track.Sample, now: u64)
+/// write_packets sends the packets that tracks have written for this connection.
+pub fn Connection.write_packets(mut c: Connection, packets: media_pipeline.track.PacketBuffer, now: u64)
     needs { blood_crypto.Native } fails { rtcerr.Error } {
-    let written: Option<()> = try { source.write_sample(sample, mut c.pipeline, now + c.unix_offset)? }
-    if written.is_none() { fail .Operation("the sample could not be sent") }
+    // The packets before a refused one are on their way.
+    check_open(c)?
+    let is_refused = false
+    for packet in move packets.packets_for(c.config.connection) {
+        let written: Option<()> = try c.pipeline.write_rtp(move packet, now + c.unix_offset)
+        if written.is_none() { is_refused = true }
+    }
     pump(mut c, now)
-}
-
-/// write_rtp sends a packet of a track that is bound to this connection alone.
-pub fn Connection.write_rtp(mut c: Connection, source: media_pipeline.track.StaticRtp, move packet: rtp.Packet, now: u64)
-    needs { blood_crypto.Native } fails { rtcerr.Error } {
-    let written: Option<()> = try { source.write_rtp(move packet, mut c.pipeline, now + c.unix_offset)? }
-    if written.is_none() { fail .Operation("the packet could not be sent") }
-    pump(mut c, now)
+    if is_refused { fail .InvalidState("the track is not bound to a stream that sends") }
 }
 
 /// write_rtcp sends control packets in one datagram.

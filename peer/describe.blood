@@ -54,7 +54,7 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
         shared = jsep.bundled_mids(base.session)
         for media in base.session.media {
             let mid = jsep.mid_of(media)
-            if media.kind == jsep.KIND_DATA && !jsep.is_rejected(media) {
+            if media.kind == jsep.KIND_DATA && !media.is_rejected() {
                 has_data = true
                 draft.session.media.push(local.new_data_section(mid))
             } else if transceiver_named(c, mid) is .Some(index) {
@@ -75,13 +75,13 @@ pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random:
     if !has_data && wants_data(c) { draft.session.media.push(local.new_data_section("$next")) }
 
     // A strict bundle keeps new sections off ports of their own.
-    let bundled = [jsep.mid_of(media) for media in draft.session.media if !jsep.is_rejected(media)]
+    let bundled = [jsep.mid_of(media) for media in draft.session.media if !media.is_rejected()]
     if c.config.bundle_policy == .MaxBundle {
         for i in 0..draft.session.media.len() {
             let mid = jsep.mid_of(draft.session.media[i])
-            if jsep.is_rejected(draft.session.media[i]) || mid == bundled[0] || shared.contains(mid) { continue }
+            if draft.session.media[i].is_rejected() || mid == bundled[0] || shared.contains(mid) { continue }
             draft.session.media[i].port = 0
-            draft.session.media[i].add_property(jsep.ATTR_BUNDLE_ONLY)
+            draft.session.media[i].add_property(sdp.ATTR_BUNDLE_ONLY)
         }
     }
     local.finish_session(true, bundled, mut draft.session)
@@ -117,7 +117,7 @@ pub fn Connection.create_answer(mut c: Connection, random: [u8]) -> jsep.Session
         let mid = jsep.mid_of(media)
         let has_transport = if offered.is_empty() { i == 0 } else { offered.contains(mid) }
         let transceiver = c.exchange.transceivers[i]
-        if !has_transport || jsep.is_rejected(media) {
+        if !has_transport || media.is_rejected() {
             if transceiver is .Some(index) { draft.sections.push(DraftSection { transceiver: index, mid, direction: .Inactive, is_rejected: true }) }
             draft.session.media.push(jsep.new_rejected_section(media))
         } else if media.kind == jsep.KIND_DATA {

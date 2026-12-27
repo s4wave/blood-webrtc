@@ -35,7 +35,7 @@ pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescr
     if d.kind == .Rollback { return roll_back(mut c, .Remote)? }
     let description = d.parse()?
     jsep.check_sections(description.session)?
-    let remote = jsep.read_transport(description.session)?
+    let remote = read_remote(c, description)?
     if d.kind == .Offer { check_offer(c, remote)? } else { check_remote_answer(c, description.session, remote)? }
 
     // The codecs can still be wrong.
@@ -48,18 +48,20 @@ pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescr
     if d.kind == .Offer {
         c.exchange.checkpoint = .Some(move before)
         c.exchange.transceivers = transceivers.clone()
-        c.ice.waiting = remote.candidates.clone()
-        c.exchange.remote = .Some(move remote)
-    } else {
+        if remote is .Some(transport) { c.ice.waiting = transport.candidates.clone() }
+        c.exchange.remote = move remote
+    } else if move remote is .Some(transport) {
         // In an answer the other side states its role.
-        let role: dtls.Role = if remote.setup == .Passive { .Client } else { .Server }
-        let prepared = try prepare_secure(mut c, role, remote.fingerprints)
+        let role: dtls.Role = if transport.setup == .Passive { .Client } else { .Server }
+        let prepared = try prepare_secure(mut c, role, transport.fingerprints)
         if prepared is .Err(e) {
             c.pipeline.restore(move before)
             fail e
         }
-        c.ice.waiting.append_cloned(remote.candidates)
-        connect(mut c, remote, true, jsep.data_section(description.session).is_some(), now)
+        c.ice.waiting.append_cloned(transport.candidates)
+        connect(mut c, transport, true, jsep.data_section(description.session).is_some(), now)
+    } else {
+        c.pipeline.settle(now + c.unix_offset)
     }
     apply_description(mut c, .Remote, move description)?
     pump(mut c, now)
@@ -100,8 +102,27 @@ priv fn is_unknown_kind(line: str) -> bool {
     (transport != "udp" && transport != "tcp") || !["host", "srflx", "prflx", "relay"].any({ kind => kind == words[7] })
 }
 
+/// read_remote reads the transport of a remote description. An answer that rejects everything before there is a transport has none.
+priv fn read_remote(c: Connection, d: jsep.Description) -> Option<jsep.RemoteTransport> fails { rtcerr.Error } {
+    // Rejected sections say nothing about the transport, so a running one goes on.
+    if !jsep.is_dead(d.session) { return .Some(jsep.read_transport(d.session)?) }
+    if c.secure.len_linear() > 0 {
+        if c.ice.remote is .Some(credentials) {
+            let setup: sdp.ConnectionRole = if c.secure[0].role == .Client { .Passive } else { .Active }
+            return .Some(jsep.RemoteTransport {
+                credentials: credentials.clone(), candidates: [], fingerprints: c.secure[0].expected.clone(), setup, is_lite: false, can_trickle: true,
+                max_message_size: jsep.DEFAULT_MAX_MESSAGE_SIZE,
+            })
+        }
+    }
+    if d.kind == .Offer { fail .InvalidAccess("the offer rejects everything") }
+    .None
+}
+
 /// check_offer refuses an offer that does not fit the transport of the connection.
-priv fn check_offer(c: Connection, remote: jsep.RemoteTransport) fails { rtcerr.Error } {
+priv fn check_offer(c: Connection, wanted: Option<jsep.RemoteTransport>) fails { rtcerr.Error } {
+    // The first exchange settles the roles for good.
+    let remote = wanted.clone() ?? return
     check_certificate(c, remote)?
     if c.dtls_role().is_some() { return }
     let is_taken = match c.config.answering_role {
@@ -113,13 +134,7 @@ priv fn check_offer(c: Connection, remote: jsep.RemoteTransport) fails { rtcerr.
 }
 
 /// check_remote_answer refuses an answer that does not fit the offer of this peer.
-priv fn check_remote_answer(c: Connection, session: sdp.Session, remote: jsep.RemoteTransport) fails { rtcerr.Error } {
-    // The answer decides who starts the handshake, as RFC 8842 section 5.3 demands.
-    if remote.setup != .Active && remote.setup != .Passive { fail .InvalidAccess("the answer does not choose a DTLS role") }
-    if c.dtls_role() is .Some(role) {
-        if (remote.setup == .Passive) != (role == .Client) { fail .InvalidAccess("the answer changes the DTLS roles") }
-    }
-
+priv fn check_remote_answer(c: Connection, session: sdp.Session, wanted: Option<jsep.RemoteTransport>) fails { rtcerr.Error } {
     // Both descriptions have the same sections.
     let pending = c.signaling.pending_local().to_owned()
     let offer = move pending ?? fail .InvalidState("there is no local offer")
@@ -130,6 +145,13 @@ priv fn check_remote_answer(c: Connection, session: sdp.Session, remote: jsep.Re
         for layer in media_engine.read_layers(session.media[i]) {
             if !offered.any({ o => o.rid == layer.rid }) { fail .InvalidAccess("the answer adds the layer ${layer.rid}") }
         }
+    }
+
+    // What follows is about the transport.
+    let remote = wanted.clone() ?? return
+    if remote.setup != .Active && remote.setup != .Passive { fail .InvalidAccess("the answer does not choose a DTLS role") }
+    if c.dtls_role() is .Some(role) {
+        if (remote.setup == .Passive) != (role == .Client) { fail .InvalidAccess("the answer changes the DTLS roles") }
     }
 
     // Both peers restart ICE or neither does.
@@ -181,7 +203,7 @@ priv fn accept(mut c: Connection, draft: Draft, now: u64) needs { blood_crypto.N
 /// connect puts what both peers have described into effect.
 priv fn connect(mut c: Connection, remote: jsep.RemoteTransport, controlling: bool, has_data: bool, now: u64) needs { blood_crypto.Native } {
     // The path comes first.
-    start_ice(mut c.ice, remote.credentials, controlling, mut c.effects)
+    if start_ice(mut c.ice, remote.credentials, controlling, mut c.effects) { set_gathering(mut c, .Gathering) }
     release_candidates(mut c.ice, mut c.effects)
     begin_handshake(mut c)
 
@@ -241,7 +263,7 @@ priv fn needs_exchange(c: Connection) -> bool {
         // A section outlives its transceiver only until the next exchange.
         let at = jsep.section_named(local.session, t.mid() ?? "")
         if t.is_stopped() {
-            if at is .Some(i) { if !jsep.is_rejected(local.session.media[i]) && !jsep.is_rejected(remote.session.media[i]) { return true } }
+            if at is .Some(i) { if !local.session.media[i].is_rejected() && !remote.session.media[i].is_rejected() { return true } }
             continue
         }
         let i = at ?? return true
@@ -251,7 +273,7 @@ priv fn needs_exchange(c: Connection) -> bool {
         let encodings = t.sender().encodings()
         if media_pipeline.sends(t.direction()) && !encodings.is_empty() {
             let name = "${encodings[0].info.stream_id} ${encodings[0].info.id}"
-            if media.attribute(sdp.ATTR_MSID) != .Some(name) && !jsep.is_rejected(media) { return true }
+            if media.attribute(sdp.ATTR_MSID) != .Some(name) && !media.is_rejected() { return true }
         }
 
         // An offer may have got less than it asked for, and that settles the question.

@@ -80,7 +80,7 @@ test "a remote description names its transport" {
     let t = read_transport(session)?
     assert t.credentials.ufrag == "abcd" && t.candidates.len() == 1 && t.fingerprints.len() == 1
     assert t.setup == .Active && t.can_trickle && !t.is_lite && t.max_message_size == 1000
-    assert !is_rejected(session.media[1]) && data_section(session) == .Some(2) && section_named(session, "3") == .None
+    assert !session.media[1].is_rejected() && data_section(session) == .Some(2) && section_named(session, "3") == .None
 }
 
 test "a broken remote description is refused with its reason" {
@@ -126,7 +126,7 @@ test "what a local transport writes a remote transport reads" {
         session.media.push(new_rejected_section(parse_as(.Offer, sample_offer())?.session.media[0]))
         session.media.push(local.new_data_section("2"))
         local.finish_session(true, ["2"], mut session)
-        assert local.with_candidates(session) == session && is_rejected(session.media[0]) && session.media[0].formats == ["111"]
+        assert local.with_candidates(session) == session && session.media[0].is_rejected() && session.media[0].formats == ["0"]
         local.candidates = told.candidates.clone()
         local.is_gathered = true
         let described = local.with_candidates(local.with_candidates(session))

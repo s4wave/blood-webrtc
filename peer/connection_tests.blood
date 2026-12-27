@@ -49,19 +49,23 @@ priv fn random(mut s: Side, size: u64) -> Vec<u8> {
     Vec.from_fn(size, { i => first.wrapping_add((i * 7).to_u8()) })
 }
 
+/// gather finds the one address of a side.
+priv fn gather(mut s: Side) {
+    s.c.local_candidate(ice.Candidate.from_socket(.Host, .Udp, .None, std.sys.SocketAddr.localhost(4000 + s.local.ufrag.byte(0).to_u16())))
+    s.c.gathering_done()
+}
+
 /// host carries out the effects of a side and returns the datagrams.
 priv fn host(mut s: Side) -> Vec<Vec<u8>> {
     let sent: Vec<Vec<u8>> = []
     for effect in move s.c.take_effects() {
         match move effect {
             .Transmit(packet) => sent.push(move packet),
-            .Gather => {
-                s.c.local_candidate(ice.Candidate.from_socket(.Host, .Udp, .None, std.sys.SocketAddr.localhost(4000 + s.local.ufrag.byte(0).to_u16())))
-                s.c.gathering_done()
-            }
+            .Gather => gather(mut s),
             .RestartIce(local) => {
                 s.local = move local
                 s.remote = .None
+                gather(mut s)
             }
             .StartIce { controlling, remote } => {
                 s.controlling = controlling
@@ -151,6 +155,15 @@ priv fn messages(s: Side, number: u64) -> Vec<Vec<u8>> {
     found
 }
 
+/// send_frame sends a frame of a thirtieth of a second.
+priv fn send_frame(mut s: Side, mut source: media_pipeline.track.StaticSample, move data: Vec<u8>, now: u64)
+    needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let packets = media_pipeline.track.PacketBuffer.new()
+    let split: Option<()> = try source.write_sample(media_pipeline.track.Sample { data: move data, duration: 33_000_000 }, mut packets, 0)
+    assert split.is_some()
+    s.c.write_packets(packets, now)?
+}
+
 /// has reports whether an event came.
 priv fn has(s: Side, event: Event) -> bool { s.events.contains(event) }
 
@@ -230,14 +243,14 @@ test "media flows both ways and the report counts it" {
             assert b.c.transceivers().len() == 1 && b.c.transceivers()[right].mid() == .Some("0")
             let first = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
             let second = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
-            a.c.bind_track(left, 0, mut first)?
-            b.c.bind_track(right, 0, mut second)?
+            first.bind(a.c.binding(left, 0)?)?
+            second.bind(b.c.binding(right, 0)?)?
             run(mut a, mut b, mut now, now + SECOND)
 
             // Every frame is one packet.
             for i in 0..30u8 {
-                a.c.write_sample(mut first, media_pipeline.track.Sample { data: [16, i, 1, 2], duration: 33_000_000 }, now)?
-                b.c.write_sample(mut second, media_pipeline.track.Sample { data: [16, i, 1, 2, 3], duration: 33_000_000 }, now)?
+                send_frame(mut a, mut first, [16, i, 1, 2], now)?
+                send_frame(mut b, mut second, [16, i, 1, 2, 3], now)?
                 run(mut a, mut b, mut now, now + 33_000_000)
             }
             run(mut a, mut b, mut now, now + 3 * SECOND)
@@ -281,6 +294,33 @@ test "a peer with another certificate than signaling named gets nothing" {
             assert a.c.dtls_state() == .Failed && a.c.state() == .Failed && a.c.sctp_state() == .Closed && a.c.get_stats(now).of_kind("certificate").len() == 1
             a.c.close(now)
             assert a.c.state() == .Closed && a.c.dtls_state() == .Failed
+        }?
+    }
+}
+
+test "endless channels of a remote peer do not pile up" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // The first channel stays open while others come and go.
+            let first = a.c.create_data_channel(datachannel.Options { label: "first" }, .None, now)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            for i in 1..1001u64 {
+                let made = a.c.create_data_channel(datachannel.Options { label: "short" }, .None, now)?
+                assert made == i
+                a.c.close_data_channel(made, now)?
+                run(mut a, mut b, mut now, now + 100_000_000)
+            }
+            assert b.c.data_channels().len() <= MAX_CLOSED + 1 && b.c.data_channel(0).map({ move c => c.state() }) == .Some(.Open)
+            assert b.c.data_channel(1).is_none() && b.c.data_channel(1000).map({ move c => c.number() }) == .Some(1000) && (try b.c.send_data(1, true, [1], now)).is_err()
+
+            // The numbers go on, and the report counts all of them.
+            if b.c.get_stats(now).find("peer-connection") is .Some(.PeerConnection(s)) {
+                assert s.data_channels_opened == 1001 && s.data_channels_closed == 1000 && s.data_channels_accepted == 1001
+            } else { assert false }
+            a.c.send_data(first, true, [5], now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert messages(b, 0) == [[5]]
         }?
     }
 }

@@ -14,7 +14,7 @@ priv const REMOTE_CERTIFICATE_ID: str = "certificate-remote"
 pub fn Connection.get_stats(c: Connection, now: u64) -> stats.StatsReport {
     // Every object has an id by which others name it.
     let report = stats.StatsReport { at: now + c.unix_offset }
-    report_connection(c, mut report)
+    report.add("peer-connection", .PeerConnection(c.data.counts))
     report_transport(c, mut report)
     report_ice(c, mut report)
     report_channels(c, mut report)
@@ -32,17 +32,6 @@ pub fn Connection.get_stats(c: Connection, now: u64) -> stats.StatsReport {
     }
     for index in 0..c.pipeline.transceivers().len() { report_media(c, index, mut report) }
     report
-}
-
-/// report_connection counts the data channels.
-priv fn report_connection(c: Connection, mut report: stats.StatsReport) {
-    let counts = stats.PeerConnectionStats {}
-    for channel in c.data.channels {
-        if channel.was_open { counts.data_channels_opened += 1 }
-        if channel.was_open && channel.state == .Closed { counts.data_channels_closed += 1 }
-        if channel.is_remote { counts.data_channels_accepted += 1 } else { counts.data_channels_requested += 1 }
-    }
-    report.add("peer-connection", .PeerConnection(counts))
 }
 
 /// report_transport describes DTLS and the certificates.
@@ -114,11 +103,10 @@ priv fn describe_candidate(c: ice.Candidate) -> stats.CandidateStats {
 priv fn report_channels(c: Connection, mut report: stats.StatsReport) {
     // Channels wait in one queue together.
     let waiting: u64 = 0
-    for number in 0..c.data.channels.len() {
-        // The last state of a closed channel stays in the report.
-        let channel: view DataChannel = c.data.channels[number]
-        if channel.state != .Closed { waiting += c.buffered_amount(number) }
-        report.add("data-channel-$number", .DataChannel(stats.DataChannelStats {
+    for channel in c.data.channels {
+        // The last state of a closed channel stays in the report for a while.
+        if channel.state != .Closed { waiting += c.buffered_amount(channel.number) }
+        report.add("data-channel-${channel.number}", .DataChannel(stats.DataChannelStats {
             label: channel.options.label.clone(), protocol: channel.options.protocol.clone(), data_channel_identifier: channel.id, state: name_of(channel.state),
             messages_sent: channel.messages_sent, bytes_sent: channel.bytes_sent, messages_received: channel.messages_received, bytes_received: channel.bytes_received,
         }))

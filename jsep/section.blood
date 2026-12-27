@@ -4,21 +4,18 @@ namespace jsep
 /// KIND_DATA is the media type of the section that carries data channels.
 pub const KIND_DATA: str = "application"
 
-/// ATTR_BUNDLE_ONLY marks a section with port zero that exists only inside its bundle.
-pub const ATTR_BUNDLE_ONLY: str = "bundle-only"
-
 /// BUNDLE is the semantic of a group that shares one transport.
 priv const BUNDLE: str = "BUNDLE"
 
 /// mid_of returns the name of a section, or an empty text.
 pub fn mid_of(media: sdp.Media) -> str { media.attribute(sdp.ATTR_MID) ?? "" }
 
-/// is_rejected reports whether a section carries nothing.
-pub fn is_rejected(media: sdp.Media) -> bool { media.port == 0 && media.attribute(ATTR_BUNDLE_ONLY).is_none() }
+/// is_dead reports whether every section is rejected, so that nothing needs a transport.
+pub fn is_dead(session: sdp.Session) -> bool { !session.media.any({ media => !media.is_rejected() }) }
 
 /// data_section returns the place of the section for data channels that is not rejected.
 pub fn data_section(session: sdp.Session) -> Option<u64> {
-    session.media.find_index { media => media.kind == KIND_DATA && !is_rejected(media) }
+    session.media.find_index { media => media.kind == KIND_DATA && !media.is_rejected() }
 }
 
 /// section_named returns the place of a section by its name.
@@ -50,7 +47,7 @@ pub fn check_sections(session: sdp.Session) fails { rtcerr.Error } {
         let mid = mid_of(media)
         if mid.is_empty() { fail .InvalidAccess("a media section has no mid") }
         if !seen.insert(mid.clone()) { fail .InvalidAccess("two media sections have the mid $mid") }
-        if media.kind == KIND_DATA || is_rejected(media) { continue }
+        if media.kind == KIND_DATA || media.is_rejected() { continue }
         if media.attribute(sdp.ATTR_RTCP_MUX).is_none() { fail .InvalidAccess("section $mid has no rtcp-mux") }
     }
 }
@@ -62,6 +59,6 @@ pub fn check_answer(offer: sdp.Session, answer: sdp.Session) fails { rtcerr.Erro
     for i in 0..offer.media.len() {
         let is_same = mid_of(offer.media[i]) == mid_of(answer.media[i]) && offer.media[i].kind == answer.media[i].kind
         if !is_same { fail .InvalidAccess("section $i of the answer does not match the offer") }
-        if is_rejected(offer.media[i]) && !is_rejected(answer.media[i]) { fail .InvalidAccess("the answer revives section $i") }
+        if offer.media[i].is_rejected() && !answer.media[i].is_rejected() { fail .InvalidAccess("the answer revives section $i") }
     }
 }

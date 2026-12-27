@@ -4,6 +4,8 @@ namespace peer
 /// DataChannel carries messages in both directions. Its number in the connection never changes.
 @derive(Eq, Show)
 pub struct DataChannel {
+    /// number names the channel in the connection.
+    priv number: u64
     /// options describes the channel.
     priv options: datachannel.Options
     /// id is its number on the wire once it is known.
@@ -27,6 +29,9 @@ pub struct DataChannel {
     /// bytes_received is their size.
     priv bytes_received: u64 = 0
 }
+
+/// number returns the name of the channel in the connection.
+pub fn DataChannel.number(c: DataChannel) -> u64 { c.number }
 
 /// options returns the label, the protocol and the reliability.
 pub fn DataChannel.options(c: DataChannel) -> view datachannel.Options { c.options }

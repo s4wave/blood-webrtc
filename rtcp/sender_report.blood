@@ -1,0 +1,57 @@
+/// SenderReport states what a sender sent and maps its clock, as RFC 3550 section 6.4.1 describes.
+namespace rtcp
+
+/// SENDER_INFO_SIZE is the size of the body before the report blocks.
+priv const SENDER_INFO_SIZE: u64 = 24
+
+/// SenderReport is a report of a participant that sends media.
+@derive(Eq, Show)
+pub struct SenderReport {
+    /// ssrc identifies the sender.
+    pub ssrc: u32
+    /// ntp_time is the wall clock time of the report as a 64-bit NTP time.
+    pub ntp_time: u64 = 0
+    /// rtp_time is the same instant on the clock of the RTP timestamps.
+    pub rtp_time: u32 = 0
+    /// packet_count is the number of RTP packets sent.
+    pub packet_count: u32 = 0
+    /// octet_count is the number of payload bytes sent.
+    pub octet_count: u32 = 0
+    /// reports holds a block for each stream that the sender receives, up to 31.
+    pub reports: Vec<ReceptionReport> = []
+    /// extensions is the data that a profile adds, which marshal pads with zeros to whole words.
+    pub extensions: Vec<u8> = []
+}
+
+/// read_sender_report reads the body of a sender report.
+priv fn read_sender_report(body: [u8], count: u8) -> SenderReport fails { Error } {
+    if body.len() < SENDER_INFO_SIZE { fail .UnexpectedEnd }
+    let reports = read_reports(body, SENDER_INFO_SIZE, count)?
+    let extensions = body[SENDER_INFO_SIZE + count.to_u64() * REPORT_SIZE..].to_vec()
+    SenderReport {
+        ssrc: std.bytes.load_u32_be(body, 0),
+        ntp_time: std.bytes.load_u64_be(body, 4),
+        rtp_time: std.bytes.load_u32_be(body, 12),
+        packet_count: std.bytes.load_u32_be(body, 16),
+        octet_count: std.bytes.load_u32_be(body, 20),
+        reports: move reports,
+        extensions: move extensions,
+    }
+}
+
+/// write_sender_report appends the packet.
+priv fn write_sender_report(r: SenderReport, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the sender information.
+    let start = begin_packet(mut out, KIND_SENDER_REPORT, r.reports.len())?
+    out.push_u32_be(r.ssrc)
+    out.push_u64_be(r.ntp_time)
+    out.push_u32_be(r.rtp_time)
+    out.push_u32_be(r.packet_count)
+    out.push_u32_be(r.octet_count)
+
+    // Write the blocks and the extensions.
+    write_reports(r.reports, mut out, KIND_SENDER_REPORT)?
+    out.push_bytes(r.extensions)
+    push_zeros(mut out, start)
+    end_packet(mut out, start)?
+}

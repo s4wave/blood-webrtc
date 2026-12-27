@@ -1,0 +1,27 @@
+/// Error reports why an RTCP packet was rejected.
+namespace rtcp
+
+/// Error is a failure to read or build RTCP packets.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// UnexpectedEnd reports a packet that is shorter than its lengths and counts state.
+    UnexpectedEnd
+    /// InvalidVersion reports a packet of an RTCP version other than 2.
+    InvalidVersion { version: u8 }
+    /// InvalidPadding reports a padding count of zero or over the size of the packet body.
+    InvalidPadding
+    /// InvalidPacket reports a packet whose body breaks the format of its type, with the type.
+    InvalidPacket { kind: u8 }
+    /// InvalidField reports a value that does not fit its field, with the packet type.
+    InvalidField { kind: u8 }
+    /// TooLong reports a list, a text or a packet over the limit of the format, with the packet type.
+    TooLong { kind: u8 }
+    /// Empty reports a datagram without packets.
+    Empty
+    /// MissingReport reports a compound that does not start with a sender or receiver report.
+    MissingReport
+    /// PacketBeforeCname reports a compound with another packet before its canonical name.
+    PacketBeforeCname
+    /// MissingCname reports a compound without a canonical name.
+    MissingCname
+}

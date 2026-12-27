@@ -1,0 +1,88 @@
+/// The header states the type, count and length of each packet, as RFC 3550 section 6.4.1 describes.
+namespace rtcp
+
+/// VERSION is the RTCP version that this package reads and writes.
+pub const VERSION: u8 = 2
+
+/// MAX_COUNT is the largest number of reports, chunks or sources in one packet.
+pub const MAX_COUNT: u64 = 31
+
+/// MAX_PACKET_SIZE is the largest packet that the length field can describe.
+pub const MAX_PACKET_SIZE: u64 = 262144
+
+/// KIND_SENDER_REPORT is the packet type of a sender report.
+pub const KIND_SENDER_REPORT: u8 = 200
+
+/// KIND_RECEIVER_REPORT is the packet type of a receiver report.
+pub const KIND_RECEIVER_REPORT: u8 = 201
+
+/// KIND_SOURCE_DESCRIPTION is the packet type of a source description.
+pub const KIND_SOURCE_DESCRIPTION: u8 = 202
+
+/// KIND_GOODBYE is the packet type of a goodbye.
+pub const KIND_GOODBYE: u8 = 203
+
+/// KIND_TRANSPORT_FEEDBACK is the packet type of the transport feedback in RFC 4585.
+pub const KIND_TRANSPORT_FEEDBACK: u8 = 205
+
+/// KIND_PAYLOAD_FEEDBACK is the packet type of the payload feedback in RFC 4585.
+pub const KIND_PAYLOAD_FEEDBACK: u8 = 206
+
+/// HEADER_SIZE is the size of the header.
+priv const HEADER_SIZE: u64 = 4
+
+/// PADDING_BIT marks a packet whose last byte counts its padding.
+priv const PADDING_BIT: u8 = 32
+
+/// Frame locates one packet in a datagram.
+@derive(Copy, Eq, Show)
+priv struct Frame {
+    /// kind is the packet type.
+    priv kind: u8
+    /// count is the number of blocks in the body, or the format of a feedback packet.
+    priv count: u8
+    /// body_end is the offset after the body, without padding.
+    priv body_end: u64
+    /// end is the offset after the packet.
+    priv end: u64
+}
+
+/// read_frame reads the header at an offset and removes the padding from the body.
+priv fn read_frame(datagram: [u8], at: u64) -> Frame fails { Error } {
+    // Check the version and the length, which counts 4-byte words after the first.
+    if datagram.len() < at + HEADER_SIZE { fail .UnexpectedEnd }
+    if datagram[at] >> 6 != VERSION { fail .InvalidVersion { version: datagram[at] >> 6 } }
+    let end = at + (std.bytes.load_u16_be(datagram, at + 2).to_u64() + 1) * 4
+    if datagram.len() < end { fail .UnexpectedEnd }
+
+    // The last byte counts the padding and is part of it.
+    let padding: u64 = 0
+    if datagram[at] & PADDING_BIT != 0 {
+        padding = datagram[end - 1].to_u64()
+        if padding == 0 || padding > end - at - HEADER_SIZE { fail .InvalidPadding }
+    }
+    Frame { kind: datagram[at + 1], count: datagram[at] & 31, body_end: end - padding, end }
+}
+
+/// begin_packet writes a header without a length and returns its offset.
+priv fn begin_packet(mut out: std.bytes.Bytes, kind: u8, count: u64) -> u64 fails { Error } {
+    // The caller fills in the length when it is known.
+    if count > MAX_COUNT { fail .TooLong { kind } }
+    let start = out.len()
+    out.push_byte((VERSION << 6) | count.to_u8())
+    out.push_byte(kind)
+    out.push_u16_be(0)
+    start
+}
+
+/// end_packet writes the length of the packet that begin_packet started, whose size is a multiple of 4.
+priv fn end_packet(mut out: std.bytes.Bytes, start: u64) fails { Error } {
+    let size = out.len() - start
+    if size > MAX_PACKET_SIZE { fail .TooLong { kind: out.byte(start + 1) } }
+    out.put_u16_be(start + 2, (size / 4 - 1).to_u16())
+}
+
+/// push_zeros appends zeros until the packet from start is a multiple of 4 bytes.
+priv fn push_zeros(mut out: std.bytes.Bytes, start: u64) {
+    while (out.len() - start) % 4 != 0 { out.push_byte(0) }
+}

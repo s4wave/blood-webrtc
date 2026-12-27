@@ -1,0 +1,65 @@
+/// BitrateEstimate is the REMB message, which draft-alvestrand-rmcat-remb-03 describes.
+namespace rtcp
+
+/// FORMAT_APPLICATION is the feedback format of application messages, of which REMB is one.
+pub const FORMAT_APPLICATION: u8 = 15
+
+/// REMB_IDENTIFIER is the text REMB that tells the message from other application messages.
+priv const REMB_IDENTIFIER: u32 = 0x5245_4d42
+
+/// MAX_MANTISSA is the largest 18-bit mantissa.
+priv const MAX_MANTISSA: u64 = 0x3_ffff
+
+/// BitrateEstimate is the total bitrate that a receiver can take on some streams.
+@derive(Eq, Show)
+pub struct BitrateEstimate {
+    /// sender_ssrc identifies the receiver that made the estimate.
+    pub sender_ssrc: u32
+    /// bitrate is the limit in bits per second, which marshal rounds down to 18 significant bits.
+    pub bitrate: u64
+    /// ssrcs lists up to 255 streams that share the bitrate.
+    pub ssrcs: Vec<u32> = []
+}
+
+/// is_bitrate_estimate reports whether the body of an application message carries the REMB identifier.
+priv fn is_bitrate_estimate(body: [u8]) -> bool {
+    body.len() >= 12 && std.bytes.load_u32_be(body, 8) == REMB_IDENTIFIER
+}
+
+/// read_bitrate_estimate reads the body of a REMB message.
+priv fn read_bitrate_estimate(body: [u8]) -> BitrateEstimate fails { Error } {
+    // Check the size against the count of streams, and the media source, which is always zero.
+    if body.len() < 16 { fail .UnexpectedEnd }
+    if body.len() != 16 + body[12].to_u64() * 4 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
+    if std.bytes.load_u32_be(body, 4) != 0 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
+
+    // A rate over 64 bits means no limit, so it becomes the largest rate.
+    let exponent = (body[13] >> 2).to_u64()
+    let mantissa = std.bytes.load_u24_be(body, 13).to_u64() & MAX_MANTISSA
+    let fits = mantissa <= u64.MAX >> exponent
+    let estimate = BitrateEstimate { sender_ssrc: std.bytes.load_u32_be(body, 0), bitrate: if fits { mantissa << exponent } else { u64.MAX } }
+
+    // Read the streams.
+    for i in 4..body.len() / 4 { estimate.ssrcs.push(std.bytes.load_u32_be(body, i * 4)) }
+    estimate
+}
+
+/// write_bitrate_estimate appends the packet.
+priv fn write_bitrate_estimate(e: BitrateEstimate, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the fixed part.
+    if e.ssrcs.len() > 255 { fail .TooLong { kind: KIND_PAYLOAD_FEEDBACK } }
+    let start = begin_packet(mut out, KIND_PAYLOAD_FEEDBACK, FORMAT_APPLICATION.to_u64())?
+    out.push_u32_be(e.sender_ssrc)
+    out.push_u32_be(0)
+    out.push_u32_be(REMB_IDENTIFIER)
+
+    // Halve the rate until it fits the mantissa.
+    let exponent: u32 = 0
+    while e.bitrate >> exponent.to_u64() > MAX_MANTISSA { exponent += 1 }
+    out.push_byte(e.ssrcs.len().to_u8())
+    out.push_u24_be((exponent << 18) | (e.bitrate >> exponent.to_u64()).to_u32())
+
+    // Write the streams.
+    for ssrc in e.ssrcs { out.push_u32_be(ssrc) }
+    end_packet(mut out, start)?
+}

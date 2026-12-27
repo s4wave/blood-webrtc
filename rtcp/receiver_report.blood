@@ -1,0 +1,34 @@
+/// ReceiverReport states what a participant received, as RFC 3550 section 6.4.2 describes.
+namespace rtcp
+
+/// ReceiverReport is a report of a participant that sends no media.
+@derive(Eq, Show)
+pub struct ReceiverReport {
+    /// ssrc identifies the participant that sent the report.
+    pub ssrc: u32
+    /// reports holds a block for each stream that it receives, up to 31.
+    pub reports: Vec<ReceptionReport> = []
+    /// extensions is the data that a profile adds, which marshal pads with zeros to whole words.
+    pub extensions: Vec<u8> = []
+}
+
+/// read_receiver_report reads the body of a receiver report.
+priv fn read_receiver_report(body: [u8], count: u8) -> ReceiverReport fails { Error } {
+    if body.len() < 4 { fail .UnexpectedEnd }
+    let reports = read_reports(body, 4, count)?
+    let extensions = body[4 + count.to_u64() * REPORT_SIZE..].to_vec()
+    ReceiverReport { ssrc: std.bytes.load_u32_be(body, 0), reports: move reports, extensions: move extensions }
+}
+
+/// write_receiver_report appends the packet.
+priv fn write_receiver_report(r: ReceiverReport, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the reporter and its blocks.
+    let start = begin_packet(mut out, KIND_RECEIVER_REPORT, r.reports.len())?
+    out.push_u32_be(r.ssrc)
+    write_reports(r.reports, mut out, KIND_RECEIVER_REPORT)?
+
+    // Write the extensions.
+    out.push_bytes(r.extensions)
+    push_zeros(mut out, start)
+    end_packet(mut out, start)?
+}

@@ -1,0 +1,108 @@
+/// Packet is one RTCP packet of any type, several of which can share a datagram.
+namespace rtcp
+
+/// Packet is a decoded packet, or the bytes of a type that this package does not decode.
+@derive(Eq, Show)
+pub enum Packet {
+    /// SenderReport states what a sender sent.
+    SenderReport(SenderReport)
+    /// ReceiverReport states what a participant received.
+    ReceiverReport(ReceiverReport)
+    /// SourceDescription names the participants.
+    SourceDescription(SourceDescription)
+    /// Goodbye announces that sources left.
+    Goodbye(Goodbye)
+    /// Nack asks for lost packets again.
+    Nack(Nack)
+    /// PictureLoss asks for a picture that does not depend on lost ones.
+    PictureLoss(PictureLoss)
+    /// FullIntraRequest commands key frames.
+    FullIntraRequest(FullIntraRequest)
+    /// BitrateEstimate limits the bitrate of streams.
+    BitrateEstimate(BitrateEstimate)
+    /// TransportFeedback reports the arrival of each packet.
+    TransportFeedback(TransportFeedback)
+    /// Raw holds a whole packet of another type with its header.
+    Raw(Vec<u8>)
+}
+
+/// unmarshal reads all packets of a datagram, which RFC 5506 allows to be fewer than a compound.
+pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
+    // Each length leads to the next packet.
+    if datagram.is_empty() { fail .Empty }
+    let packets: Vec<Packet> = []
+    let statuses: u64 = 0
+    let at: u64 = 0
+    while at < datagram.len() {
+        // Limit the statuses of the whole datagram, because two bytes can expand to thousands.
+        let frame = read_frame(datagram, at)?
+        let packet = read_packet(frame, datagram[at..frame.end], datagram[at + HEADER_SIZE..frame.body_end])?
+        if packet is .TransportFeedback(f) { statuses += f.statuses.len() }
+        if statuses > MAX_STATUSES { fail .TooLong { kind: frame.kind } }
+        packets.push(move packet)
+        at = frame.end
+    }
+    packets
+}
+
+/// marshal writes packets one behind the other.
+pub fn marshal(packets: [Packet]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for p in packets { p.marshal_into(mut out)? }
+    out.into_vec()
+}
+
+/// read_packet reads the body by the packet type and the feedback format.
+priv fn read_packet(frame: Frame, whole: [u8], body: [u8]) -> Packet fails { Error } {
+    match (frame.kind, frame.count) {
+        (KIND_SENDER_REPORT, count) => .SenderReport(read_sender_report(body, count)?),
+        (KIND_RECEIVER_REPORT, count) => .ReceiverReport(read_receiver_report(body, count)?),
+        (KIND_SOURCE_DESCRIPTION, count) => .SourceDescription(read_source_description(body, count)?),
+        (KIND_GOODBYE, count) => .Goodbye(read_goodbye(body, count)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_NACK) => .Nack(read_nack(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_TRANSPORT_WIDE) => .TransportFeedback(read_transport_feedback(body)?),
+        (KIND_PAYLOAD_FEEDBACK, FORMAT_PICTURE_LOSS) => .PictureLoss(read_picture_loss(body)?),
+        (KIND_PAYLOAD_FEEDBACK, FORMAT_FULL_INTRA) => .FullIntraRequest(read_full_intra_request(body)?),
+        (KIND_PAYLOAD_FEEDBACK, FORMAT_APPLICATION) if is_bitrate_estimate(body) => .BitrateEstimate(read_bitrate_estimate(body)?),
+        _ => .Raw(whole.to_vec()),
+    }
+}
+
+/// marshal_into appends the packet.
+pub fn Packet.marshal_into(p: Packet, mut out: std.bytes.Bytes) fails { Error } {
+    match p {
+        .SenderReport(r) => write_sender_report(r, mut out)?,
+        .ReceiverReport(r) => write_receiver_report(r, mut out)?,
+        .SourceDescription(d) => write_source_description(d, mut out)?,
+        .Goodbye(bye) => write_goodbye(bye, mut out)?,
+        .Nack(n) => write_nack(n, mut out)?,
+        .PictureLoss(l) => write_picture_loss(l, mut out)?,
+        .FullIntraRequest(r) => write_full_intra_request(r, mut out)?,
+        .BitrateEstimate(e) => write_bitrate_estimate(e, mut out)?,
+        .TransportFeedback(f) => write_transport_feedback(f, mut out)?,
+        .Raw(bytes) => {
+            if read_frame(bytes, 0)?.end != bytes.len() { fail .InvalidPacket { kind: bytes[1] } }
+            out.push_bytes(bytes)
+        },
+    }
+}
+
+/// destination_ssrcs lists the streams that the packet concerns, or none for a raw packet.
+pub fn Packet.destination_ssrcs(p: Packet) -> Vec<u32> {
+    match p {
+        .SenderReport(r) => {
+            let ssrcs = r.reports.map({ block => block.ssrc })
+            ssrcs.push(r.ssrc)
+            ssrcs
+        },
+        .ReceiverReport(r) => r.reports.map({ block => block.ssrc }),
+        .SourceDescription(d) => d.chunks.map({ chunk => chunk.source }),
+        .Goodbye(bye) => bye.sources.clone(),
+        .Nack(n) => [n.media_ssrc],
+        .PictureLoss(l) => [l.media_ssrc],
+        .FullIntraRequest(r) => r.entries.map({ entry => entry.ssrc }),
+        .BitrateEstimate(e) => e.ssrcs.clone(),
+        .TransportFeedback(f) => [f.media_ssrc],
+        .Raw(_) => [],
+    }
+}

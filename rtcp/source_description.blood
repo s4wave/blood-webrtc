@@ -1,0 +1,119 @@
+/// SourceDescription names the participants, as RFC 3550 section 6.5 describes.
+namespace rtcp
+
+/// SDES_CNAME is the item type of the canonical name, which ties the streams of a participant together.
+pub const SDES_CNAME: u8 = 1
+
+/// SDES_NAME is the item type of the user name.
+pub const SDES_NAME: u8 = 2
+
+/// SDES_EMAIL is the item type of the email address.
+pub const SDES_EMAIL: u8 = 3
+
+/// SDES_PHONE is the item type of the phone number.
+pub const SDES_PHONE: u8 = 4
+
+/// SDES_LOCATION is the item type of the geographic location.
+pub const SDES_LOCATION: u8 = 5
+
+/// SDES_TOOL is the item type of the application name.
+pub const SDES_TOOL: u8 = 6
+
+/// SDES_NOTE is the item type of a passing remark.
+pub const SDES_NOTE: u8 = 7
+
+/// SDES_PRIVATE is the item type of a private extension.
+pub const SDES_PRIVATE: u8 = 8
+
+/// MAX_TEXT_BYTES is the longest item text or goodbye reason.
+pub const MAX_TEXT_BYTES: u64 = 255
+
+/// SdesItem is one fact about a source.
+@derive(Eq, Show)
+pub struct SdesItem {
+    /// kind is the item type, which is never zero.
+    pub kind: u8
+    /// text is the UTF-8 text as it arrived, unchecked, or the data of a private extension.
+    pub text: Vec<u8>
+}
+
+/// SdesChunk describes one source.
+@derive(Eq, Show)
+pub struct SdesChunk {
+    /// source is the SSRC or CSRC that the items describe.
+    pub source: u32
+    /// items holds the facts in order.
+    pub items: Vec<SdesItem> = []
+}
+
+/// SourceDescription describes up to 31 sources.
+@derive(Eq, Show)
+pub struct SourceDescription {
+    /// chunks holds one entry for each source.
+    pub chunks: Vec<SdesChunk> = []
+}
+
+/// of_cname describes one source by its canonical name.
+pub fn SourceDescription.of_cname(ssrc: u32, cname: str) -> SourceDescription {
+    let item = SdesItem { kind: SDES_CNAME, text: std.bytes.of_str(cname) }
+    SourceDescription { chunks: [SdesChunk { source: ssrc, items: [move item] }] }
+}
+
+/// has_cname reports whether any chunk carries a canonical name.
+pub fn SourceDescription.has_cname(d: SourceDescription) -> bool {
+    d.chunks.any({ chunk => chunk.items.any({ item => item.kind == SDES_CNAME }) })
+}
+
+/// read_source_description reads the body of a source description.
+priv fn read_source_description(body: [u8], count: u8) -> SourceDescription fails { Error } {
+    // Read as many chunks as the header counts.
+    let chunks: Vec<SdesChunk> = []
+    let at: u64 = 0
+    for _ in 0..count {
+        // A chunk has at least its source and the zero that ends its items.
+        if body.len() < at + 5 { fail .UnexpectedEnd }
+        let chunk = SdesChunk { source: std.bytes.load_u32_be(body, at) }
+        at += 4
+
+        // Read items up to the zero.
+        while at < body.len() && body[at] != 0 {
+            if body.len() < at + 2 { fail .UnexpectedEnd }
+            let end = at + 2 + body[at + 1].to_u64()
+            if body.len() < end { fail .UnexpectedEnd }
+            let text = body[at + 2..end].to_vec()
+            chunk.items.push(SdesItem { kind: body[at], text: move text })
+            at = end
+        }
+
+        // Zeros fill the last word.
+        at = (at / 4 + 1) * 4
+        if body.len() < at { fail .UnexpectedEnd }
+        chunks.push(move chunk)
+    }
+
+    // Data after the counted chunks means that the count is wrong.
+    if at != body.len() { fail .InvalidPacket { kind: KIND_SOURCE_DESCRIPTION } }
+    SourceDescription { chunks: move chunks }
+}
+
+/// write_source_description appends the packet.
+priv fn write_source_description(d: SourceDescription, mut out: std.bytes.Bytes) fails { Error } {
+    let kind = KIND_SOURCE_DESCRIPTION
+    let start = begin_packet(mut out, kind, d.chunks.len())?
+    for chunk in d.chunks {
+        // Write the items, of which none can have the type that ends the list.
+        out.push_u32_be(chunk.source)
+        for item in chunk.items {
+            if item.kind == 0 { fail .InvalidField { kind } }
+            if item.text.len() > MAX_TEXT_BYTES { fail .TooLong { kind } }
+            out.push_byte(item.kind)
+            out.push_byte(item.text.len().to_u8())
+            out.push_bytes(item.text)
+        }
+
+        // End the list with at least one zero.
+        out.push_byte(0)
+        push_zeros(mut out, start)
+    }
+    end_packet(mut out, start)?
+}

@@ -1,0 +1,56 @@
+/// FullIntraRequest commands video encoders to send key frames, as RFC 5104 section 4.3.1 describes.
+namespace rtcp
+
+/// FORMAT_FULL_INTRA is the feedback format of a full intra request.
+pub const FORMAT_FULL_INTRA: u8 = 4
+
+/// FirEntry commands one key frame.
+@derive(Copy, Eq, Show)
+pub struct FirEntry {
+    /// ssrc identifies the video stream.
+    pub ssrc: u32
+    /// sequence_number changes with each command, so that a repeated packet has no effect.
+    pub sequence_number: u8
+}
+
+/// FullIntraRequest holds commands to one or more streams.
+@derive(Eq, Show)
+pub struct FullIntraRequest {
+    /// sender_ssrc identifies the participant that needs the key frames.
+    pub sender_ssrc: u32
+    /// media_ssrc is unused and zero, because the entries name the streams.
+    pub media_ssrc: u32 = 0
+    /// entries holds the commands and has at least one entry on the wire.
+    pub entries: Vec<FirEntry> = []
+}
+
+/// read_full_intra_request reads the body of a full intra request.
+priv fn read_full_intra_request(body: [u8]) -> FullIntraRequest fails { Error } {
+    // The entries take 8 bytes each, and there is at least one.
+    if body.len() < 8 { fail .UnexpectedEnd }
+    if body.len() == 8 || body.len() % 8 != 0 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
+
+    // Read each entry without its reserved bytes.
+    let r = FullIntraRequest { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    for i in 1..body.len() / 8 {
+        r.entries.push(FirEntry { ssrc: std.bytes.load_u32_be(body, i * 8), sequence_number: body[i * 8 + 4] })
+    }
+    r
+}
+
+/// write_full_intra_request appends the packet.
+priv fn write_full_intra_request(r: FullIntraRequest, mut out: std.bytes.Bytes) fails { Error } {
+    // Refuse a packet that a receiver would reject.
+    if r.entries.is_empty() { fail .InvalidField { kind: KIND_PAYLOAD_FEEDBACK } }
+    let start = begin_packet(mut out, KIND_PAYLOAD_FEEDBACK, FORMAT_FULL_INTRA.to_u64())?
+    out.push_u32_be(r.sender_ssrc)
+    out.push_u32_be(r.media_ssrc)
+
+    // Write each entry with its reserved bytes.
+    for entry in r.entries {
+        out.push_u32_be(entry.ssrc)
+        out.push_byte(entry.sequence_number)
+        out.push_u24_be(0)
+    }
+    end_packet(mut out, start)?
+}

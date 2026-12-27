@@ -1,0 +1,83 @@
+/// Nack asks a sender for lost packets again, as RFC 4585 section 6.2.1 describes.
+namespace rtcp
+
+/// FORMAT_NACK is the feedback format of a generic negative acknowledgment.
+pub const FORMAT_NACK: u8 = 1
+
+/// NackPair names a lost packet and which of the 16 packets behind it are lost too.
+@derive(Copy, Eq, Show)
+pub struct NackPair {
+    /// packet_id is the sequence number of a lost packet.
+    pub packet_id: u16
+    /// lost has bit i set if the packet i + 1 behind packet_id is lost.
+    pub lost: u16 = 0
+}
+
+/// Nack lists the packets of one stream that did not arrive.
+@derive(Eq, Show)
+pub struct Nack {
+    /// sender_ssrc identifies the participant that lost the packets.
+    pub sender_ssrc: u32
+    /// media_ssrc identifies the stream that they belong to.
+    pub media_ssrc: u32
+    /// pairs names the packets and holds at least one entry on the wire.
+    pub pairs: Vec<NackPair> = []
+}
+
+/// of_sequences groups sequence numbers, which ascend and may wrap, into pairs.
+pub fn Nack.of_sequences(sender_ssrc: u32, media_ssrc: u32, sequences: [u16]) -> Nack {
+    let pairs: Vec<NackPair> = []
+    for sequence in sequences {
+        // A number within 16 of the last pair sets its bit, and a repeated number adds nothing.
+        let last = pairs.len()
+        let distance = if last > 0 { sequence.wrapping_sub(pairs[last - 1].packet_id) } else { 0 }
+        if last == 0 || distance > 16 {
+            pairs.push(NackPair { packet_id: sequence })
+        } else if distance > 0 {
+            pairs[last - 1].lost |= 1u16 << (distance - 1)
+        }
+    }
+    Nack { sender_ssrc, media_ssrc, pairs: move pairs }
+}
+
+/// sequences lists the lost packets in the order of the pairs.
+pub fn Nack.sequences(n: Nack) -> Vec<u16> {
+    let sequences: Vec<u16> = []
+    for pair in n.pairs {
+        sequences.push(pair.packet_id)
+        for i in 0..16u16 {
+            if (pair.lost >> i) & 1 != 0 { sequences.push(pair.packet_id.wrapping_add(i + 1)) }
+        }
+    }
+    sequences
+}
+
+/// read_nack reads the body of a negative acknowledgment.
+priv fn read_nack(body: [u8]) -> Nack fails { Error } {
+    // The pairs fill whole words, of which there is at least one.
+    if body.len() < 8 { fail .UnexpectedEnd }
+    if body.len() == 8 || body.len() % 4 != 0 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
+
+    // Read each pair.
+    let n = Nack { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    for i in 2..body.len() / 4 {
+        n.pairs.push(NackPair { packet_id: std.bytes.load_u16_be(body, i * 4), lost: std.bytes.load_u16_be(body, i * 4 + 2) })
+    }
+    n
+}
+
+/// write_nack appends the packet.
+priv fn write_nack(n: Nack, mut out: std.bytes.Bytes) fails { Error } {
+    // Refuse a packet that a receiver would reject.
+    if n.pairs.is_empty() { fail .InvalidField { kind: KIND_TRANSPORT_FEEDBACK } }
+    let start = begin_packet(mut out, KIND_TRANSPORT_FEEDBACK, FORMAT_NACK.to_u64())?
+    out.push_u32_be(n.sender_ssrc)
+    out.push_u32_be(n.media_ssrc)
+
+    // Write each pair.
+    for pair in n.pairs {
+        out.push_u16_be(pair.packet_id)
+        out.push_u16_be(pair.lost)
+    }
+    end_packet(mut out, start)?
+}

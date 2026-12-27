@@ -1,0 +1,44 @@
+/// Goodbye announces that sources left, as RFC 3550 section 6.6 describes.
+namespace rtcp
+
+/// Goodbye lists the sources that stop sending.
+@derive(Eq, Show)
+pub struct Goodbye {
+    /// sources holds up to 31 SSRC or CSRC identifiers.
+    pub sources: Vec<u32> = []
+    /// reason is the UTF-8 text as it arrived, unchecked, or empty for none.
+    pub reason: Vec<u8> = []
+}
+
+/// read_goodbye reads the body of a goodbye.
+priv fn read_goodbye(body: [u8], count: u8) -> Goodbye fails { Error } {
+    // Read the sources.
+    let at = count.to_u64() * 4
+    if body.len() < at { fail .UnexpectedEnd }
+    let bye = Goodbye {}
+    for i in 0..count.to_u64() { bye.sources.push(std.bytes.load_u32_be(body, i * 4)) }
+
+    // Read the reason that may follow behind its length.
+    if body.len() > at {
+        let end = at + 1 + body[at].to_u64()
+        if body.len() < end { fail .UnexpectedEnd }
+        bye.reason = body[at + 1..end].to_vec()
+    }
+    bye
+}
+
+/// write_goodbye appends the packet.
+priv fn write_goodbye(bye: Goodbye, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the sources.
+    if bye.reason.len() > MAX_TEXT_BYTES { fail .TooLong { kind: KIND_GOODBYE } }
+    let start = begin_packet(mut out, KIND_GOODBYE, bye.sources.len())?
+    for source in bye.sources { out.push_u32_be(source) }
+
+    // Write the reason unless it is empty.
+    if !bye.reason.is_empty() {
+        out.push_byte(bye.reason.len().to_u8())
+        out.push_bytes(bye.reason)
+        push_zeros(mut out, start)
+    }
+    end_packet(mut out, start)?
+}

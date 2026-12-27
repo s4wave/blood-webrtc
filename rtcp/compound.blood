@@ -1,0 +1,26 @@
+/// A compound is the full form of an RTCP datagram, as RFC 3550 section 6.1 describes.
+namespace rtcp
+
+/// validate_compound checks that reports come first and that a canonical name follows them.
+pub fn validate_compound(packets: [Packet]) fails { Error } {
+    // The first packet is a report of either type.
+    if packets.is_empty() { fail .Empty }
+    match packets[0] {
+        .SenderReport(_) => {},
+        .ReceiverReport(_) => {},
+        _ => fail .MissingReport,
+    }
+
+    // Only more receiver reports may come before the canonical name.
+    for p in packets[1..] {
+        match p {
+            .ReceiverReport(_) => {},
+            .SourceDescription(d) => {
+                if !d.has_cname() { fail .MissingCname }
+                return
+            },
+            _ => fail .PacketBeforeCname,
+        }
+    }
+    fail .MissingCname
+}

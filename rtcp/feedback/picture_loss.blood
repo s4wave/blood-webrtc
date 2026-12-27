@@ -1,0 +1,28 @@
+/// PictureLoss tells a video encoder that pictures were lost, as RFC 4585 section 6.3.1 describes.
+namespace rtcp
+
+/// FORMAT_PICTURE_LOSS is the feedback format of a picture loss indication.
+pub const FORMAT_PICTURE_LOSS: u8 = 1
+
+/// PictureLoss names the stream that lost an unknown number of pictures.
+@derive(Copy, Eq, Show)
+pub struct PictureLoss {
+    /// sender_ssrc identifies the participant that lost the pictures.
+    pub sender_ssrc: u32
+    /// media_ssrc identifies the video stream.
+    pub media_ssrc: u32
+}
+
+/// read_picture_loss reads the body of a picture loss indication and ignores data behind it.
+priv fn read_picture_loss(body: [u8]) -> PictureLoss fails { Error } {
+    if body.len() < 8 { fail .UnexpectedEnd }
+    PictureLoss { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+}
+
+/// write_picture_loss appends the packet.
+priv fn write_picture_loss(l: PictureLoss, mut out: std.bytes.Bytes) fails { Error } {
+    let start = begin_packet(mut out, KIND_PAYLOAD_FEEDBACK, FORMAT_PICTURE_LOSS.to_u64())?
+    out.push_u32_be(l.sender_ssrc)
+    out.push_u32_be(l.media_ssrc)
+    end_packet(mut out, start)?
+}

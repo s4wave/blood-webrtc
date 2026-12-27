@@ -1,0 +1,72 @@
+namespace rtcp
+
+/// described wraps the chunks in a packet list.
+priv fn described(move chunks: Vec<SdesChunk>) -> Vec<Packet> { [Packet.SourceDescription(SourceDescription { chunks: move chunks })] }
+
+/// item returns an item with text.
+priv fn item(kind: u8, text: str) -> SdesItem { SdesItem { kind, text: std.bytes.of_str(text) } }
+
+test "two chunks round trip and align separately" {
+    let bytes: Vec<u8> = [
+        0x82, 0xca, 0x00, 0x05, 0x01, 0x02, 0x03, 0x04, 0x01, 0x01, 0x41, 0x00,
+        0x05, 0x06, 0x07, 0x08, 0x01, 0x03, 0x42, 0x43, 0x44, 0x00, 0x00, 0x00,
+    ]
+    let packets = unmarshal(bytes)?
+    assert packets == described([
+        SdesChunk { source: 0x01020304, items: [item(SDES_CNAME, "A")] },
+        SdesChunk { source: 0x05060708, items: [item(SDES_CNAME, "BCD")] },
+    ])
+    assert packets[0].destination_ssrcs() == [0x01020304, 0x05060708]
+    assert marshal(packets)? == bytes
+}
+
+test "chunks may have two items, an empty text or no items" {
+    let bytes: Vec<u8> = [0x81, 0xca, 0, 3, 0x10, 0, 0, 0, 1, 1, 0x41, 4, 1, 0x42, 0, 0]
+    assert unmarshal(bytes)? == described([SdesChunk { source: 0x10000000, items: [item(SDES_CNAME, "A"), item(SDES_PHONE, "B")] }])
+    assert unmarshal([0x81, 0xca, 0, 2, 1, 2, 3, 4, 1, 0, 0, 0])? == [Packet.SourceDescription(SourceDescription.of_cname(0x01020304, ""))]
+    assert unmarshal([0x81, 0xca, 0, 2, 1, 2, 3, 4, 0, 0, 0, 0])? == described([SdesChunk { source: 0x01020304 }])
+    assert unmarshal([0x80, 0xca, 0, 0])? == described([])
+}
+
+test "damaged descriptions are refused" {
+    // The chunk lacks its end, or an item is longer than the packet.
+    assert (try unmarshal([0x81, 0xca, 0, 1, 0, 0, 0, 0])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x81, 0xca, 0, 2, 0, 0, 0, 0, 1, 2, 0x41, 0x42])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x81, 0xca, 0, 2, 0, 0, 0, 0, 1, 3, 0x41, 0x42])).err() == .Some(.UnexpectedEnd)
+
+    // The count does not match the chunks.
+    assert (try unmarshal([0x81, 0xca, 0, 0])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x80, 0xca, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])).err() == .Some(.InvalidPacket { kind: 202 })
+}
+
+test "item limits are enforced" {
+    // The longest text round trips.
+    let long = Vec.filled<u8>(255, 0x78)
+    let full = described([SdesChunk { source: 1, items: [SdesItem { kind: SDES_NOTE, text: long.clone() }] }])
+    assert unmarshal(marshal(full)?)? == full
+
+    // A longer text, an item without a type and a 32nd chunk have no encoding.
+    long.push(0x78)
+    let over = described([SdesChunk { source: 1, items: [SdesItem { kind: SDES_NOTE, text: move long }] }])
+    assert (try marshal(over)).err() == .Some(.TooLong { kind: 202 })
+    assert (try marshal(described([SdesChunk { source: 1, items: [item(0, "x")] }]))).err() == .Some(.InvalidField { kind: 202 })
+    let many: Vec<SdesChunk> = []
+    for i in 0..32u32 { many.push(SdesChunk { source: i }) }
+    assert (try marshal(described(move many))).err() == .Some(.TooLong { kind: 202 })
+}
+
+test "goodbyes round trip with and without a reason" {
+    let bytes: Vec<u8> = [0x81, 0xcb, 0, 2, 0x90, 0x2f, 0x9e, 0x2e, 3, 0x46, 0x4f, 0x4f]
+    let packets = unmarshal(bytes)?
+    assert packets == [Packet.Goodbye(Goodbye { sources: [0x902f9e2e], reason: [0x46, 0x4f, 0x4f] })]
+    assert packets[0].destination_ssrcs() == [0x902f9e2e] && marshal(packets)? == bytes
+    let bare: Vec<u8> = [0x80, 0xcb, 0, 0]
+    assert unmarshal(bare)? == [Packet.Goodbye(Goodbye {})] && marshal([Packet.Goodbye(Goodbye {})])? == bare
+}
+
+test "damaged goodbyes are refused" {
+    assert (try unmarshal([0x81, 0xcb, 0, 2, 0x90, 0x2f, 0x9e, 0x2e, 4, 0x46, 0x4f, 0x4f])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x82, 0xcb, 0, 1, 0x90, 0x2f, 0x9e, 0x2e])).err() == .Some(.UnexpectedEnd)
+    let reason = Vec.filled<u8>(256, 0x78)
+    assert (try marshal([Packet.Goodbye(Goodbye { reason: move reason })])).err() == .Some(.TooLong { kind: 203 })
+}

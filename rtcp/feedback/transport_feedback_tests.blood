@@ -1,0 +1,132 @@
+namespace rtcp
+
+/// received turns deltas into statuses.
+priv fn received(deltas: Vec<i16>) -> Vec<PacketStatus> { deltas.map({ delta => PacketStatus.Received { delta } }) }
+
+/// feedback_of reads a datagram with one transport feedback packet.
+priv fn feedback_of(datagram: [u8]) -> TransportFeedback fails { Error } {
+    let packets = unmarshal(datagram)?
+    match packets[0] {
+        .TransportFeedback(f) => f.clone(),
+        _ => fail .Empty,
+    }
+}
+
+test "chunks of the draft expand and encode" {
+    // Each row is a chunk of sections 3.1.3 and 3.1.4 with its symbols.
+    let run = Vec.filled<u16>(221, 0)
+    let unknown = Vec.filled<u16>(24, 3)
+    let rows: Vec<(u16, Vec<u16>)> = [
+        (0x00dd, move run),
+        (0x6018, move unknown),
+        (0x9f1c, [0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0]),
+        (0xcd50, [0, 3, 1, 1, 1, 0, 0]),
+    ]
+
+    // Encoding returns the same chunk.
+    for row in rows {
+        let symbols: Vec<u16> = []
+        push_chunk_symbols(row.0, 65535, mut symbols)
+        assert symbols == row.1
+        assert encode_chunk(symbols) == StatusChunk { word: row.0, count: row.1.len() }
+    }
+}
+
+test "chunks take the longest start that fits" {
+    // Mixed symbols with a large one fill 7 places, and a short vector ends with zeros.
+    assert encode_chunk([1, 0, 1, 0, 1, 0, 1, 2]).count == 7
+    assert encode_chunk([1, 0, 1]) == StatusChunk { word: 0b11_01_00_01_00_00_00_00, count: 3 }
+
+    // Eight mixed small symbols do not fill a vector of 14.
+    assert encode_chunk([1, 0, 1, 0, 1, 0, 1, 0]).count == 7
+
+    // A run stops at 13 bits.
+    assert encode_chunk(Vec.filled<u16>(9000, 0)) == StatusChunk { word: 8191, count: 8191 }
+}
+
+test "captured feedback decodes" {
+    // One run of a single packet.
+    let one: Vec<u8> = [
+        0xaf, 0xcd, 0x00, 0x05, 0xfa, 0x17, 0xfa, 0x17, 0x43, 0x03, 0x2f, 0xa0, 0x00, 0x99, 0x00, 0x01,
+        0x3d, 0xe8, 0x02, 0x17, 0x20, 0x01, 0x94, 0x01,
+    ]
+    let f = feedback_of(one)?
+    assert f.sender_ssrc == 4195875351 && f.media_ssrc == 1124282272 && f.base_sequence == 153
+    assert f.reference_time == 4057090 && f.feedback_count == 23 && f.statuses == received([148])
+    assert marshal([Packet.TransportFeedback(move f)])? == one
+
+    // A run of large deltas and a run of small ones.
+    let two: Vec<u8> = [
+        0xaf, 0xcd, 0x00, 0x07, 0xfa, 0x17, 0xfa, 0x17, 0x19, 0x3d, 0xd8, 0xbb, 0x01, 0x74, 0x00, 0x06,
+        0x45, 0xb1, 0x5a, 0x40, 0x40, 0x02, 0x20, 0x04, 0x1f, 0xfe, 0x1f, 0x9a, 0xd0, 0x00, 0xd0, 0x00,
+    ]
+    assert (try unmarshal(two)).err() == .Some(.InvalidPadding)
+    two[0] = 0x8f
+    assert feedback_of(two)?.statuses == received([8190, 8090, 208, 0, 208, 0])
+}
+
+test "a vector may hold more symbols than packets" {
+    let bytes: Vec<u8> = [
+        0xaf, 0xcd, 0x00, 0x07, 0x9b, 0x74, 0xf6, 0x1f, 0x93, 0x71, 0xdc, 0xbc, 0x85, 0x3c, 0x00, 0x09,
+        0x63, 0xf9, 0x16, 0xb3, 0xd5, 0x52, 0x00, 0x30, 0x9b, 0xaa, 0x6a, 0xaa, 0x7b, 0x01, 0x09, 0x01,
+    ]
+    let f = feedback_of(bytes)?
+    let expected = received([155, 170, 106, 170, 123])
+    expected.push(.NotReceived)
+    expected.push(.Received { delta: 265 })
+    expected.push(.NotReceived)
+    expected.push(.NotReceived)
+    assert f.statuses == expected
+}
+
+test "feedback without its deltas or chunks is refused" {
+    let bytes: Vec<u8> = [
+        0x8f, 0xcd, 0x00, 0x05, 0xfa, 0x17, 0xfa, 0x17, 0x43, 0x03, 0x2f, 0xa0, 0x00, 0x99, 0x00, 0x03,
+        0x3d, 0xe8, 0x02, 0x17, 0x20, 0x03, 0x94, 0x01,
+    ]
+    assert (try unmarshal(bytes)).err() == .Some(.UnexpectedEnd)
+    bytes[20] = 0
+    bytes[21] = 1
+    bytes[15] = 200
+    assert (try unmarshal(bytes)).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x8f, 0xcd, 0, 1, 0, 0, 0, 1])).err() == .Some(.UnexpectedEnd)
+}
+
+test "empty feedback and chunks at the end of a packet are valid" {
+    let f = TransportFeedback { sender_ssrc: 1, media_ssrc: 2, base_sequence: 3, reference_time: 4, feedback_count: 5 }
+    assert feedback_of(marshal([Packet.TransportFeedback(f.clone())])?)? == f
+
+    // Two runs of lost packets fill the last word, so that no byte follows them.
+    f.statuses = Vec.filled<PacketStatus>(8192, .NotReceived)
+    let bytes = marshal([Packet.TransportFeedback(f.clone())])?
+    assert bytes.len() == 24 && bytes[0] == 0x8f && feedback_of(bytes)? == f
+}
+
+test "deltas keep their sign and every size round trips" {
+    let f = TransportFeedback { sender_ssrc: 1, media_ssrc: 2, base_sequence: 65530, reference_time: 0xff_ffff, feedback_count: 255 }
+    for delta in [0i16, 255, 256, -1, 32767, -32768, 7, 8, 9, 10] {
+        f.statuses.push(.Received { delta })
+        f.statuses.push(if delta == 7 { .ReceivedWithoutDelta } else { .NotReceived })
+        assert feedback_of(marshal([Packet.TransportFeedback(f.clone())])?)? == f
+    }
+}
+
+test "a datagram cannot expand to more statuses than one packet" {
+    let f = TransportFeedback { sender_ssrc: 1, media_ssrc: 2, base_sequence: 3, reference_time: 4, feedback_count: 5 }
+    f.statuses = Vec.filled<PacketStatus>(32767, .NotReceived)
+    let half = Packet.TransportFeedback(move f)
+    let bytes = marshal([half.clone(), half.clone()])?
+    assert unmarshal(bytes)?.len() == 2
+    assert (try unmarshal(marshal([half.clone(), half.clone(), half.clone()])?)).err() == .Some(.TooLong { kind: 205 })
+}
+
+test "feedback limits are enforced" {
+    let f = TransportFeedback { sender_ssrc: 1, media_ssrc: 2, base_sequence: 3, reference_time: 0x100_0000, feedback_count: 5 }
+    assert (try marshal([Packet.TransportFeedback(f.clone())])).err() == .Some(.InvalidField { kind: 205 })
+    f.reference_time = 0
+    f.statuses = Vec.filled<PacketStatus>(65535, .Received { delta: -1 })
+    let bytes = marshal([Packet.TransportFeedback(f.clone())])?
+    assert feedback_of(bytes)? == f
+    f.statuses.push(.NotReceived)
+    assert (try marshal([Packet.TransportFeedback(move f)])).err() == .Some(.TooLong { kind: 205 })
+}

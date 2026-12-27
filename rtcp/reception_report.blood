@@ -1,0 +1,69 @@
+/// ReceptionReport tells a sender how one of its streams arrives, as RFC 3550 section 6.4.1 describes.
+namespace rtcp
+
+/// REPORT_SIZE is the size of one report block.
+priv const REPORT_SIZE: u64 = 24
+
+/// MAX_TOTAL_LOST is the largest signed 24-bit loss count.
+pub const MAX_TOTAL_LOST: i32 = 8388607
+
+/// MIN_TOTAL_LOST is the smallest signed 24-bit loss count.
+pub const MIN_TOTAL_LOST: i32 = -8388608
+
+/// ReceptionReport is one report block.
+@derive(Copy, Eq, Show)
+pub struct ReceptionReport {
+    /// ssrc identifies the stream that the block reports on.
+    pub ssrc: u32
+    /// fraction_lost is the share of packets lost since the last report, in 256ths.
+    pub fraction_lost: u8 = 0
+    /// total_lost is the number of packets lost so far, which duplicates can make negative.
+    pub total_lost: i32 = 0
+    /// last_sequence is the highest sequence number received, above it the count of its wraps.
+    pub last_sequence: u32 = 0
+    /// jitter estimates the variance of the arrival time in units of the RTP timestamp.
+    pub jitter: u32 = 0
+    /// last_sender_report is the middle 32 bits of the NTP time in the last sender report, or zero for none.
+    pub last_sender_report: u32 = 0
+    /// delay is the time since the last sender report in units of 1/65536 seconds.
+    pub delay: u32 = 0
+}
+
+/// read_reports reads the blocks at an offset of a report body.
+priv fn read_reports(body: [u8], from: u64, count: u8) -> Vec<ReceptionReport> fails { Error } {
+    // Check the size of all blocks at once.
+    if body.len() < from + count.to_u64() * REPORT_SIZE { fail .UnexpectedEnd }
+
+    // Read each block.
+    let reports: Vec<ReceptionReport> = []
+    for i in 0..count.to_u64() {
+        let at = from + i * REPORT_SIZE
+        reports.push(ReceptionReport {
+            ssrc: std.bytes.load_u32_be(body, at),
+            fraction_lost: body[at + 4],
+            total_lost: std.bytes.load_i24_be(body, at + 5),
+            last_sequence: std.bytes.load_u32_be(body, at + 8),
+            jitter: std.bytes.load_u32_be(body, at + 12),
+            last_sender_report: std.bytes.load_u32_be(body, at + 16),
+            delay: std.bytes.load_u32_be(body, at + 20),
+        })
+    }
+    reports
+}
+
+/// write_reports appends the blocks of a packet of the given type.
+priv fn write_reports(reports: [ReceptionReport], mut out: std.bytes.Bytes, kind: u8) fails { Error } {
+    for r in reports {
+        // The loss count keeps its sign in 24 bits.
+        if r.total_lost > MAX_TOTAL_LOST || r.total_lost < MIN_TOTAL_LOST { fail .InvalidField { kind } }
+        out.push_u32_be(r.ssrc)
+        out.push_byte(r.fraction_lost)
+        out.push_u24_be(r.total_lost.cast_unsigned() & 0xff_ffff)
+
+        // The other fields fill whole words.
+        out.push_u32_be(r.last_sequence)
+        out.push_u32_be(r.jitter)
+        out.push_u32_be(r.last_sender_report)
+        out.push_u32_be(r.delay)
+    }
+}

@@ -1,0 +1,83 @@
+namespace rtcp
+
+/// captured_datagram holds a receiver report, a source description, a goodbye, a picture loss and two raw packets.
+priv fn captured_datagram() -> Vec<u8> {
+    [
+        0x81, 0xc9, 0x00, 0x07, 0x90, 0x2f, 0x9e, 0x2e, 0xbc, 0x5e, 0x9a, 0x40, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x46, 0xe1, 0x00, 0x00, 0x01, 0x11, 0x09, 0xf3, 0x64, 0x32, 0x00, 0x02, 0x4a, 0x79,
+        0x81, 0xca, 0x00, 0x0c, 0x90, 0x2f, 0x9e, 0x2e, 0x01, 0x26, 0x7b, 0x39, 0x63, 0x30, 0x30, 0x65,
+        0x62, 0x39, 0x32, 0x2d, 0x31, 0x61, 0x66, 0x62, 0x2d, 0x39, 0x64, 0x34, 0x39, 0x2d, 0x61, 0x34,
+        0x37, 0x64, 0x2d, 0x39, 0x31, 0x66, 0x36, 0x34, 0x65, 0x65, 0x65, 0x36, 0x39, 0x66, 0x35, 0x7d,
+        0x00, 0x00, 0x00, 0x00, 0x81, 0xcb, 0x00, 0x01, 0x90, 0x2f, 0x9e, 0x2e, 0x81, 0xce, 0x00, 0x02,
+        0x90, 0x2f, 0x9e, 0x2e, 0x90, 0x2f, 0x9e, 0x2e, 0x85, 0xcd, 0x00, 0x02, 0x90, 0x2f, 0x9e, 0x2e,
+        0x90, 0x2f, 0x9e, 0x2e, 0x80, 0xcc, 0x00, 0x03, 0x4b, 0xaa, 0xe1, 0xab, 0x4e, 0x41, 0x4d, 0x45,
+        0x41, 0x42, 0x43, 0x44,
+    ]
+}
+
+test "a captured datagram decodes and round trips" {
+    let bytes = captured_datagram()
+    let packets = unmarshal(bytes)?
+    assert packets == [
+        Packet.ReceiverReport(ReceiverReport { ssrc: 0x902f9e2e, reports: [captured_block()] }),
+        Packet.SourceDescription(SourceDescription.of_cname(0x902f9e2e, "{9c00eb92-1afb-9d49-a47d-91f64eee69f5}")),
+        Packet.Goodbye(Goodbye { sources: [0x902f9e2e] }),
+        Packet.PictureLoss(PictureLoss { sender_ssrc: 0x902f9e2e, media_ssrc: 0x902f9e2e }),
+        Packet.Raw(bytes[104..116].to_vec()),
+        Packet.Raw(bytes[116..].to_vec()),
+    ]
+    assert packets[4].destination_ssrcs().is_empty()
+    assert marshal(packets)? == bytes
+    validate_compound(packets)?
+}
+
+test "damaged framing is refused" {
+    assert (try unmarshal([])).err() == .Some(.Empty)
+    assert (try unmarshal([0x81, 0xc9])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x81, 0xc9, 0, 100])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x41, 0xc9, 0, 0])).err() == .Some(.InvalidVersion { version: 1 })
+    assert (try unmarshal(captured_datagram()[..34])).err() == .Some(.UnexpectedEnd)
+}
+
+test "padding is not part of the body" {
+    let bytes: Vec<u8> = [0xa1, 0xcb, 0, 2, 0, 0, 0, 7, 0, 0, 0, 4]
+    assert unmarshal(bytes)? == [Packet.Goodbye(Goodbye { sources: [7] })]
+    for count in [0u8, 9, 255] {
+        bytes[11] = count
+        assert (try unmarshal(bytes)).err() == .Some(.InvalidPadding)
+    }
+    assert (try unmarshal([0xa0, 0xcb, 0, 0])).err() == .Some(.InvalidPadding)
+}
+
+test "a raw packet holds exactly one packet" {
+    let long = Vec.filled<u8>(MAX_PACKET_SIZE, 0)
+    long[0] = 0x80
+    long[1] = 0xfa
+    long[2] = 0xff
+    long[3] = 0xff
+    assert unmarshal(long)? == [Packet.Raw(long.clone())]
+    assert marshal([Packet.Raw(long.clone())])? == long
+    assert (try marshal([Packet.Raw([0x80, 0xfa, 0, 0, 1])])).err() == .Some(.InvalidPacket { kind: 0xfa })
+    assert (try marshal([Packet.Raw([])])).err() == .Some(.UnexpectedEnd)
+}
+
+test "a compound starts with a report and names its sender" {
+    // Build one packet of each kind that the check tells apart.
+    let sr = Packet.SenderReport(SenderReport { ssrc: 1 })
+    let rr = Packet.ReceiverReport(ReceiverReport { ssrc: 1 })
+    let bye = Packet.Goodbye(Goodbye {})
+    let cname = Packet.SourceDescription(SourceDescription.of_cname(1234, "cname"))
+    let nameless = Packet.SourceDescription(SourceDescription {})
+
+    // These are complete.
+    validate_compound([sr.clone(), cname.clone()])?
+    validate_compound([rr.clone(), rr.clone(), cname.clone(), bye.clone()])?
+
+    // These are not.
+    assert (try validate_compound([])).err() == .Some(.Empty)
+    assert (try validate_compound([sr.clone()])).err() == .Some(.MissingCname)
+    assert (try validate_compound([bye.clone()])).err() == .Some(.MissingReport)
+    assert (try validate_compound([sr.clone(), move nameless])).err() == .Some(.MissingCname)
+    assert (try validate_compound([sr.clone(), move sr, move cname])).err() == .Some(.PacketBeforeCname)
+    assert (try validate_compound([move rr, move bye])).err() == .Some(.PacketBeforeCname)
+}

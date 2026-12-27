@@ -1,0 +1,72 @@
+/// Status chunks compress the arrival symbols of transport feedback into 16-bit words.
+namespace rtcp
+
+/// SYMBOL_NOT_RECEIVED marks a packet that did not arrive.
+priv const SYMBOL_NOT_RECEIVED: u16 = 0
+
+/// SYMBOL_SMALL_DELTA marks a packet with a 1-byte delta.
+priv const SYMBOL_SMALL_DELTA: u16 = 1
+
+/// SYMBOL_LARGE_DELTA marks a packet with a 2-byte delta.
+priv const SYMBOL_LARGE_DELTA: u16 = 2
+
+/// SYMBOL_WITHOUT_DELTA marks a packet that arrived at an unknown time.
+priv const SYMBOL_WITHOUT_DELTA: u16 = 3
+
+/// MAX_RUN is the longest run of equal symbols in a chunk.
+priv const MAX_RUN: u64 = 8191
+
+/// StatusChunk is one encoded chunk and the number of symbols in it.
+@derive(Copy, Eq, Show)
+priv struct StatusChunk {
+    /// word is the chunk on the wire.
+    priv word: u16
+    /// count is the number of symbols that it holds.
+    priv count: u64
+}
+
+/// push_chunk_symbols appends the symbols of a chunk, but no more than limit.
+priv fn push_chunk_symbols(word: u16, limit: u64, mut symbols: Vec<u16>) {
+    if word >> 15 == 0 {
+        // A run repeats one symbol.
+        for _ in 0..std.num.min((word & 0x1fff).to_u64(), limit) { symbols.push((word >> 13) & 3) }
+    } else if (word >> 14) & 1 == 0 {
+        // A vector of single bits holds 14 symbols.
+        for i in 0..std.num.min(14, limit) { symbols.push((word >> (13 - i).to_u16()) & 1) }
+    } else {
+        // A vector of double bits holds 7 symbols.
+        for i in 0..std.num.min(7, limit) { symbols.push((word >> (12 - i * 2).to_u16()) & 3) }
+    }
+}
+
+/// encode_chunk encodes the longest start of the symbols, of which there is at least one, that one chunk can hold.
+priv fn encode_chunk(symbols: [u16]) -> StatusChunk {
+    // Take 7 symbols of any type, 14 that fit single bits, or a run of equal ones.
+    let first = symbols[0]
+    let count: u64 = 0
+    let is_run = true
+    let is_narrow = true
+    while count < symbols.len() {
+        let symbol = symbols[count]
+        let fits_narrow = count < 14 && is_narrow && symbol <= SYMBOL_SMALL_DELTA
+        let fits_run = count < MAX_RUN && is_run && symbol == first
+        if count >= 7 && !fits_narrow && !fits_run { break }
+        is_run = is_run && symbol == first
+        is_narrow = is_narrow && symbol <= SYMBOL_SMALL_DELTA
+        count += 1
+    }
+
+    // Prefer the run, then the full vector of single bits.
+    if is_run { return StatusChunk { word: (first << 13) | count.to_u16(), count } }
+    if count == 14 {
+        let word: u16 = 0b10
+        for symbol in symbols[..14] { word = (word << 1) | symbol }
+        return StatusChunk { word, count }
+    }
+
+    // Fill the unused places of a short vector with zeros.
+    let taken = std.num.min(count, 7)
+    let word: u16 = 0b11
+    for i in 0..7u64 { word = (word << 2) | (if i < taken { symbols[i] } else { 0 }) }
+    StatusChunk { word, count: taken }
+}

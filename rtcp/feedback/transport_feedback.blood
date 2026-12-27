@@ -1,0 +1,134 @@
+/// TransportFeedback reports when each packet arrived, as draft-holmer-rmcat-transport-wide-cc-extensions-01 describes.
+namespace rtcp
+
+/// FORMAT_TRANSPORT_WIDE is the feedback format of transport wide congestion control.
+pub const FORMAT_TRANSPORT_WIDE: u8 = 15
+
+/// DELTA_MICROSECONDS is the unit of the arrival deltas.
+pub const DELTA_MICROSECONDS: i64 = 250
+
+/// REFERENCE_MICROSECONDS is the unit of the reference time.
+pub const REFERENCE_MICROSECONDS: i64 = 64000
+
+/// MAX_STATUSES is the largest number of packets that one feedback packet, or all of them in a datagram, may report on.
+pub const MAX_STATUSES: u64 = 65535
+
+/// FEEDBACK_INFO_SIZE is the size of the body before the chunks.
+priv const FEEDBACK_INFO_SIZE: u64 = 16
+
+/// PacketStatus tells whether and when a packet arrived.
+@derive(Copy, Eq, Show)
+pub enum PacketStatus {
+    /// NotReceived reports a packet that did not arrive.
+    NotReceived
+    /// Received reports the arrival in units of 250 microseconds after the packet received before it.
+    Received { delta: i16 }
+    /// ReceivedWithoutDelta reports a packet that arrived at an unknown time.
+    ReceivedWithoutDelta
+}
+
+/// TransportFeedback reports on a range of packets.
+@derive(Eq, Show)
+pub struct TransportFeedback {
+    /// sender_ssrc identifies the receiver that sent the feedback.
+    pub sender_ssrc: u32
+    /// media_ssrc identifies one of the streams on the transport.
+    pub media_ssrc: u32
+    /// base_sequence is the transport wide sequence number of the first packet.
+    pub base_sequence: u16
+    /// reference_time is the start of the first delta in units of 64 milliseconds and wraps at 24 bits.
+    pub reference_time: u32
+    /// feedback_count numbers the feedback packets, so that a sender can detect lost ones.
+    pub feedback_count: u8
+    /// statuses holds up to MAX_STATUSES packets in the order of their sequence numbers.
+    pub statuses: Vec<PacketStatus> = []
+}
+
+/// read_transport_feedback reads the body of a transport feedback packet.
+priv fn read_transport_feedback(body: [u8]) -> TransportFeedback fails { Error } {
+    // Expand chunks until they cover the stated number of packets.
+    if body.len() < FEEDBACK_INFO_SIZE { fail .UnexpectedEnd }
+    let count = std.bytes.load_u16_be(body, 10).to_u64()
+    let symbols: Vec<u16> = []
+    let at = FEEDBACK_INFO_SIZE
+    while symbols.len() < count {
+        if body.len() < at + 2 { fail .UnexpectedEnd }
+        push_chunk_symbols(std.bytes.load_u16_be(body, at), count - symbols.len(), mut symbols)
+        at += 2
+    }
+
+    // Read the delta of each packet that has one.
+    let statuses: Vec<PacketStatus> = []
+    for symbol in symbols {
+        let size: u64 = if symbol == SYMBOL_SMALL_DELTA { 1 } else if symbol == SYMBOL_LARGE_DELTA { 2 } else { 0 }
+        if body.len() < at + size { fail .UnexpectedEnd }
+        statuses.push(match symbol {
+            SYMBOL_NOT_RECEIVED => .NotReceived,
+            SYMBOL_SMALL_DELTA => .Received { delta: body[at].to_i16() },
+            SYMBOL_LARGE_DELTA => .Received { delta: std.bytes.load_i16_be(body, at) },
+            _ => .ReceivedWithoutDelta,
+        })
+        at += size
+    }
+
+    // Read the fixed part.
+    TransportFeedback {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        media_ssrc: std.bytes.load_u32_be(body, 4),
+        base_sequence: std.bytes.load_u16_be(body, 8),
+        reference_time: std.bytes.load_u24_be(body, 12),
+        feedback_count: body[15],
+        statuses: move statuses,
+    }
+}
+
+/// symbol_of returns the shortest symbol that can carry the status.
+priv fn symbol_of(status: PacketStatus) -> u16 {
+    match status {
+        .NotReceived => SYMBOL_NOT_RECEIVED,
+        .Received { delta } => if delta >= 0 && delta <= 255 { SYMBOL_SMALL_DELTA } else { SYMBOL_LARGE_DELTA },
+        .ReceivedWithoutDelta => SYMBOL_WITHOUT_DELTA,
+    }
+}
+
+/// write_transport_feedback appends the packet.
+priv fn write_transport_feedback(f: TransportFeedback, mut out: std.bytes.Bytes) fails { Error } {
+    // Refuse values that do not fit their fields.
+    let kind = KIND_TRANSPORT_FEEDBACK
+    if f.statuses.len() > MAX_STATUSES { fail .TooLong { kind } }
+    if f.reference_time > 0xff_ffff { fail .InvalidField { kind } }
+
+    // Write the fixed part.
+    let start = begin_packet(mut out, kind, FORMAT_TRANSPORT_WIDE.to_u64())?
+    out.push_u32_be(f.sender_ssrc)
+    out.push_u32_be(f.media_ssrc)
+    out.push_u16_be(f.base_sequence)
+    out.push_u16_be(f.statuses.len().to_u16())
+    out.push_u24_be(f.reference_time)
+    out.push_byte(f.feedback_count)
+
+    // Write the chunks.
+    let symbols = f.statuses.map({ status => symbol_of(status) })
+    let at: u64 = 0
+    while at < symbols.len() {
+        let chunk = encode_chunk(symbols[at..])
+        out.push_u16_be(chunk.word)
+        at += chunk.count
+    }
+
+    // Write the deltas.
+    for status in f.statuses {
+        if status is .Received { delta } {
+            if delta >= 0 && delta <= 255 { out.push_byte(delta.to_u8()) } else { out.push_u16_be((delta.to_i32().cast_unsigned() & 0xffff).to_u16()) }
+        }
+    }
+
+    // Count the padding, because a receiver cannot tell it from deltas otherwise.
+    let padding = (4 - (out.len() - start) % 4) % 4
+    if padding > 0 {
+        for _ in 1..padding { out.push_byte(0) }
+        out.push_byte(padding.to_u8())
+        out.set(start, out.byte(start) | PADDING_BIT)
+    }
+    end_packet(mut out, start)?
+}

@@ -1,0 +1,80 @@
+namespace rtcp
+
+test "a negative acknowledgment round trips" {
+    let bytes: Vec<u8> = [0x81, 0xcd, 0, 3, 0x90, 0x2f, 0x9e, 0x2e, 0x90, 0x2f, 0x9e, 0x2f, 0xaa, 0xaa, 0x55, 0x55]
+    let packets = unmarshal(bytes)?
+    let expected = Nack { sender_ssrc: 0x902f9e2e, media_ssrc: 0x902f9e2f, pairs: [NackPair { packet_id: 0xaaaa, lost: 0x5555 }] }
+    assert packets == [Packet.Nack(move expected)]
+    assert packets[0].destination_ssrcs() == [0x902f9e2f] && marshal(packets)? == bytes
+}
+
+test "a negative acknowledgment needs a pair" {
+    assert (try unmarshal([0x81, 0xcd, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2])).err() == .Some(.InvalidPacket { kind: 205 })
+    assert (try unmarshal([0x81, 0xcd, 0, 1, 0, 0, 0, 1])).err() == .Some(.UnexpectedEnd)
+    assert (try marshal([Packet.Nack(Nack { sender_ssrc: 1, media_ssrc: 2 })])).err() == .Some(.InvalidField { kind: 205 })
+}
+
+test "sequence numbers group into pairs" {
+    assert Nack.of_sequences(1, 2, []).pairs.is_empty()
+    assert Nack.of_sequences(1, 2, [100, 101, 105, 115]).pairs == [NackPair { packet_id: 100, lost: 0x4011 }]
+    assert Nack.of_sequences(1, 2, [100, 117, 500, 501, 502]).pairs == [
+        NackPair { packet_id: 100 },
+        NackPair { packet_id: 117 },
+        NackPair { packet_id: 500, lost: 3 },
+    ]
+    assert Nack.of_sequences(1, 2, [7, 7]).pairs == [NackPair { packet_id: 7 }]
+}
+
+test "pairs list their packets across the wrap" {
+    let n = Nack.of_sequences(1, 2, [65534, 65535, 0, 14, 42, 58])
+    assert n.pairs.len() == 2 && n.sequences() == [65534, 65535, 0, 14, 42, 58]
+}
+
+test "a full intra request round trips" {
+    let bytes: Vec<u8> = [
+        0x84, 0xce, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x4b, 0xc4, 0xfc, 0xb4, 0x12, 0x34, 0x56, 0x78,
+        0x42, 0x00, 0x00, 0x00, 0x98, 0x76, 0x54, 0x32, 0x57, 0x00, 0x00, 0x00,
+    ]
+    let packets = unmarshal(bytes)?
+    let entries: Vec<FirEntry> = [FirEntry { ssrc: 0x12345678, sequence_number: 0x42 }, FirEntry { ssrc: 0x98765432, sequence_number: 0x57 }]
+    assert packets == [Packet.FullIntraRequest(FullIntraRequest { sender_ssrc: 0, media_ssrc: 0x4bc4fcb4, entries: move entries })]
+    assert packets[0].destination_ssrcs() == [0x12345678, 0x98765432] && marshal(packets)? == bytes
+}
+
+test "a full intra request needs whole entries" {
+    assert (try unmarshal([0x84, 0xce, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4])).err() == .Some(.InvalidPacket { kind: 206 })
+    assert (try unmarshal([0x84, 0xce, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])).err() == .Some(.InvalidPacket { kind: 206 })
+    assert (try marshal([Packet.FullIntraRequest(FullIntraRequest { sender_ssrc: 1 })])).err() == .Some(.InvalidField { kind: 206 })
+}
+
+test "a captured bitrate estimate round trips" {
+    let bytes: Vec<u8> = [143, 206, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 223, 72, 116, 237, 22]
+    let packets = unmarshal(bytes)?
+    assert packets == [Packet.BitrateEstimate(BitrateEstimate { sender_ssrc: 1, bitrate: 8927168, ssrcs: [1215622422] })]
+    assert packets[0].destination_ssrcs() == [1215622422] && marshal(packets)? == bytes
+}
+
+test "a bitrate rounds down to 18 bits" {
+    for pair in [(0u64, 0u64), (262143, 262143), (262145, 262144), (8927167, 8927104), (u64.MAX, 0xffff_c000_0000_0000)] {
+        let bytes = marshal([Packet.BitrateEstimate(BitrateEstimate { sender_ssrc: 1, bitrate: pair.0 })])?
+        assert unmarshal(bytes)? == [Packet.BitrateEstimate(BitrateEstimate { sender_ssrc: 1, bitrate: pair.1 })]
+    }
+}
+
+test "a bitrate over 64 bits becomes the largest" {
+    let bytes: Vec<u8> = [143, 206, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 0, 255, 255, 255]
+    assert unmarshal(bytes)? == [Packet.BitrateEstimate(BitrateEstimate { sender_ssrc: 1, bitrate: u64.MAX })]
+}
+
+test "damaged bitrate estimates are refused and other messages stay raw" {
+    // The count of streams or the media source is wrong.
+    let bytes: Vec<u8> = [143, 206, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 223]
+    assert (try unmarshal(bytes)).err() == .Some(.InvalidPacket { kind: 206 })
+    bytes[16] = 0
+    bytes[11] = 1
+    assert (try unmarshal(bytes)).err() == .Some(.InvalidPacket { kind: 206 })
+
+    // Another identifier is not an estimate.
+    bytes[12] = 0
+    assert unmarshal(bytes)? == [Packet.Raw(bytes.clone())]
+}

@@ -1,0 +1,50 @@
+/// Reader splits an RTPDump file into packets.
+namespace media.rtpdump
+
+/// Reader owns the part of the file that it has not returned.
+pub struct Reader {
+    /// input holds the unread bytes.
+    priv input: media.Input
+    /// header is the file header, once it was read.
+    priv header: Option<Header>
+}
+
+/// new returns a reader at the start of a file.
+pub fn Reader.new() -> Reader {
+    Reader { input: media.Input.new(), header: .None }
+}
+
+/// push appends the next chunk of the file.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    r.input.push(chunk)
+}
+
+/// finish states that the file has ended.
+pub fn Reader.finish(mut r: Reader) {
+    r.input.finish()
+}
+
+/// file_header returns the header of the file, or none until all of it arrives.
+pub fn Reader.file_header(mut r: Reader) -> Option<Header> fails { media.Error } {
+    if r.header.is_none() {
+        // The smallest file is longer than the longest line of text, so waiting for that many bytes is safe.
+        if !r.input.has(MAX_PREAMBLE_SIZE)? {
+            if r.input.is_finished() { fail .UnexpectedEnd }
+            return .None
+        }
+        let .Some(start) = preamble_size(r.input.rest()[..MAX_PREAMBLE_SIZE]) else { fail .InvalidSignature }
+        if !r.input.has(start + HEADER_SIZE)? { return .None }
+        r.header = .Some(Header.unmarshal(r.input.rest()[start..])?)
+        r.input.skip(start + HEADER_SIZE)
+    }
+    r.header
+}
+
+/// next returns the next packet, or none until all of it arrives or when the file has no more.
+pub fn Reader.next(mut r: Reader) -> Option<Packet> fails { media.Error } {
+    if r.file_header()?.is_none() || !r.input.has(PACKET_HEADER_SIZE)? { return .None }
+    let size = std.bytes.load_u16_be(r.input.rest(), 0).to_u64()
+    if size < PACKET_HEADER_SIZE { fail .InvalidHeader }
+    if !r.input.has(size)? { return .None }
+    .Some(Packet.unmarshal(r.input.take(size))?)
+}

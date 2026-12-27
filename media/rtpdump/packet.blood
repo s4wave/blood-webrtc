@@ -1,0 +1,47 @@
+/// Packet is one record of an RTPDump file.
+namespace media.rtpdump
+
+/// PACKET_HEADER_SIZE is the size of the header in front of each packet.
+priv const PACKET_HEADER_SIZE: u64 = 8
+
+/// MAX_RECORD_SIZE is the largest record that the 16-bit length holds.
+priv const MAX_RECORD_SIZE: u64 = 65535
+
+/// Packet is an RTP or RTCP packet with the time of its arrival.
+@derive(Eq, Show)
+pub struct Packet {
+    /// offset_millis is the time since the start of the recording in milliseconds.
+    pub offset_millis: u32
+    /// is_rtcp tells RTCP packets from RTP packets.
+    pub is_rtcp: bool = false
+    /// payload is the packet, which the recorder may have cut off behind its headers.
+    pub payload: Vec<u8>
+}
+
+/// unmarshal reads the record at the start of the data.
+pub fn Packet.unmarshal(data: [u8]) -> Packet fails { media.Error } {
+    // The length of the record includes its header.
+    if data.len() < PACKET_HEADER_SIZE { fail .UnexpectedEnd }
+    let size = std.bytes.load_u16_be(data, 0).to_u64()
+    if size < PACKET_HEADER_SIZE { fail .InvalidHeader }
+    if data.len() < size { fail .UnexpectedEnd }
+
+    // The original size of the packet is zero for RTCP.
+    Packet {
+        offset_millis: std.bytes.load_u32_be(data, 4),
+        is_rtcp: std.bytes.load_u16_be(data, 2) == 0,
+        payload: data[PACKET_HEADER_SIZE..size].to_vec(),
+    }
+}
+
+/// marshal returns the record.
+pub fn Packet.marshal(p: Packet) -> Vec<u8> fails { media.Error } {
+    let size = PACKET_HEADER_SIZE + p.payload.len()
+    if size > MAX_RECORD_SIZE { fail .TooLong }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_u16_be(size.to_u16())
+    out.push_u16_be(if p.is_rtcp { 0 } else { p.payload.len().to_u16() })
+    out.push_u32_be(p.offset_millis)
+    out.push_bytes(p.payload)
+    out.into_vec()
+}

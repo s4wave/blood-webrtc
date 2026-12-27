@@ -1,0 +1,82 @@
+/// Header starts an RTPDump file, as the rtptools of Columbia University define it.
+namespace media.rtpdump
+
+/// HEADER_SIZE is the size of the binary header.
+priv const HEADER_SIZE: u64 = 16
+
+/// MAX_PREAMBLE_SIZE is the size of the longest line of text in front of the binary header.
+priv const MAX_PREAMBLE_SIZE: u64 = 36
+
+/// PREAMBLE_START starts the line of text.
+priv const PREAMBLE_START: str = "#!rtpplay1.0 "
+
+/// MICROS_PER_SECOND converts seconds to microseconds.
+priv const MICROS_PER_SECOND: u64 = 1_000_000
+
+/// Header describes a recording.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// start_micros is the start of the recording in microseconds since the Unix epoch, whose seconds wrap in 2106.
+    pub start_micros: u64
+    /// source is the address that sent the packets.
+    pub source: std.sys.Ipv4Addr
+    /// port is the UDP port that sent the packets.
+    pub port: u16
+}
+
+/// unmarshal reads the binary header.
+pub fn Header.unmarshal(data: [u8]) -> Header fails { media.Error } {
+    if data.len() < HEADER_SIZE { fail .UnexpectedEnd }
+    let seconds = std.bytes.load_u32_be(data, 0).to_u64()
+    let micros = std.bytes.load_u32_be(data, 4).to_u64()
+    Header {
+        start_micros: seconds * MICROS_PER_SECOND + micros,
+        source: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 8)),
+        port: std.bytes.load_u16_be(data, 12),
+    }
+}
+
+/// marshal returns the binary header.
+pub fn Header.marshal(h: Header) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    out.push_u32_be((h.start_micros / MICROS_PER_SECOND).to_u32())
+    out.push_u32_be((h.start_micros % MICROS_PER_SECOND).to_u32())
+    out.push_u32_be(h.source.bits())
+    out.push_u16_be(h.port)
+    out.push_u16_be(0)
+    out.into_vec()
+}
+
+/// start_file returns the bytes in front of the first packet, which are the line of text and the binary header.
+pub fn Header.start_file(h: Header) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MAX_PREAMBLE_SIZE + HEADER_SIZE)
+    out.push_str(PREAMBLE_START)
+    out.push_str(h.source.text())
+    out.push_byte('/')
+    out.push_u64(h.port.to_u64())
+    out.push_byte('\n')
+    out.push_bytes(h.marshal())
+    out.into_vec()
+}
+
+/// preamble_size returns the size of the line of text at the start of a file, or none when it is malformed.
+/// Its address and port may differ from the ones in the binary header, which count.
+priv fn preamble_size(data: [u8]) -> Option<u64> {
+    // Skip the four numbers of the address, whose last one a slash follows.
+    if !std.bytes.starts_with(data, PREAMBLE_START) { return .None }
+    let at = PREAMBLE_START.len()
+    for i in 0..4u64 {
+        at = skip_number(data, at, 3, if i < 3 { '.' } else { '/' })?
+    }
+
+    // The port ends the line.
+    skip_number(data, at, 5, '\n')
+}
+
+/// skip_number returns the offset behind a number of at most the given digits and the byte that ends it.
+priv fn skip_number(data: [u8], from: u64, max_digits: u64, end: u8) -> Option<u64> {
+    let at = from
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' { at += 1 }
+    if at == from || at > from + max_digits || at >= data.len() || data[at] != end { return .None }
+    .Some(at + 1)
+}

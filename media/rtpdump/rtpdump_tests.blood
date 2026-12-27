@@ -1,0 +1,100 @@
+namespace media.rtpdump
+
+/// EMPTY_HEADER is a binary header with zeros.
+priv const EMPTY_HEADER: [u8; 16] = [0u8; 16]
+
+/// file_with returns a file with a valid line of text and the bytes behind it.
+priv fn file_with(rest: [u8]) -> Vec<u8> {
+    let file: Vec<u8> = b"#!rtpplay1.0 224.2.0.1/3456\n"
+    file.push_bytes(rest)
+    file
+}
+
+/// read_packets returns the packets of a whole file.
+priv fn read_packets(file: [u8]) -> Vec<Packet> fails { media.Error } {
+    let r = Reader.new()
+    r.push(file)
+    r.finish()
+    let packets: Vec<Packet> = []
+    while r.next()? is .Some(packet) { packets.push(packet.clone()) }
+    packets
+}
+
+test "the binary header counts, not the line of text" {
+    let r = Reader.new()
+    r.push(file_with([0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 1, 1, 0x22, 0xb8, 0, 0]))
+    let header = Header { start_micros: 1_000_002, source: std.sys.Ipv4Addr.from_bits(0x0101_0101), port: 8888 }
+    assert r.file_header()? == .Some(header)
+    r.finish()
+    assert r.next()?.is_none()
+    assert Header.unmarshal(header.marshal())? == header
+    assert header.start_file()[..23] == b"#!rtpplay1.0 1.1.1.1/88"
+}
+
+test "the longest and shortest line of text are accepted" {
+    for line in ["#!rtpplay1.0 255.255.255.255/65535\n", "#!rtpplay1.0 0.0.0.0/0\n"] {
+        let file = std.bytes.of_str(line)
+        file.push_bytes(EMPTY_HEADER)
+        assert read_packets(file)?.is_empty()
+    }
+}
+
+test "malformed lines of text are refused" {
+    let lines = [
+        "#!rtpplay1.0 \n", "#!rtpplay1.0 0.0.0.0\n", "#!rtpplay1.0 0.0.0/1\n", "#!rtpplay1.0 1234.0.0.0/1\n", "#!rtpplay1.0 0.0.0.0/123456\n",
+        "#!rtpplay1.0 0.0.0.0/\n", "#!rtpplay2.0 0.0.0.0/1\n", " #!rtpplay1.0 0.0.0.0/1\n",
+    ]
+    for line in lines {
+        let file = std.bytes.of_str(line)
+        file.push_bytes(EMPTY_HEADER)
+        file.push_bytes(EMPTY_HEADER)
+        assert (try read_packets(file)).err() == .Some(.InvalidSignature)
+    }
+}
+
+test "files that end early or have impossible records fail" {
+    assert (try read_packets([])).err() == .Some(.UnexpectedEnd)
+    let cases: Vec<(Vec<u8>, media.Error)> = [
+        ([0], .UnexpectedEnd), ([0xff, 0xff, 0, 0, 0, 0, 0, 0, 0], .UnexpectedEnd), ([0, 0, 0, 0, 0, 0, 0, 0], .InvalidHeader),
+        ([0, 7, 0, 0, 0, 0, 0, 0], .InvalidHeader),
+    ]
+    for case in cases {
+        let file = file_with(EMPTY_HEADER)
+        file.push_bytes(case.0)
+        assert (try read_packets(file)).err() == .Some(case.1)
+    }
+}
+
+test "records are read alone" {
+    let packet = Packet { offset_millis: 0x0102_0304, payload: [9, 8] }
+    assert packet.marshal()? == [0, 10, 0, 2, 1, 2, 3, 4, 9, 8]
+    assert Packet.unmarshal([0, 10, 0, 2, 1, 2, 3, 4, 9, 8, 7])? == packet
+    assert (try Packet.unmarshal([0, 10, 0, 2, 1, 2, 3, 4, 9])).err() == .Some(.UnexpectedEnd)
+    assert (try Packet.unmarshal([0, 10, 0])).err() == .Some(.UnexpectedEnd)
+    assert (try Packet { offset_millis: 0, payload: Vec.filled<u8>(65528, 0) }.marshal()).err() == .Some(.TooLong)
+    assert Packet { offset_millis: 0, payload: Vec.filled<u8>(65527, 0) }.marshal()?.len() == 65535
+}
+
+test "a recording returns its header and packets in chunks of any size" {
+    let header = Header { start_micros: 1_700_000_000_123_456, source: std.sys.Ipv4Addr.from_bits(0xc0a8_0a01), port: 65535 }
+    let packets = [
+        Packet { offset_millis: 1, is_rtcp: true, payload: [0x81, 0xcb, 0, 0x0c, 0x90, 0x2f, 0x9e, 0x2e, 3, 0x46, 0x4f, 0x4f] },
+        Packet { offset_millis: 2, payload: [0x90, 0x60, 0x69, 0x8f] },
+        Packet { offset_millis: 0xffff_ffff, is_rtcp: true, payload: [0x81] },
+    ]
+    let file = header.start_file()
+    for packet in packets { file.push_bytes(packet.marshal()?) }
+    for chunk in 1..100u64 {
+        let r = Reader.new()
+        let found: Vec<Packet> = []
+        let at: u64 = 0
+        while at < file.len() {
+            let end = std.num.min(at + chunk, file.len())
+            r.push(file[at..end])
+            while r.next()? is .Some(packet) { found.push(packet.clone()) }
+            at = end
+        }
+        r.finish()
+        assert r.next()?.is_none() && r.file_header()? == .Some(header) && found == packets
+    }
+}

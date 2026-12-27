@@ -1,0 +1,236 @@
+/// The tests in this file connect whole peer connections with Pion WebRTC v4.2.31.
+namespace interop_peer
+
+/// Topic is what a test does with a Pion process.
+@derive(Copy, Eq)
+priv enum Topic {
+    /// Data exchanges messages after an offer of either side.
+    Data { is_offering: bool }
+    /// Media adds tracks later, restarts ICE and takes an offer back.
+    Media
+    /// Relay leaves nothing but a TURN server.
+    Relay
+}
+
+/// meet_pion runs a conversation with a new Pion process and returns what went wrong, or an empty text.
+priv fn meet_pion(topic: Topic) -> str
+    needs { blood_crypto.Native, ice_net.Native, turn.PasswordHash, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let settings = blood_webrtc.SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    let api = blood_webrtc.open(blood_webrtc.ApiConfig { settings: move settings })?
+    defer blood_webrtc.close(move api)
+    scope {
+        let serving = fork { blood_webrtc.serve(api) }
+        let failure = explain(api, topic)
+        blood_webrtc.stop(api)
+        std.tasks.Task.join_ok(move serving)
+        failure
+    }
+}
+
+/// explain runs the conversation and returns what went wrong, or an empty text.
+priv fn explain(api: std.sync.Mutex<blood_webrtc.Api>, topic: Topic) -> str
+    needs { blood_crypto.Native, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    try {
+        converse(api, topic)?
+        ""
+    } catch {
+        BridgeError.TooSlow(known) => "no progress after $known",
+        BridgeError.Ended => "the process or its report is missing",
+        e => "$e",
+    }
+}
+
+/// converse connects to a new process and runs the conversation.
+priv fn converse(api: std.sync.Mutex<blood_webrtc.Api>, topic: Topic)
+    needs { blood_crypto.Native, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { rtcerr.Error, BridgeError } {
+    // The process may also run a TURN server for the connection.
+    let arguments: Vec<str> = if topic == .Relay { ["turn"] } else { [] }
+    let child = (try spawn_pion(arguments)).ok() ?? fail .Ended
+    let made = try blood_webrtc.new_peer_connection(api, blood_webrtc.Configuration {})
+    let .Ok(pc) = move made else {
+        child.abort()
+        fail .Ended
+    }
+    let b = new_bridge(move pc, move child)
+    defer end_bridge(move b)
+    match topic {
+        .Data(is_offering) => exchange_data(mut b, is_offering)?,
+        .Media => exchange_media(mut b)?,
+        .Relay => {
+            let port = answer_to(mut b, "turn")?
+            let server = blood_webrtc.IceServer { urls: ["turn:127.0.0.1:$port?transport=udp"], username: "user", credential: "secret" }
+            b.pc.set_configuration(blood_webrtc.Configuration { ice_servers: [server], ice_transport_policy: .Relay })?
+            exchange_data(mut b, true)?
+            assert b.pc.ice_gatherer().candidates.all { c => c.kind == .Relay }
+        }
+    }
+
+    // A graceful close of either side ends the other one.
+    if topic == (.Data { is_offering: false }) {
+        tell(mut b, "close")?
+        until(mut b) { b => b.pc.connection_state() == .Closed && b.events.contains(.DataChannelClosed { channel: 1 }) }?
+    }
+    assert b.pc.graceful_close() && b.pc.connection_state() == .Closed
+    until(mut b) { b => b.lines.contains("state closed") }?
+}
+
+/// end_bridge releases both sides.
+priv fn end_bridge(move b: Bridge) needs { std.sys.Net, std.sys.Clock, std.sys.Process, blood_crypto.Native } {
+    let Bridge { pc, child, .. } = move b
+    pc.free()
+    child.abort()
+}
+
+/// exchange_data opens a channel on both sides and compares the reports.
+priv fn exchange_data(mut b: Bridge, is_offering: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error, BridgeError } {
+    // Either side makes the first offer.
+    let chat = b.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+    tell(mut b, "channel theirs")?
+    if is_offering { offer_to_pion(mut b, peer.OfferOptions {})? } else { answer_pion(mut b, "offer")? }
+    until(mut b) { b => is_connected(b) && b.lines.contains("open theirs") && b.lines.contains("announced chat") }?
+    until(mut b) { b => b.events.contains(.DataChannelAnnounced { channel: 1 }) && b.events.contains(.DataChannelOpened { channel: 0 }) }?
+    assert b.pc.data_channel(1).map({ move c => c.options().label.clone() }) == .Some("theirs")
+
+    // Pion returns every message of both channels.
+    for i in 0..100u64 {
+        b.pc.send(chat, Vec.filled(1 + i * 300, i.to_u8()))?
+        b.pc.send_text(1, "text $i")?
+    }
+    until(mut b) { b => echoes(b, 0) == 100 && echoes(b, 1) == 100 }?
+    assert b.events.contains(.DataChannelMessage { channel: 0, is_text: false, data: Vec.filled(29701, 99u8) })
+    assert b.events.contains(.DataChannelMessage { channel: 1, is_text: true, data: std.bytes.of_str("text 99") })
+    tell(mut b, "stats")?
+    assert answer_to(mut b, "stats")? == "channel:chat:100:100 channel:theirs:100:100 pair"
+    let report = b.pc.get_stats()
+    assert report.of_kind("candidate-pair").len() == 1 && report.of_kind("data-channel").len() == 2 && report.of_kind("certificate").len() == 2
+    if report.find("data-channel-0") is .Some(.DataChannel(s)) { assert s.messages_sent == 100 && s.messages_received == 100 } else { assert false }
+    if report.find("transport") is .Some(.Transport(t)) { assert t.ice_role == (if is_offering { "controlling" } else { "controlled" }) } else { assert false }
+
+    // The end of a channel reaches the other side.
+    b.pc.close_data_channel(chat)?
+    until(mut b) { b => b.lines.contains("ended chat") && b.events.contains(.DataChannelClosed { channel: 0 }) }?
+    assert b.pc.data_channel(1).map({ move c => c.state() }) == .Some(.Open)
+}
+
+/// send_frames sends frames of a track and waits until Pion has all of them.
+priv fn send_frames(mut b: Bridge, mut source: media_pipeline.track.StaticSample, count: u64)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error, BridgeError } {
+    // The first frames may come before Pion has its keys.
+    let arrived: u64 = 0
+    while arrived < count {
+        b.pc.write_sample(mut source, media_pipeline.track.Sample { data: [0x10, 1, 2, 3], duration: 20 * MS })?
+        listen(mut b)?
+        tell(mut b, "count")?
+        arrived += std.num.parse_u64(answer_to(mut b, "count")?) ?? 0
+    }
+}
+
+/// until_sent sends frames of a track until Pion reports it.
+priv fn until_sent(mut b: Bridge, mut source: media_pipeline.track.StaticSample, report: str)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error, BridgeError } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while !b.lines.contains(report) {
+        if std.sys.Clock.now() > end { fail .TooSlow { known: describe(b) } }
+        b.pc.write_sample(mut source, media_pipeline.track.Sample { data: [0xfc, 1, 2, 3], duration: 20 * MS })?
+        listen(mut b)?
+    }
+}
+
+/// exchange_media adds tracks on both sides, with a rollback and ICE restarts in between.
+priv fn exchange_media(mut b: Bridge)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native }
+    fails { rtcerr.Error, BridgeError } {
+    // This side begins with a camera and a microphone.
+    let camera = media_pipeline.track.TrackInfo { id: "camera", stream_id: "blood", codec: media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 } }
+    let voice = media_pipeline.track.TrackInfo {
+        id: "microphone", stream_id: "blood", codec: media_engine.Codec { mime_type: media_engine.MIME_OPUS, clock_rate: 48000, channels: 2 },
+    }
+    let sender = b.pc.add_track(camera)?
+    let speaker = b.pc.add_track(voice)?
+    offer_to_pion(mut b, peer.OfferOptions {})?
+    let made: Option<media_pipeline.track.StaticSample> = try media_pipeline.track.StaticSample.new(camera, media_pipeline.track.Start { sequence: 65500, timestamp: 1 })
+    let source = move made ?? fail .Ended
+    b.pc.bind_track(sender, 0, mut source)?
+    until(mut b) { b => is_connected(b) }?
+    send_frames(mut b, mut source, 50)?
+    assert b.lines.contains("track video camera blood")
+    tell(mut b, "pli")?
+    until(mut b) { b => b.events.any { e => e is .Control(_) } }?
+
+    // The microphone has a transceiver of its own.
+    let microphone: Option<media_pipeline.track.StaticSample> = try media_pipeline.track.StaticSample.new(voice, media_pipeline.track.Start { sequence: 1, timestamp: 1 })
+    let sound = move microphone ?? fail .Ended
+    b.pc.bind_track(speaker, 0, mut sound)?
+    until_sent(mut b, mut sound, "track audio microphone blood")?
+
+    // Both sides offer at once, and this one gives way.
+    b.pc.set_local_description(b.pc.create_offer(peer.OfferOptions { ice_restart: true })?)?
+    assert b.pc.signaling_state() == .HaveLocalOffer
+    b.pc.set_local_description(jsep.SessionDescription { kind: .Rollback })?
+    tell(mut b, "track screen")?
+    answer_pion(mut b, "offer")?
+    until(mut b) { b => media(b) > 50 }?
+    let track = b.pc.transceivers()[sender].receiver().tracks()[0].clone()
+    assert track.id == "screen" && track.stream_id == "pion" && b.pc.transceivers()[sender].current_direction() == .Some(.SendRecv)
+    b.pc.request_key_frame(sender, 0)?
+    let _ = answer_to(mut b, "wanted")?
+
+    // Either side restarts ICE while media flows.
+    for is_offering in [true, false] {
+        let old = b.pc.ice_gatherer().candidates.len()
+        b.events.clear()
+        if is_offering { offer_to_pion(mut b, peer.OfferOptions { ice_restart: true })? } else { answer_pion(mut b, "offer restart")? }
+        until(mut b) { b => b.events.contains(.IceGatheringStateChanged { state: .Complete }) && b.pc.ice_transport().state == .Connected }?
+        b.events.clear()
+        until(mut b) { b => media(b) > 50 }?
+        send_frames(mut b, mut source, 50)?
+        assert b.pc.connection_state() == .Connected && b.pc.ice_gatherer().candidates.len() == old
+    }
+
+    // The report counts both directions, and Pion has told what it received.
+    until(mut b) { b => has_remote_report(b) }?
+    let report = b.pc.get_stats()
+    assert report.of_kind("outbound-rtp").len() == 2 && report.of_kind("inbound-rtp").len() == 1
+    if report.find(report.of_kind("inbound-rtp")[0]) is .Some(.InboundRtp(s)) { assert s.counters.packets_received > 150 } else { assert false }
+
+    // Pion stops its track, and then this side ends the transceiver.
+    tell(mut b, "untrack")?
+    answer_pion(mut b, "offer")?
+    assert b.pc.transceivers()[sender].current_direction() == .Some(.SendOnly)
+    let _ = b.pc.unbind_track(sender, 0, mut source)
+    b.pc.stop_transceiver(sender)?
+    offer_to_pion(mut b, peer.OfferOptions {})?
+    assert b.pc.transceivers()[sender].is_stopped() && b.pc.signaling_state() == .Stable
+}
+
+/// has_remote_report reports whether Pion has told how many packets it received.
+priv fn has_remote_report(b: Bridge) -> bool needs { std.sys.Clock } {
+    let report = b.pc.get_stats()
+    let ids = report.of_kind("remote-inbound-rtp")
+    !ids.is_empty() && report.find(ids[0]) is .Some(.RemoteInboundRtp(s)) && s.counters.packets_received > 100
+}
+
+test "Pion exchanges data channels after an offer of either side" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        if !has_go() { std.test.skip("go is missing") }
+        for is_offering in [true, false] { assert meet_pion(.Data { is_offering })? == "" }
+    }
+}
+
+test "Pion exchanges media across a rollback, renegotiations and ICE restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        if !has_go() { std.test.skip("go is missing") }
+        assert meet_pion(.Media)? == ""
+    }
+}
+
+test "a connection that hides its address reaches Pion over TURN" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        if !has_go() { std.test.skip("go is missing") }
+        assert meet_pion(.Relay)? == ""
+    }
+}
+

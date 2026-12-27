@@ -1,0 +1,100 @@
+/// The types in this file are what a host exchanges with an association.
+namespace sctp
+
+/// SECOND is one second in nanoseconds, the unit of every time in this package.
+pub const SECOND: u64 = 1_000_000_000
+
+/// SEED_SIZE is the number of secret random bytes that an association needs.
+pub const SEED_SIZE: u64 = 40
+
+/// MAX_STREAMS is the number of streams in each direction, whose identifiers end at 65534.
+pub const MAX_STREAMS: u16 = 65535
+
+/// Config sets the limits of an association. Both peers may use the defaults.
+pub struct Config {
+    /// port is the SCTP port of both sides, which the session description names.
+    pub port: u16 = 5000
+    /// max_packet is the size of the largest packet that the layer below carries.
+    pub max_packet: u64 = 1191
+    /// receive_window bounds the bytes that wait for missing data.
+    pub receive_window: u64 = 1048576
+    /// max_receive bounds one received message, and must fit in the receive window.
+    pub max_receive: u64 = 262144
+    /// max_send bounds one sent message, which the peer states in its session description.
+    pub max_send: u64 = 65536
+    /// initial_rto is the time before the first retransmission, before a round trip was measured.
+    pub initial_rto: u64 = SECOND
+    /// min_rto is the smallest retransmission time.
+    pub min_rto: u64 = SECOND
+    /// max_rto is the largest retransmission time.
+    pub max_rto: u64 = 60_000_000_000
+    /// heartbeat is the time between checks of an idle peer.
+    pub heartbeat: u64 = 30_000_000_000
+}
+
+/// Reliability says how long the association tries to deliver a message.
+@derive(Copy, Eq, Show)
+pub enum Reliability {
+    /// Reliable never gives up.
+    Reliable
+    /// Retransmits gives up after this many repetitions.
+    Retransmits { count: u32 }
+    /// Lifetime gives up after this many nanoseconds.
+    Lifetime { nanos: u64 }
+}
+
+/// SendOptions says how a message travels.
+@derive(Copy)
+pub struct SendOptions {
+    /// ordered delivers the message after the earlier ordered messages of its stream.
+    pub ordered: bool = true
+    /// reliability says when to give up.
+    pub reliability: Reliability = .Reliable
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Transmit sends a packet to the peer.
+    Transmit { packet: Vec<u8> }
+    /// Connected reports that both sides can exchange messages.
+    Connected
+    /// Message delivers what the peer sent on a stream, with its payload protocol identifier.
+    Message { stream: u16, ppid: u32, data: Vec<u8> }
+    /// PeerReset reports that the peer finished sending on a stream and may start it over.
+    PeerReset { stream: u16 }
+    /// ResetDone reports that the peer agreed to a reset that this side asked for.
+    ResetDone { stream: u16 }
+    /// Closed is the last effect and says why the association ended.
+    Closed { reason: CloseReason }
+}
+
+/// CloseReason says why an association ended.
+@derive(Copy, Eq, Show)
+pub enum CloseReason {
+    /// Finished means that both sides delivered their data and agreed to end.
+    Finished
+    /// Requested means that the host aborted.
+    Requested
+    /// PeerAborted means that the peer aborted, with its cause code or 0.
+    PeerAborted { cause: u16 }
+    /// TimedOut means that the peer left too many packets unanswered.
+    TimedOut
+    /// ProtocolViolation means that the peer broke a rule that has no recovery.
+    ProtocolViolation
+}
+
+/// Error reports why a call was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Closed reports an association that is ending or has ended.
+    Closed
+    /// Empty reports a message without data, which SCTP cannot carry.
+    Empty
+    /// TooLong reports a message over max_send.
+    TooLong
+    /// InvalidStream reports a stream that the peer does not accept.
+    InvalidStream
+    /// Resetting reports a stream whose reset has not finished.
+    Resetting
+}

@@ -1,0 +1,160 @@
+/// The functions in this file open and close the association and watch an idle peer.
+namespace sctp
+
+/// restart_control sends the packet of a new phase and starts its timer.
+priv fn restart_control(mut a: Association, now: u64) {
+    a.control_tries = 0
+    send_control(mut a)
+    a.control_at = now + a.config.initial_rto
+}
+
+/// send_control sends the opening or closing packet that the phase repeats.
+priv fn send_control(mut a: Association) {
+    match a.phase {
+        .InitSent => {
+            // The tag of the packet stays zero, because the peer has not named one.
+            let packet = new_packet(a.config, 0)
+            push_init(mut packet, a.config, a.tag, low32(a.outbound.first_tsn), [], [])
+            transmit(mut a, move packet)
+        }
+        .CookieSent => {
+            let cookie = a.peer_cookie.clone()
+            send_chunk(mut a, COOKIE_ECHO, 0, cookie)
+        }
+        .ShutdownSent => {
+            let value: Vec<u8> = []
+            value.push_u32_be(low32(a.inbound.cumulative))
+            send_chunk(mut a, SHUTDOWN, 0, value)
+        }
+        .ShutdownAckSent => send_chunk(mut a, SHUTDOWN_ACK, 0, []),
+        _ => {}
+    }
+}
+
+/// repeat_control repeats the packet with growing pauses and gives up after a while.
+priv fn repeat_control(mut a: Association, now: u64) {
+    if a.control_tries >= MAX_INIT_TRIES {
+        abort_with(mut a, CAUSE_USER, .TimedOut)
+        return
+    }
+    a.control_tries += 1
+    send_control(mut a)
+    a.control_at = now + std.num.min(a.config.initial_rto << a.control_tries, a.config.max_rto)
+}
+
+/// store_peer takes over what the peer said about itself.
+priv fn store_peer(mut a: Association, init: PeerInit) {
+    // Nothing from the peer counts before this.
+    a.peer_tag = init.tag
+    a.peer_streams = init.inbound
+    a.forwards = init.forwards
+    a.resets = init.resets
+    a.outbound.peer_window = init.window.to_u64()
+    a.inbound = new_inbound(init.tsn)
+    a.reconfig.expected = init.tsn
+}
+
+/// receive_init answers an INIT. When both sides open at once, each answers with the values that it already sent.
+priv fn receive_init(mut a: Association, value: [u8], _now: u64) {
+    // A connected peer sends INIT only as a late copy.
+    if a.phase != .Idle && a.phase != .InitSent && a.phase != .CookieSent { return }
+    let .Some(init) = read_init(value) else { return }
+    if a.phase != .CookieSent { store_peer(mut a, init) }
+
+    // The cookie holds no state, because DTLS already proved who sends.
+    let packet = new_packet(a.config, init.tag)
+    push_init(mut packet, a.config, a.tag, low32(a.outbound.first_tsn), a.cookie, init.unknown)
+    transmit(mut a, move packet)
+}
+
+/// receive_init_ack returns the cookie of the peer.
+priv fn receive_init_ack(mut a: Association, value: [u8], now: u64) {
+    // A side that waits for something else has no use for it.
+    if a.phase != .InitSent { return }
+    let .Some(init) = read_init(value) else { return }
+    if init.cookie.is_empty() { return }
+    store_peer(mut a, init)
+    a.peer_cookie = init.cookie.clone()
+    a.phase = .CookieSent
+    restart_control(mut a, now)
+}
+
+/// receive_cookie accepts the peer that returns the right cookie, and accepts it again when the answer was lost.
+priv fn receive_cookie(mut a: Association, value: [u8], now: u64) {
+    if a.peer_tag == 0 || value != a.cookie[..] { return }
+    send_chunk(mut a, COOKIE_ACK, 0, [])
+    if a.phase == .Idle || a.phase == .InitSent || a.phase == .CookieSent { establish(mut a, now) }
+}
+
+/// establish starts the exchange of messages.
+priv fn establish(mut a: Association, now: u64) {
+    a.phase = .Connected
+    a.control_at = NEVER
+    a.heartbeat_at = now + a.config.heartbeat
+    a.effects.push(.Connected)
+}
+
+/// has_unfinished reports whether the peer has not acknowledged everything.
+priv fn has_unfinished(a: Association) -> bool {
+    a.outbound.sent.items.len() > a.outbound.sent.gone || a.outbound.sending < queue_end(a.outbound.messages)
+}
+
+/// advance_shutdown takes the next step towards the end once all data arrived.
+priv fn advance_shutdown(mut a: Association, now: u64) {
+    // Both waiting phases have one successor.
+    if a.phase != .ShutdownPending && a.phase != .ShutdownReceived { return }
+    if has_unfinished(a) { return }
+    a.phase = if a.phase == .ShutdownPending { .ShutdownSent } else { .ShutdownAckSent }
+    a.heartbeat_at = NEVER
+    restart_control(mut a, now)
+}
+
+/// receive_shutdown stops new messages, and settle answers after the queued ones arrived.
+priv fn receive_shutdown(mut a: Association, value: [u8], now: u64) {
+    // It acknowledges data like SACK does.
+    if value.len() < 4 { return }
+    if a.phase == .Connected || a.phase == .ShutdownPending || a.phase == .ShutdownReceived {
+        a.phase = .ShutdownReceived
+        acknowledge(mut a, std.bytes.load_u32_be(value, 0), [], now)
+        return
+    }
+
+    // When both sides end at once, the answers cross. A repeated SHUTDOWN means that the answer was lost.
+    if a.phase == .ShutdownSent || a.phase == .ShutdownAckSent {
+        a.phase = .ShutdownAckSent
+        restart_control(mut a, now)
+    }
+}
+
+/// receive_shutdown_ack sends the last packet.
+priv fn receive_shutdown_ack(mut a: Association) {
+    if a.phase != .ShutdownSent && a.phase != .ShutdownAckSent { return }
+    send_chunk(mut a, SHUTDOWN_COMPLETE, 0, [])
+    finish(mut a, .Finished)
+}
+
+/// check_peer sends a heartbeat when nothing else would notice that the peer is gone.
+priv fn check_peer(mut a: Association, now: u64) {
+    // Count the last one when it has no answer.
+    a.heartbeat_at = now + a.config.heartbeat
+    if a.heartbeat_waits { a.errors += 1 }
+    if has_unfinished(a) { return }
+
+    // The peer returns the time.
+    let value: Vec<u8> = []
+    let at = begin_param(mut value, PARAM_HEARTBEAT)
+    value.push_u64_be(now)
+    end_chunk(mut value, at)
+    a.heartbeat_waits = true
+    send_chunk(mut a, HEARTBEAT, 0, value)
+}
+
+/// receive_heartbeat_ack measures the round trip.
+priv fn receive_heartbeat_ack(mut a: Association, value: [u8], now: u64) {
+    // The value is the parameter that this side sent.
+    if !a.heartbeat_waits || value.len() != 12 { return }
+    let sent = std.bytes.load_u64_be(value, 4)
+    a.heartbeat_waits = false
+    a.errors = 0
+    if sent <= now { measure(mut a.outbound, a.config, now - sent) }
+}

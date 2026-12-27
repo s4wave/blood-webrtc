@@ -1,0 +1,58 @@
+/// The functions in this file extend wrapping sequence numbers, so that the rest of the package compares plain integers.
+namespace sctp
+
+/// TSN_BASE lies above every 32-bit number, so that extended numbers have room below the first one.
+priv const TSN_BASE: u64 = 0x1_0000_0000
+
+/// SSN_BASE is the same for the 16-bit numbers of a stream.
+priv const SSN_BASE: u64 = 0x1_0000
+
+/// low32 returns the number as it travels.
+priv fn low32(n: u64) -> u32 { (n & 0xffff_ffff).to_u32() }
+
+/// low16 returns the number as it travels.
+priv fn low16(n: u64) -> u16 { (n & 0xffff).to_u16() }
+
+/// extend32 returns the extended number closest to a known one.
+priv fn extend32(near: u64, n: u32) -> u64 {
+    let ahead = n.wrapping_sub(low32(near)).to_u64()
+    if ahead < 0x8000_0000 { near + ahead } else { near + ahead - TSN_BASE }
+}
+
+/// extend16 returns the extended number closest to a known one.
+priv fn extend16(near: u64, n: u16) -> u64 {
+    let ahead = n.wrapping_sub(low16(near)).to_u64()
+    if ahead < 0x8000 { near + ahead } else { near + ahead - SSN_BASE }
+}
+
+/// Queue is a list that grows at the end, shrinks at the front and finds an item by its number in constant time.
+priv struct Queue<T> {
+    /// items holds the entries behind some that are already gone.
+    priv items: Vec<T>
+    /// gone counts the entries at the front of items that were removed.
+    priv gone: u64
+    /// first is the number of the first entry.
+    priv first: u64
+}
+
+/// new_queue returns an empty queue whose first entry will have the number.
+priv fn new_queue<T>(first: u64) -> Queue<T> { Queue { items: [], gone: 0, first } }
+
+/// queue_end returns the number that the next entry will have.
+priv fn queue_end<T>(q: Queue<T>) -> u64 { q.first + q.items.len() - q.gone }
+
+/// slot returns the index in items of an entry.
+priv fn slot<T>(q: Queue<T>, number: u64) -> u64 { q.gone + number - q.first }
+
+/// drop_first removes the first entry. The list moves its items only after half of them are gone, so the cost evens out.
+priv fn drop_first<T>(mut q: Queue<T>) {
+    // Count the entry as gone.
+    q.gone += 1
+    q.first += 1
+
+    // Reclaim the space.
+    if q.gone >= 64 && q.gone * 2 >= q.items.len() {
+        q.items.drop_front(q.gone)
+        q.gone = 0
+    }
+}

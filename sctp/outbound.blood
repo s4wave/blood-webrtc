@@ -1,0 +1,296 @@
+/// Outbound holds the messages that the host queued and the chunks that travel.
+namespace sctp
+
+/// Lane is the outgoing half of a stream.
+@derive(Copy)
+priv struct Lane {
+    /// stream is the identifier.
+    priv stream: u16
+    /// next_ssn is the number of the next ordered message.
+    priv next_ssn: u16 = 0
+    /// buffered counts the bytes without an acknowledgment.
+    priv buffered: u64 = 0
+    /// unsent counts the messages with bytes that were never sent.
+    priv unsent: u64 = 0
+    /// resetting refuses new messages until the peer agreed to start over.
+    priv resetting: bool = false
+}
+
+/// OutMessage is one message of the host. Its chunks refer to its data, so the data is copied only into packets.
+priv struct OutMessage {
+    /// lane is the index of its stream.
+    priv lane: u64
+    /// ppid is the payload protocol identifier.
+    priv ppid: u32
+    /// options says how it travels.
+    priv options: SendOptions
+    /// expires_at is the time to give up.
+    priv expires_at: u64
+    /// data is the payload.
+    priv data: Vec<u8>
+    /// ssn is its number in the stream, from its first chunk on.
+    priv ssn: u16 = 0
+    /// cut is the number of bytes that chunks cover.
+    priv cut: u64 = 0
+    /// first_tsn is the number of its first chunk.
+    priv first_tsn: u64 = 0
+    /// last_tsn is the number of its last chunk so far, or 0 without one.
+    priv last_tsn: u64 = 0
+}
+
+/// ChunkState is what became of a chunk.
+@derive(Copy, Eq)
+priv enum ChunkState {
+    /// Flying waits for an acknowledgment.
+    Flying
+    /// Lost waits to be sent again.
+    Lost
+    /// Arrived is acknowledged behind a gap.
+    Arrived
+    /// Abandoned will never be sent again.
+    Abandoned
+}
+
+/// SentChunk is one numbered part of a message.
+@derive(Copy)
+priv struct SentChunk {
+    /// message is the number of its message.
+    priv message: u64
+    /// from is the offset of its first byte.
+    priv from: u32
+    /// size is the number of its bytes.
+    priv size: u32
+    /// sends counts its transmissions.
+    priv sends: u32
+    /// misses counts the acknowledgments that skipped it.
+    priv misses: u8
+    /// state is what became of it.
+    priv state: ChunkState
+    /// sent_at is the time of the last transmission.
+    priv sent_at: u64
+}
+
+/// Outbound owns the outgoing direction.
+priv struct Outbound {
+    /// unit is the largest payload of a chunk, by which the congestion window counts.
+    priv unit: u64
+    /// first_tsn is the number of the first chunk.
+    priv first_tsn: u64
+    /// index finds the lane of a stream.
+    priv index: Map<u16, u64>
+    /// lanes holds the streams in use.
+    priv lanes: Vec<Lane>
+    /// messages holds every message until its last chunk is acknowledged.
+    priv messages: Queue<OutMessage>
+    /// sending is the number of the first message with unsent bytes.
+    priv sending: u64
+    /// sent holds the chunks behind the peer's cumulative acknowledgment by their number.
+    priv sent: Queue<SentChunk>
+    /// lost orders the numbers of the lost chunks.
+    priv lost: std.BTreeMap<u64, ()>
+    /// flying counts the bytes of the flying chunks.
+    priv flying: u64 = 0
+    /// peer_window is the space that the peer last reported.
+    priv peer_window: u64
+    /// window is the congestion window.
+    priv window: u64
+    /// threshold separates fast from careful growth.
+    priv threshold: u64
+    /// partial collects acknowledged bytes for careful growth.
+    priv partial: u64 = 0
+    /// recovery is the number whose acknowledgment ends fast recovery, or 0 outside of it.
+    priv recovery: u64 = 0
+    /// burst lets one packet of lost chunks pass the congestion window.
+    priv burst: bool = false
+    /// round_trip is the smoothed round trip, or 0 before the first one.
+    priv round_trip: u64 = 0
+    /// variance is the smoothed deviation of the round trip.
+    priv variance: u64 = 0
+    /// rto is the time after which an unanswered chunk counts as lost.
+    priv rto: u64
+    /// max_rto bounds the pause after repeated timeouts.
+    priv max_rto: u64
+    /// timeouts counts the timeouts since the peer last acknowledged something new, each of which doubles the pause.
+    priv timeouts: u64 = 0
+    /// resend_at is the time of that check.
+    priv resend_at: u64 = NEVER
+    /// skipped is the last number that the peer may skip.
+    priv skipped: u64
+    /// skip_due asks for a FORWARD_TSN.
+    priv skip_due: bool = false
+    /// skip_at is the time of the last one.
+    priv skip_at: u64 = 0
+}
+
+/// new_outbound returns the state before the first message.
+priv fn new_outbound(config: Config, tsn: u32) -> Outbound {
+    // Start with the window of RFC 9260 section 7.2.1.
+    let unit = (config.max_packet - HEADER_SIZE - DATA_HEADER_SIZE) & ~3u64
+    let first = TSN_BASE + tsn.to_u64()
+    Outbound {
+        unit, first_tsn: first, index: Map.new(), lanes: [], messages: new_queue(0), sending: 0, sent: new_queue(first), lost: std.BTreeMap.new(),
+        peer_window: 0, window: std.num.min(4 * unit, std.num.max(2 * unit, 4404)), threshold: config.receive_window,
+        rto: config.initial_rto, max_rto: config.max_rto, skipped: first - 1,
+    }
+}
+
+/// open_lane returns the index of a stream's lane.
+priv fn open_lane(mut o: Outbound, stream: u16) -> u64 {
+    if o.index.lookup(stream) is .Some(lane) { return lane }
+    o.index.insert(stream, o.lanes.len())
+    o.lanes.push(Lane { stream })
+    o.lanes.len() - 1
+}
+
+/// queue_message appends a message to the queue that all streams share.
+priv fn queue_message(mut o: Outbound, lane: u64, ppid: u32, move data: Vec<u8>, options: SendOptions, now: u64) {
+    let expires_at = if options.reliability is .Lifetime(nanos) { now.saturating_add(nanos) } else { NEVER }
+    o.lanes[lane].buffered += data.len()
+    o.lanes[lane].unsent += 1
+    o.messages.items.push(OutMessage { lane, ppid, options, expires_at, data: move data })
+}
+
+/// carries_data reports whether the phase allows DATA.
+priv fn carries_data(phase: Phase) -> bool {
+    phase == .Connected || phase == .ShutdownPending || phase == .ShutdownReceived
+}
+
+/// may_resend reports whether a lost chunk may travel now.
+priv fn may_resend(o: Outbound) -> bool {
+    !o.lost.is_empty() && (o.burst || o.flying < o.window)
+}
+
+/// may_send reports whether an unsent chunk may travel now. A peer without space still gets one chunk at a time, which asks for news.
+priv fn may_send(o: Outbound) -> bool {
+    // Lost chunks go first.
+    if !o.lost.is_empty() || o.sending >= queue_end(o.messages) || o.flying >= o.window { return false }
+    let at = slot(o.messages, o.sending)
+    let size = std.num.min(o.messages.items[at].data.len() - o.messages.items[at].cut, o.unit)
+    o.flying == 0 || o.flying + size <= o.peer_window
+}
+
+/// flush sends acknowledgments, lost chunks and new chunks as far as both windows allow.
+priv fn flush(mut a: Association, now: u64) {
+    // The peer must skip abandoned chunks first, because later ones may wait for it.
+    let has_data = carries_data(a.phase)
+    if has_data && a.outbound.skip_due { send_skip(mut a, now) }
+
+    // Fill one packet after the other.
+    while a.inbound.ack_now || (has_data && (may_resend(a.outbound) || may_send(a.outbound))) {
+        let packet = new_packet(a.config, a.peer_tag)
+        if a.inbound.ack_now { push_sack(mut a, mut packet) }
+        if has_data {
+            push_lost(mut a, mut packet, now)
+            push_unsent(mut a, mut packet, now)
+        }
+        if packet.len() > HEADER_SIZE { transmit(mut a, move packet) }
+    }
+}
+
+/// push_lost adds lost chunks to a packet, and gives up on those whose message has no tries left.
+priv fn push_lost(mut a: Association, mut packet: Vec<u8>, now: u64) {
+    while may_resend(a.outbound) {
+        // Take the oldest one.
+        let .Some((tsn, _)) = a.outbound.lost.first_key_value_cloned() else { break }
+        let at = slot(a.outbound.sent, tsn)
+        let chunk = a.outbound.sent.items[at]
+        if a.forwards && is_hopeless(a.outbound, chunk, now) {
+            abandon(mut a.outbound, chunk.message)
+            continue
+        }
+        if packet.len() + DATA_HEADER_SIZE + padded(chunk.size.to_u64()) > a.config.max_packet { break }
+
+        // Send it again.
+        let _ = a.outbound.lost.remove(tsn)
+        a.outbound.sent.items[at].state = .Flying
+        a.outbound.sent.items[at].sends += 1
+        a.outbound.sent.items[at].sent_at = now
+        fly(mut a.outbound, chunk.size.to_u64(), now)
+        push_data(a.outbound, tsn, mut packet)
+    }
+    a.outbound.burst = false
+}
+
+/// is_hopeless reports whether the message of a lost chunk has run out of tries or time.
+priv fn is_hopeless(o: Outbound, chunk: SentChunk, now: u64) -> bool {
+    let at = slot(o.messages, chunk.message)
+    match o.messages.items[at].options.reliability {
+        .Reliable => false,
+        .Retransmits(count) => chunk.sends > count,
+        .Lifetime(_) => now >= o.messages.items[at].expires_at,
+    }
+}
+
+/// push_unsent cuts chunks from the queued messages into a packet.
+priv fn push_unsent(mut a: Association, mut packet: Vec<u8>, now: u64) {
+    while may_send(a.outbound) {
+        // A message may expire before all of it was sent.
+        let number = a.outbound.sending
+        let at = slot(a.outbound.messages, number)
+        if a.forwards && now >= a.outbound.messages.items[at].expires_at {
+            abandon(mut a.outbound, number)
+            continue
+        }
+
+        // Cut the next chunk.
+        let from = a.outbound.messages.items[at].cut
+        let size = std.num.min(a.outbound.messages.items[at].data.len() - from, a.outbound.unit)
+        if packet.len() + DATA_HEADER_SIZE + padded(size) > a.config.max_packet { break }
+        let tsn = queue_end(a.outbound.sent)
+        a.outbound.sent.items.push(SentChunk { message: number, from: from.to_u32(), size: size.to_u32(), sends: 1, misses: 0, state: .Flying, sent_at: now })
+        advance_message(mut a.outbound, at, tsn, size)
+        fly(mut a.outbound, size, now)
+        push_data(a.outbound, tsn, mut packet)
+    }
+}
+
+/// advance_message records that a new chunk covers the next bytes of the message that is being sent.
+priv fn advance_message(mut o: Outbound, at: u64, tsn: u64, size: u64) {
+    // The first chunk takes the place of the message in its stream, so a message that was never sent leaves no hole.
+    let lane = o.messages.items[at].lane
+    if o.messages.items[at].cut == 0 {
+        o.messages.items[at].first_tsn = tsn
+        o.messages.items[at].ssn = o.lanes[lane].next_ssn
+        if o.messages.items[at].options.ordered { o.lanes[lane].next_ssn = o.lanes[lane].next_ssn.wrapping_add(1) }
+    }
+
+    // The last chunk ends the message.
+    o.messages.items[at].last_tsn = tsn
+    o.messages.items[at].cut += size
+    if o.messages.items[at].cut == o.messages.items[at].data.len() {
+        o.sending += 1
+        o.lanes[lane].unsent -= 1
+    }
+}
+
+/// fly counts the bytes of a chunk that was sent and starts the timer.
+priv fn fly(mut o: Outbound, size: u64, now: u64) {
+    o.flying += size
+    if o.resend_at == NEVER { o.resend_at = now + pause(o, o.timeouts) }
+}
+
+/// pause returns the retransmission time after a number of timeouts.
+priv fn pause(o: Outbound, timeouts: u64) -> u64 {
+    std.num.min(o.rto << std.num.min(timeouts, 10), o.max_rto)
+}
+
+/// push_data appends the DATA chunk with the number.
+priv fn push_data(o: Outbound, tsn: u64, mut packet: Vec<u8>) {
+    // The flags mark the first and last chunk of a message and an unordered message.
+    let chunk = o.sent.items[slot(o.sent, tsn)]
+    let at = slot(o.messages, chunk.message)
+    let from = chunk.from.to_u64()
+    let to = from + chunk.size.to_u64()
+    let flags: u8 = if to == o.messages.items[at].data.len() { 1 } else { 0 }
+    if from == 0 { flags = flags | 2 }
+    if !o.messages.items[at].options.ordered { flags = flags | 4 }
+
+    // Write the chunk.
+    let start = begin_chunk(mut packet, DATA, flags)
+    packet.push_u32_be(low32(tsn))
+    packet.push_u16_be(o.lanes[o.messages.items[at].lane].stream)
+    packet.push_u16_be(o.messages.items[at].ssn)
+    packet.push_u32_be(o.messages.items[at].ppid)
+    packet.push_bytes(o.messages.items[at].data[from..to])
+    end_chunk(mut packet, start)
+}

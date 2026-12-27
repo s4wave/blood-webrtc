@@ -1,0 +1,291 @@
+/// Association is the state machine of one SCTP association.
+namespace sctp
+
+/// MAX_INIT_TRIES is the number of times that the opening packets are repeated.
+priv const MAX_INIT_TRIES: u64 = 8
+
+/// MAX_ERRORS is the number of timeouts in a row after which the peer counts as gone.
+priv const MAX_ERRORS: u64 = 10
+
+/// NEVER is the time of a timer that is off.
+priv const NEVER: u64 = std.u64.MAX
+
+/// Phase is the position in the life of the association.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Idle waits for the host or for the peer's INIT.
+    Idle
+    /// InitSent waits for INIT_ACK.
+    InitSent
+    /// CookieSent waits for COOKIE_ACK.
+    CookieSent
+    /// Connected exchanges messages.
+    Connected
+    /// ShutdownPending sends what the host queued before it asked to end.
+    ShutdownPending
+    /// ShutdownSent waits for the peer to finish.
+    ShutdownSent
+    /// ShutdownReceived sends what the host queued before the peer asked to end.
+    ShutdownReceived
+    /// ShutdownAckSent waits for the last packet.
+    ShutdownAckSent
+    /// Ended ignores every input.
+    Ended
+}
+
+/// Association owns the state of both directions.
+///
+/// Every input takes the current time from a monotonic clock. After each one, the host carries out take_effects and
+/// calls tick when next_deadline comes. Received messages go to the host at once, so the receive window covers only
+/// data that waits for a missing part.
+pub struct Association {
+    /// config holds the limits.
+    priv config: Config
+    /// phase is the position in the life of the association.
+    priv phase: Phase
+    /// tag marks the packets that this side accepts.
+    priv tag: u32
+    /// cookie proves that the peer received INIT_ACK.
+    priv cookie: Vec<u8>
+    /// peer_tag marks the packets that the peer accepts, and is 0 before the peer named it.
+    priv peer_tag: u32
+    /// peer_cookie is the cookie to return.
+    priv peer_cookie: Vec<u8>
+    /// peer_streams is the number of streams that the peer accepts.
+    priv peer_streams: u16
+    /// forwards reports that the peer can skip abandoned data.
+    priv forwards: bool
+    /// resets reports that the peer can reset streams.
+    priv resets: bool
+    /// control_at is the time to repeat an opening or closing packet.
+    priv control_at: u64
+    /// control_tries counts its repetitions.
+    priv control_tries: u64
+    /// heartbeat_at is the time of the next heartbeat.
+    priv heartbeat_at: u64
+    /// heartbeat_waits reports that the last heartbeat has no answer.
+    priv heartbeat_waits: bool
+    /// errors counts the timeouts since the peer last answered.
+    priv errors: u64
+    /// outbound holds what this side sends.
+    priv outbound: Outbound
+    /// inbound holds what the peer sends.
+    priv inbound: Inbound
+    /// reconfig holds the stream resets.
+    priv reconfig: Reconfig
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new returns an idle association, whose seed must come from a secure random source and serve only once.
+pub fn Association.new(move config: Config, seed: [u8]) -> Association requires seed.len() >= SEED_SIZE && config.max_packet >= 256 {
+    // A tag of zero is not allowed.
+    let tsn = std.bytes.load_u32_be(seed, 4)
+    let outbound = new_outbound(config, tsn)
+    Association {
+        config: move config, phase: .Idle, tag: std.num.max(std.bytes.load_u32_be(seed, 0), 1), cookie: seed[8..SEED_SIZE].to_vec(),
+        peer_tag: 0, peer_cookie: [], peer_streams: MAX_STREAMS, forwards: true, resets: true, control_at: NEVER, control_tries: 0,
+        heartbeat_at: NEVER, heartbeat_waits: false, errors: 0, outbound: move outbound, inbound: new_inbound(0), reconfig: new_reconfig(tsn), effects: [],
+    }
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Association.take_effects(mut a: Association) -> Vec<Effect> { std.mem.take(mut a.effects) }
+
+/// is_connected reports whether both sides can exchange messages.
+pub fn Association.is_connected(a: Association) -> bool { a.phase == .Connected }
+
+/// buffered returns the bytes of a stream that the peer has not acknowledged, including those not sent yet.
+pub fn Association.buffered(a: Association, stream: u16) -> u64 {
+    if a.outbound.index.lookup(stream) is .Some(lane) { a.outbound.lanes[lane].buffered } else { 0 }
+}
+
+/// connect opens the association. Both sides may call it, and a side that does not still accepts the peer.
+pub fn Association.connect(mut a: Association, now: u64) {
+    if a.phase != .Idle { return }
+    a.phase = .InitSent
+    restart_control(mut a, now)
+}
+
+/// send queues a message on a stream. The association accepts messages before it is connected.
+pub fn Association.send(mut a: Association, stream: u16, ppid: u32, move data: Vec<u8>, options: SendOptions, now: u64) fails { Error } {
+    // Refuse what cannot arrive.
+    if a.phase != .Idle && a.phase != .InitSent && a.phase != .CookieSent && a.phase != .Connected { fail .Closed }
+    if data.is_empty() { fail .Empty }
+    if data.len() > a.config.max_send { fail .TooLong }
+    if stream >= a.peer_streams { fail .InvalidStream }
+
+    // A stream in reset starts over with new numbers.
+    let lane = open_lane(mut a.outbound, stream)
+    if a.outbound.lanes[lane].resetting { fail .Resetting }
+    queue_message(mut a.outbound, lane, ppid, move data, options, now)
+    settle(mut a, now)
+}
+
+/// reset_stream ends the outgoing half of a stream after its queued messages, so that both sides can use it again.
+///
+/// A peer that cannot reset streams is not asked. Both halves then count as reset and keep their numbers.
+pub fn Association.reset_stream(mut a: Association, stream: u16, now: u64) fails { Error } {
+    // One reset at a time is enough.
+    if a.phase == .Ended { fail .Closed }
+    if stream >= a.peer_streams { fail .InvalidStream }
+    let lane = open_lane(mut a.outbound, stream)
+    if a.outbound.lanes[lane].resetting { fail .Resetting }
+
+    // The request waits until the stream has no unsent data.
+    a.outbound.lanes[lane].resetting = true
+    a.reconfig.queued.push(stream)
+    settle(mut a, now)
+}
+
+/// shutdown ends the association after both sides delivered what they queued.
+pub fn Association.shutdown(mut a: Association, now: u64) {
+    if a.phase == .Connected {
+        a.phase = .ShutdownPending
+        settle(mut a, now)
+    } else if a.phase == .Idle || a.phase == .InitSent || a.phase == .CookieSent {
+        a.abort()
+    }
+}
+
+/// abort ends the association at once and drops what is queued.
+pub fn Association.abort(mut a: Association) {
+    if a.phase != .Ended { abort_with(mut a, CAUSE_USER, .Requested) }
+}
+
+/// next_deadline returns the time of the next tick, or none when only the peer or the host can cause work.
+pub fn Association.next_deadline(a: Association) -> Option<u64> {
+    if a.phase == .Ended { return .None }
+    let first = std.num.min(std.num.min(a.control_at, a.heartbeat_at), std.num.min(a.outbound.resend_at, a.inbound.ack_at))
+    first = std.num.min(first, a.reconfig.resend_at)
+    if first == NEVER { .None } else { .Some(first) }
+}
+
+/// tick runs everything whose time has come.
+pub fn Association.tick(mut a: Association, now: u64) {
+    // Each part owns one timer.
+    if a.phase == .Ended { return }
+    if now >= a.inbound.ack_at { a.inbound.ack_now = true }
+    if now >= a.control_at { repeat_control(mut a, now) }
+    if now >= a.outbound.resend_at { expire_outbound(mut a, now) }
+    if now >= a.reconfig.resend_at { repeat_request(mut a, now) }
+    if now >= a.heartbeat_at { check_peer(mut a, now) }
+
+    // A peer that answers nothing is gone.
+    if a.errors > MAX_ERRORS && a.phase != .Ended { abort_with(mut a, CAUSE_USER, .TimedOut) }
+    settle(mut a, now)
+}
+
+/// receive takes one packet from the peer and ignores it when it is damaged or belongs to another association.
+pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
+    // Check the header.
+    if a.phase == .Ended || packet.len() < HEADER_SIZE + 4 || !has_checksum(packet) { return }
+    if std.bytes.load_u16_be(packet, 2) != a.config.port { return }
+    let first = packet[HEADER_SIZE]
+    let tag = std.bytes.load_u32_be(packet, 4)
+
+    // INIT comes before the peer knows the tag. A last packet may carry the peer's own tag instead, with a flag.
+    let reflected = (first == ABORT || first == SHUTDOWN_COMPLETE) && packet[HEADER_SIZE + 1] & 1 != 0
+    let expected = if first == INIT { 0 } else if reflected { a.peer_tag } else { a.tag }
+    if tag != expected { return }
+
+    // Read the chunks in order.
+    let at = HEADER_SIZE
+    let has_data = false
+    while at < packet.len() && a.phase != .Ended {
+        let .Some(span) = read_span(packet, at) else { break }
+        let kind = packet[at]
+        has_data = has_data || kind == DATA
+        if !receive_chunk(mut a, kind, packet[at + 1], packet[span.from..span.to], now) { break }
+        at = span.next
+    }
+    if has_data { schedule_ack(mut a.inbound, now) }
+    settle(mut a, now)
+}
+
+/// receive_chunk handles one chunk and reports whether the rest of the packet counts.
+priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now: u64) -> bool {
+    match kind {
+        DATA => receive_data(mut a, flags, value, now),
+        SACK => receive_sack(mut a, value, now),
+        FORWARD_TSN => receive_forward(mut a, value),
+        RE_CONFIG => receive_reconfig(mut a, value, now),
+        INIT => receive_init(mut a, value, now),
+        INIT_ACK => receive_init_ack(mut a, value, now),
+        COOKIE_ECHO => receive_cookie(mut a, value, now),
+        COOKIE_ACK => { if a.phase == .CookieSent { establish(mut a, now) } }
+        HEARTBEAT => send_chunk(mut a, HEARTBEAT_ACK, 0, value),
+        HEARTBEAT_ACK => receive_heartbeat_ack(mut a, value, now),
+        SHUTDOWN => receive_shutdown(mut a, value, now),
+        SHUTDOWN_ACK => receive_shutdown_ack(mut a),
+        SHUTDOWN_COMPLETE => { if a.phase == .ShutdownAckSent { finish(mut a, .Finished) } }
+        ABORT => {
+            let cause = if value.len() >= 4 { std.bytes.load_u16_be(value, 0) } else { 0 }
+            finish(mut a, .PeerAborted { cause })
+        }
+        ERROR => {}
+        _ => {
+            // The top bits of an unknown type say whether to report it and whether to go on.
+            if kind & 0x40 != 0 { report_unknown(mut a, kind, flags, value) }
+            return kind & 0x80 != 0
+        }
+    }
+    true
+}
+
+/// settle sends what the last input made possible.
+priv fn settle(mut a: Association, now: u64) {
+    // Resets wait for data, and the end waits for both.
+    if a.phase == .Ended { return }
+    run_held_reset(mut a)
+    flush(mut a, now)
+    request_resets(mut a, now)
+    advance_shutdown(mut a, now)
+}
+
+/// report_unknown returns a chunk that this package does not know, cut to fit.
+priv fn report_unknown(mut a: Association, kind: u8, flags: u8, value: [u8]) {
+    // The cause holds the chunk with its header.
+    let cause: Vec<u8> = []
+    let at = begin_param(mut cause, CAUSE_UNRECOGNIZED_CHUNK)
+    let chunk = begin_chunk(mut cause, kind, flags)
+    cause.push_bytes(value[..std.num.min(value.len(), 128)])
+    end_chunk(mut cause, chunk)
+    end_chunk(mut cause, at)
+    send_chunk(mut a, ERROR, 0, cause)
+}
+
+/// send_chunk sends a packet with one chunk.
+priv fn send_chunk(mut a: Association, kind: u8, flags: u8, value: [u8]) {
+    // Without a tag the peer would not accept it.
+    if a.peer_tag == 0 { return }
+    let packet = new_packet(a.config, a.peer_tag)
+    let at = begin_chunk(mut packet, kind, flags)
+    packet.push_bytes(value)
+    end_chunk(mut packet, at)
+    transmit(mut a, move packet)
+}
+
+/// transmit completes a packet and gives it to the host.
+priv fn transmit(mut a: Association, move packet: Vec<u8>) {
+    seal_packet(mut packet)
+    a.effects.push(.Transmit { packet: move packet })
+}
+
+/// abort_with tells the peer why the association ends and ends it.
+priv fn abort_with(mut a: Association, cause: u16, reason: CloseReason) {
+    // The cause has no details.
+    let value: Vec<u8> = []
+    let at = begin_param(mut value, cause)
+    end_chunk(mut value, at)
+    send_chunk(mut a, ABORT, 0, value)
+    finish(mut a, reason)
+}
+
+/// finish drops the queued data and reports why the association ended.
+priv fn finish(mut a: Association, reason: CloseReason) {
+    a.phase = .Ended
+    a.outbound = new_outbound(a.config, 0)
+    a.inbound = new_inbound(0)
+    a.effects.push(.Closed { reason })
+}

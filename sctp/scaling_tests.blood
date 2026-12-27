@@ -1,0 +1,77 @@
+namespace sctp
+
+/// Cost is what moving a number of bytes took.
+@derive(Copy)
+priv struct Cost {
+    /// packets is the number of packets of both sides.
+    priv packets: u64
+    /// allocations is the number of heap allocations.
+    priv allocations: u64
+    /// bytes is the number of heap bytes.
+    priv bytes: u64
+    /// nanos is the time.
+    priv nanos: u64
+}
+
+/// transfer sends messages of the size and measures both sides together, after a warm-up opened the congestion window.
+priv fn transfer(count: u64, size: u64) -> Cost fails { Error } {
+    // The link only moves packets, so nearly all of the cost is the association's.
+    let l = connected_link()
+    for i in 0..200u64 { l.a.side.send(1, 51, body(i, 60000), SendOptions {}, l.now)? }
+    run(mut l, l.now + 60 * SECOND)
+    l.b.received.clear()
+    let packets = l.count
+
+    // Build the messages first, so that the test's own work does not count.
+    let messages: Vec<Vec<u8>> = Vec.from_fn(count) { i => body(i, size) }
+    let allocations = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    for message in move messages { l.a.side.send(1, 51, message, SendOptions {}, l.now)? }
+    run(mut l, l.now + 600 * SECOND)
+    let cost = Cost {
+        packets: l.count - packets, allocations: std.perf.heap_allocs() - allocations, bytes: std.perf.heap_bytes() - bytes, nanos: std.perf.now_ns() - start
+    }
+    assert l.b.received.len() == count
+    assert_quiet(l.a.side)
+    cost
+}
+
+/// report prints a cost by size.
+priv fn report(name: str, total: u64, c: Cost) {
+    let rate = total * 1000 / std.num.max(c.nanos, 1)
+    let _ = dbg("$name total=$total packets=${c.packets} allocations=${c.allocations} heap=${c.bytes} micros=${c.nanos / 1000} MBps=$rate")
+}
+
+test "cost grows in proportion to the data" {
+    // Large messages exercise fragments and small ones the queues.
+    for size in [60000u64, 100] {
+        let small = 2_000_000 / size
+        let one = transfer(small, size)?
+        let four = transfer(4 * small, size)?
+        report("size=$size", small * size, one)
+        report("size=$size", 4 * small * size, four)
+
+        // Four times the data may cost at most 10% more than four times as much. Time is noisy, so it has room for twice as much.
+        assert four.packets * 10 <= one.packets * 44
+        assert four.allocations * 10 <= one.allocations * 44
+        assert four.bytes * 10 <= one.bytes * 44
+        assert four.nanos <= one.nanos * 12
+    }
+}
+
+test "a long gap does not make later chunks more expensive" {
+    // Every chunk behind the missing one adds to one gap block and one waiting list.
+    let costs: Vec<u64> = []
+    for count in [200u64, 800] {
+        let l = connected_link()
+        l.a.side.outbound.window = 1 << 30
+        l.lost = [l.count + 1]
+        for i in 0..count { l.a.side.send(1, 51, body(i, 1000), SendOptions {}, l.now)? }
+        let start = std.perf.heap_allocs()
+        run(mut l, l.now + 100 * SECOND)
+        costs.push(std.perf.heap_allocs() - start)
+        assert l.b.received.len() == count
+    }
+    assert costs[1] * 10 <= costs[0] * 44
+}

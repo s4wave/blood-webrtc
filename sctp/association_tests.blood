@@ -1,0 +1,291 @@
+namespace sctp
+
+/// options returns the options of a message.
+priv fn options(ordered: bool, reliability: Reliability) -> SendOptions { SendOptions { ordered, reliability } }
+
+test "either side or both open the association, whatever packet is lost" {
+    for lost in 0..7u64 {
+        for mode in 0..3u64 {
+            let l = link()
+            l.lost = [lost]
+            if mode != 1 { l.a.side.connect(l.now) }
+            if mode != 0 { l.b.side.connect(l.now) }
+            l.a.side.send(3, 51, body(1, 10), SendOptions {}, l.now)?
+            l.b.side.send(4, 53, body(2, 3000), SendOptions {}, l.now)?
+            run(mut l, l.now + 20 * SECOND)
+            assert l.a.connected == 1 && l.b.connected == 1 && l.a.side.is_connected() && l.b.side.is_connected()
+            assert l.b.received == [Received { stream: 3, ppid: 51, data: body(1, 10) }]
+            assert l.a.received == [Received { stream: 4, ppid: 53, data: body(2, 3000) }]
+            assert_quiet(l.a.side)
+            assert_quiet(l.b.side)
+        }
+    }
+}
+
+test "a peer that never answers is given up" {
+    let l = link()
+    l.dead = true
+    l.a.side.connect(l.now)
+    run(mut l, l.now + 1000 * SECOND)
+    assert l.a.closed == [.TimedOut] && l.a.side.next_deadline().is_none()
+    assert (try l.a.side.send(1, 51, [1], SendOptions {}, l.now)).err() == .Some(.Closed)
+
+    // Later the heartbeat notices, and with data on its way the retransmissions do.
+    for has_data in [false, true] {
+        let m = connected_link()
+        m.dead = true
+        if has_data { m.a.side.send(1, 51, [1], SendOptions {}, m.now)? }
+        run(mut m, m.now + 1000 * SECOND)
+        assert m.a.closed == [.TimedOut] && m.b.closed == [.TimedOut]
+    }
+}
+
+test "an idle association stays open" {
+    let l = connected_link()
+    run(mut l, l.now + 3600 * SECOND)
+    assert l.a.side.is_connected() && l.b.side.is_connected() && l.a.side.errors == 0
+    assert l.a.side.outbound.round_trip == 2 * LATENCY
+}
+
+test "messages of every size cross a clean link in order" {
+    let l = connected_link()
+    let want: Vec<Received> = []
+    for size in [1u64, 2, 3, 4, 1159, 1160, 1161, 1162, 2320, 2321, 5000, 65535, 65536] {
+        for ordered in [true, false] {
+            want.push(Received { stream: 9, ppid: size.to_u32(), data: body(size, size) })
+            l.a.side.send(9, size.to_u32(), body(size, size), options(ordered, .Reliable), l.now)?
+        }
+    }
+    assert l.a.side.buffered(9) > 100000 && l.a.side.buffered(8) == 0
+    run(mut l, l.now + 60 * SECOND)
+    assert l.b.received == want && l.a.side.buffered(9) == 0
+    assert_quiet(l.a.side)
+    assert_quiet(l.b.side)
+}
+
+test "messages survive loss, disorder and copies in both directions" (trial: u64) {
+    let l = connected_link()
+    l.random += trial * 7919
+    l.loss = 3 + 4 * (trial % 5)
+    l.jitter = 40 * MS
+    l.copies = 10
+
+    // Streams 0 and 1 are ordered and stream 2 is not.
+    for i in 0..150u64 {
+        let size = 8 + draw(mut l, if i % 10 == 0 { 20000 } else { 900 })
+        l.a.side.send((i % 3).to_u16(), 51, body(i, size), options(i % 3 != 2, .Reliable), l.now)?
+        l.b.side.send((i % 3).to_u16(), 53, body(i, size / 2 + 8), options(i % 3 != 2, .Reliable), l.now)?
+        if i % 7 == 0 { run(mut l, l.now + 30 * MS) }
+    }
+    run(mut l, l.now + 600 * SECOND)
+    assert_quiet(l.a.side)
+    assert_quiet(l.b.side)
+    check_streams(l.b.received)
+    check_streams(l.a.received)
+}
+
+/// check_streams checks that 150 numbered messages arrived whole and once, in order on the ordered streams.
+priv fn check_streams(received: Vec<Received>) {
+    assert received.len() == 150
+    let last: Vec<u64> = [0, 0, 0]
+    let seen: Vec<bool> = Vec.filled(150, false)
+    for m in received {
+        let number = std.bytes.load_u64_be(m.data, 0)
+        assert m.data == body(number, m.data.len()) && number % 3 == m.stream.to_u64() && !seen[number]
+        seen[number] = true
+        if m.stream < 2 {
+            assert number >= last[m.stream.to_u64()]
+            last[m.stream.to_u64()] = number
+        }
+    }
+}
+
+test "one lost packet is repaired without the timer" {
+    let l = connected_link()
+    let start = l.now
+    l.lost = [l.count + 2]
+    for i in 0..8u64 { l.a.side.send(1, 51, body(i, 1160), SendOptions {}, l.now)? }
+    run(mut l, start + 500 * MS)
+    assert l.b.received.len() == 8 && l.a.side.errors == 0
+    assert l.a.side.outbound.recovery == 0 && l.a.side.outbound.rto == SECOND
+    assert_quiet(l.b.side)
+}
+
+test "a gap on one stream does not hold up another" {
+    let l = connected_link()
+    l.lost = [l.count + 1]
+    for i in 0..3u64 { l.a.side.send(i.to_u16(), 51, body(i, 1160), SendOptions {}, l.now)? }
+    l.a.side.send(0, 52, body(9, 1160), options(false, .Reliable), l.now)?
+    run(mut l, l.now + LATENCY + MS)
+    assert (l.b.received.map { m => m.stream }) == [1u16, 2, 0] && l.b.received[2].ppid == 52
+    run(mut l, l.now + 5 * SECOND)
+    assert l.b.received.len() == 4 && l.b.received[3] == Received { stream: 0, ppid: 51, data: body(0, 1160) }
+}
+
+test "unreliable messages give up and later ones still arrive" (trial: u64) {
+    for limit in [Reliability.Retransmits { count: 0 }, .Retransmits { count: 1 }, .Lifetime { nanos: 60 * MS }] {
+        for ordered in [true, false] {
+            let l = connected_link()
+            l.random += trial * 104729
+            l.loss = 20
+            for i in 0..200u64 {
+                let size = if i % 8 == 0 { 6000 } else { 100 }
+                l.a.side.send(5, 51, body(i, size), options(ordered, limit), l.now)?
+                run(mut l, l.now + 5 * MS)
+            }
+
+            // A reliable message behind them on the same stream arrives last.
+            l.a.side.send(5, 53, body(1000, 50), options(ordered, .Reliable), l.now)?
+            l.loss = 0
+            run(mut l, l.now + 60 * SECOND)
+            let numbers = l.b.received.map { m => std.bytes.load_u64_be(m.data, 0) }
+            assert numbers.len() > 30 && numbers.len() < 201 && numbers.contains(1000)
+            for m in l.b.received { assert m.data == body(std.bytes.load_u64_be(m.data, 0), m.data.len()) }
+            if ordered { for i in 1..numbers.len() { assert numbers[i] > numbers[i - 1] } }
+            assert_quiet(l.a.side)
+            assert_quiet(l.b.side)
+        }
+    }
+}
+
+test "a message that expires half sent is skipped even when its first half arrived" {
+    let l = connected_link()
+    l.a.side.send(1, 51, body(1, 60000), options(true, .Lifetime { nanos: 25 * MS }), l.now)?
+    run(mut l, l.now + 100 * MS)
+    l.a.side.send(1, 51, body(2, 20), SendOptions {}, l.now)?
+    run(mut l, l.now + 10 * SECOND)
+    assert l.b.received == [Received { stream: 1, ppid: 51, data: body(2, 20) }]
+    assert_quiet(l.a.side)
+    assert_quiet(l.b.side)
+
+    // A message that expired before its turn leaves no hole in the stream.
+    l.a.side.send(1, 51, body(3, 60000), SendOptions {}, l.now)?
+    l.a.side.send(1, 51, body(4, 20), options(true, .Lifetime { nanos: 1 }), l.now)?
+    l.a.side.send(1, 51, body(5, 20), SendOptions {}, l.now)?
+    run(mut l, l.now + 10 * SECOND)
+    assert l.b.received.len() == 3 && l.b.received[2].data == body(5, 20)
+    assert_quiet(l.a.side)
+}
+
+test "a peer without the extension gets every message" {
+    let l = connected_link()
+    l.a.side.forwards = false
+    l.a.side.resets = false
+    l.loss = 20
+    for i in 0..50u64 { l.a.side.send(1, 51, body(i, 500), options(true, .Retransmits { count: 0 }), l.now)? }
+    run(mut l, l.now + 300 * SECOND)
+    assert l.b.received.len() == 50
+    l.a.side.reset_stream(1, l.now)?
+    l.a.side.send(1, 51, body(7, 10), SendOptions {}, l.now)?
+    run(mut l, l.now + SECOND)
+    assert l.a.resets_done == [1u16] && l.a.peer_resets == [1u16] && l.b.received[50].data == body(7, 10)
+}
+
+test "a stream resets after its data and starts over" (trial: u64) {
+    let l = connected_link()
+    l.random += trial * 6151
+    l.loss = 25
+    for round in 0..3u64 {
+        for i in 0..5u64 { l.a.side.send(7, 51, body(round * 5 + i, 3000), SendOptions {}, l.now)? }
+        l.a.side.send(8, 51, body(round, 10), SendOptions {}, l.now)?
+        l.a.side.reset_stream(7, l.now)?
+        assert (try l.a.side.reset_stream(7, l.now)).err() == .Some(.Resetting)
+        assert (try l.a.side.send(7, 51, [1], SendOptions {}, l.now)).err() == .Some(.Resetting)
+        run(mut l, l.now + 900 * SECOND)
+        assert l.a.resets_done.len() == round + 1 && l.b.peer_resets.len() == round + 1
+        assert l.b.received.len() == 6 * (round + 1)
+    }
+    assert l.a.resets_done == [7u16, 7, 7] && l.b.peer_resets == [7u16, 7, 7]
+    let numbers = (l.b.received.filter { m => m.stream == 7 }).map { m => std.bytes.load_u64_be(m.data, 0) }
+    assert numbers == Vec.from_fn(15) { i => i }
+}
+
+test "a run of losses does not slow the association down for good" {
+    // Lose the same chunk six times, so that the pause grows to a minute.
+    let l = connected_link()
+    l.a.side.send(1, 51, body(1, 100), SendOptions {}, l.now)?
+    l.dead = true
+    run(mut l, l.now + 40 * SECOND)
+    assert l.a.side.outbound.timeouts == 5
+    l.dead = false
+    run(mut l, l.now + 100 * SECOND)
+    assert l.b.received.len() == 1 && l.a.side.outbound.timeouts == 0
+
+    // The next loss takes a second again.
+    l.lost = [l.count + 1]
+    let start = l.now
+    l.a.side.send(1, 51, body(2, 100), SendOptions {}, l.now)?
+    run(mut l, start + SECOND + 2 * LATENCY)
+    assert l.b.received.len() == 2
+}
+
+test "both sides may reset at once, and several streams share a request" {
+    let l = connected_link()
+    for stream in [1u16, 2, 3] {
+        l.a.side.reset_stream(stream, l.now)?
+        l.b.side.reset_stream(stream, l.now)?
+    }
+    run(mut l, l.now + 10 * SECOND)
+    assert l.a.resets_done == [1u16, 2, 3] && l.b.resets_done == [1u16, 2, 3]
+    assert l.a.peer_resets == [1u16, 2, 3] && l.b.peer_resets == [1u16, 2, 3]
+}
+
+test "a shutdown delivers what was queued" (trial: u64) {
+    for both in [false, true] {
+        let l = connected_link()
+        l.random += trial * 3571
+        l.loss = 15
+        for i in 0..20u64 {
+            l.a.side.send(1, 51, body(i, 4000), SendOptions {}, l.now)?
+            l.b.side.send(1, 51, body(i, 4000), SendOptions {}, l.now)?
+        }
+        l.a.side.shutdown(l.now)
+        if both { l.b.side.shutdown(l.now) }
+        assert (try l.a.side.send(1, 51, [1], SendOptions {}, l.now)).err() == .Some(.Closed)
+        run(mut l, l.now + 600 * SECOND)
+        assert l.a.received.len() == 20 && l.b.received.len() == 20
+
+        // The side that sent the last packet cannot know that it arrived, so the other may have to time out.
+        assert l.a.closed.len() == 1 && l.b.closed.len() == 1
+        assert l.a.closed == [.Finished] || l.b.closed == [.Finished]
+        if trial % 8 < 2 { assert l.a.closed == [.Finished] && l.b.closed == [.Finished] }
+    }
+}
+
+test "an abort ends both sides at once" {
+    let l = connected_link()
+    l.a.side.send(1, 51, body(1, 60000), SendOptions {}, l.now)?
+    l.a.side.abort()
+    l.a.side.abort()
+    run(mut l, l.now + SECOND)
+    assert l.a.closed == [.Requested] && l.b.closed == [.PeerAborted { cause: CAUSE_USER }]
+    assert l.a.side.next_deadline().is_none() && l.b.side.next_deadline().is_none()
+}
+
+test "sends are checked" {
+    let l = connected_link()
+    assert (try l.a.side.send(1, 51, [], SendOptions {}, l.now)).err() == .Some(.Empty)
+    assert (try l.a.side.send(1, 51, body(1, 65537), SendOptions {}, l.now)).err() == .Some(.TooLong)
+    assert (try l.a.side.send(65535, 51, [1], SendOptions {}, l.now)).err() == .Some(.InvalidStream)
+}
+
+test "the receive window holds against a sender that ignores it" {
+    // The first chunk is missing, so everything behind it must wait.
+    let l = link_with(Config { receive_window: 1048576 }, Config { receive_window: 20000, max_receive: 15000 })
+    connect_a(mut l)
+    l.a.side.outbound.window = 10_000_000
+    l.lost = [l.count + 1]
+    for i in 0..100u64 { l.a.side.send(1, 51, body(i, 1000), SendOptions {}, l.now)? }
+    l.a.side.outbound.peer_window = 10_000_000
+    l.a.side.tick(l.now)
+    run(mut l, l.now + LATENCY + MS)
+    assert l.b.received.is_empty() && l.b.side.inbound.buffered <= 20000 && l.b.side.inbound.buffered > 15000
+    run(mut l, l.now + 100 * SECOND)
+    assert l.b.received.len() == 100
+    assert_quiet(l.b.side)
+
+    // A message over the limit ends the association.
+    l.a.side.send(1, 51, body(1, 16000), SendOptions {}, l.now)?
+    run(mut l, l.now + SECOND)
+    assert l.b.closed == [.ProtocolViolation] && l.a.closed == [.PeerAborted { cause: CAUSE_VIOLATION }]
+}

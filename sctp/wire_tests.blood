@@ -1,0 +1,129 @@
+namespace sctp
+
+test "captured packets of browsers parse as Pion parses them" {
+    // These come from the tests of Pion: an INIT of Chrome, a RE_CONFIG and a SACK.
+    let init = std.enc.hex_decode_vec(std.text.join([
+        "13881388000000008146 9dfc0100005655b964a50002000004000800e86d1030c0000004".replace(" ", ""),
+        "80080009c00fc180820000008002002 49febbb5c50c9bf759cb12c574fa45a51ba6017782794 5c31e65d5b0947e2220680040006000100008003000680c10000".replace(" ", ""),
+    ], ""))?
+    assert has_checksum(init)
+    let .Some(span) = read_span(init, HEADER_SIZE) else { assert false; return }
+    let .Some(peer) = read_init(init[span.from..span.to]) else { assert false; return }
+    assert peer.tag == 0x55b964a5 && peer.window == 0x20000 && peer.inbound == 2048 && peer.tsn == 0xe86d1030
+    assert peer.forwards && peer.resets && peer.cookie.is_empty() && peer.unknown.is_empty()
+
+    let reset = std.enc.hex_decode_vec("13881388b6a512e5753b12d382000016000d00124e1cb9e63a748dff4e1cb9e600010000")?
+    assert has_checksum(reset) && reset[HEADER_SIZE] == RE_CONFIG
+    let sack = std.enc.hex_decode_vec("13881388c298980f4231ea78030000148773bda40001fe740001000000020002")?
+    assert has_checksum(sack) && sack[HEADER_SIZE] == SACK
+    sack[20] = sack[20] ^ 1
+    assert !has_checksum(sack)
+}
+
+test "INIT carries unknown parameters back" {
+    // Type 0xc123 asks for a report, 0x8123 for none, and 0x0123 ends the list.
+    let value: Vec<u8> = [0, 0, 0, 9, 0, 1, 0, 0, 0, 5, 0, 6, 0, 0, 0, 7, 0xc1, 0x23, 0, 6, 1, 2, 0, 0, 0x81, 0x23, 0, 4, 0x01, 0x23, 0, 4, 0xc0, 0, 0, 4]
+    let .Some(init) = read_init(value) else { assert false; return }
+    assert init.unknown == [[0xc1u8, 0x23, 0, 6, 1, 2]] && !init.forwards && init.inbound == 6
+    for end in 0..16u64 { assert read_init(value[..end]).is_none() }
+    assert read_init(value[..18]).is_none()
+}
+
+test "extended numbers follow the closest wrap" {
+    assert extend32(TSN_BASE + 5, 0xffff_ffff) == TSN_BASE - 1 && extend32(TSN_BASE - 1, 3) == TSN_BASE + 3
+    assert extend32(TSN_BASE + 5, 5) == TSN_BASE + 5 && extend32(3 * TSN_BASE - 2, 1) == 3 * TSN_BASE + 1
+    assert extend16(SSN_BASE, 0xffff) == SSN_BASE - 1 && extend16(2 * SSN_BASE - 1, 0) == 2 * SSN_BASE
+}
+
+test "a queue keeps its numbers while it drops entries" {
+    let q: Queue<u64> = new_queue(100)
+    for i in 0..1000u64 {
+        q.items.push(100 + i)
+        if i % 3 != 0 { drop_first(mut q) }
+        for n in q.first..queue_end(q) { assert q.items[slot(q, n)] == n }
+        assert q.items.len() <= 2 * (queue_end(q) - q.first) + 64
+    }
+}
+
+test "changed packets with a right checksum never break a rule of the language" (trial: u64) {
+    // Every packet of a busy exchange is delivered after random changes, and then whole.
+    let l = connected_link()
+    l.random += trial * 15485863
+    for i in 0..60u64 {
+        let options = SendOptions { ordered: i % 2 == 0, reliability: .Retransmits { count: 1 } }
+        let _ = try l.a.side.send((i % 4).to_u16(), 51, body(i, 1 + draw(mut l, 5000)), options, l.now)
+        if i % 9 == 0 { let _ = try l.a.side.reset_stream(3, l.now) }
+        for direction in [true, false] {
+            let packets = if direction { file(mut l.a) } else { file(mut l.b) }
+            for packet in packets {
+                for _ in 0..4u64 {
+                    let bad = packet.clone()
+                    for _ in 0..1 + draw(mut l, 6) {
+                        let at = HEADER_SIZE + draw(mut l, std.num.min(bad.len(), 48) - HEADER_SIZE)
+                        bad[at] = if draw(mut l, 3) == 0 { 255 } else { draw(mut l, 256).to_u8() }
+                    }
+                    // An ABORT would only end the test early.
+                    if bad[HEADER_SIZE] == ABORT { continue }
+                    bad.put_u32_le(8, 0)
+                    seal_packet(mut bad)
+                    if direction { l.b.side.receive(bad, l.now) } else { l.a.side.receive(bad, l.now) }
+                }
+                if direction { l.b.side.receive(packet, l.now) } else { l.a.side.receive(packet, l.now) }
+            }
+        }
+        l.now += 50 * MS
+        l.a.side.tick(l.now)
+        l.b.side.tick(l.now)
+        assert_consistent(l.a.side)
+        assert_consistent(l.b.side)
+        l.a.closed.clear()
+        l.b.closed.clear()
+    }
+}
+
+/// push_test_data sends a DATA chunk of one byte that the peer's own code would never build.
+priv fn push_test_data(mut l: Link, ahead: u64, flags: u8, ssn: u16) {
+    let packet = new_packet(l.a.side.config, l.a.side.peer_tag)
+    let at = begin_chunk(mut packet, DATA, flags)
+    packet.push_u32_be(low32(l.a.side.outbound.first_tsn + ahead))
+    packet.push_u16_be(1)
+    packet.push_u16_be(ssn)
+    packet.push_u32_be(51)
+    packet.push(7)
+    end_chunk(mut packet, at)
+    seal_packet(mut packet)
+    l.b.side.receive(packet, l.now)
+}
+
+test "a peer that leaves out what others wait for cannot fill the memory" {
+    // The numbers are complete, but the first message of the stream never comes, or no message has a beginning.
+    for flags in [3u8, 1] {
+        let l = link_with(Config {}, Config { receive_window: 20000, max_receive: 15000 })
+        connect_a(mut l)
+        let sent: u64 = 0
+        while l.b.side.phase != .Ended && sent < 1000 {
+            push_test_data(mut l, sent, flags, (sent + 1).to_u16())
+            sent += 1
+        }
+        assert sent > 250 && sent < 350
+        let _ = file(mut l.b)
+        assert l.b.closed == [.ProtocolViolation]
+    }
+}
+
+test "gap blocks that overlap acknowledge each chunk once" {
+    // The third block starts inside the first one and the last one lies before it.
+    let l = connected_link()
+    l.a.side.outbound.window = 1 << 20
+    for i in 0..10u64 { l.a.side.send(1, 51, body(i, 1000), SendOptions {}, l.now)? }
+    let first = l.a.side.outbound.sent.first
+    let value: Vec<u8> = []
+    value.push_u32_be(low32(first - 1))
+    value.push_u32_be(1 << 20)
+    value.push_u16_be(4)
+    value.push_u16_be(0)
+    for n in [3u16, 5, 3, 5, 4, 7, 2, 2] { value.push_u16_be(n) }
+    receive_sack(mut l.a.side, value, l.now)
+    assert l.a.side.outbound.flying == 5000 && l.a.side.buffered(1) == 5000
+    assert_consistent(l.a.side)
+}

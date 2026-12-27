@@ -1,0 +1,214 @@
+/// Reconfig resets streams, as RFC 6525 describes, so that a data channel can close and its number can serve again.
+namespace sctp
+
+/// PARAM_OUTGOING_RESET asks the peer to forget the numbers of streams that the sender finished.
+priv const PARAM_OUTGOING_RESET: u16 = 13
+
+/// PARAM_RESPONSE answers a request.
+priv const PARAM_RESPONSE: u16 = 16
+
+/// RESULT_DONE reports success.
+priv const RESULT_DONE: u32 = 1
+
+/// RESULT_DENIED refuses a request.
+priv const RESULT_DENIED: u32 = 2
+
+/// RESULT_BAD_SEQUENCE refuses a request out of order.
+priv const RESULT_BAD_SEQUENCE: u32 = 5
+
+/// RESULT_IN_PROGRESS reports that data of the streams is still missing.
+priv const RESULT_IN_PROGRESS: u32 = 6
+
+/// ResetRequest asks to reset streams once all data up to a number arrived.
+priv struct ResetRequest {
+    /// number identifies the request.
+    priv number: u32
+    /// last is the number of the last chunk before the reset.
+    priv last: u32
+    /// streams lists the streams, where an empty list means all.
+    priv streams: Vec<u16>
+}
+
+/// Reconfig owns the requests of both sides, of which each side has at most one under way.
+priv struct Reconfig {
+    /// next is the number of the next request.
+    priv next: u32
+    /// queued lists the streams that wait for a request.
+    priv queued: Vec<u16>
+    /// active is the request without an answer.
+    priv active: Option<ResetRequest>
+    /// resend_at is the time to repeat it.
+    priv resend_at: u64
+    /// tries counts the repetitions.
+    priv tries: u64
+    /// expected is the number of the peer's next request.
+    priv expected: u32
+    /// held is a request of the peer that waits for missing data.
+    priv held: Option<ResetRequest>
+    /// result is the answer to the peer's last request.
+    priv result: u32
+}
+
+/// new_reconfig returns the state of an association whose first chunk has the number.
+priv fn new_reconfig(tsn: u32) -> Reconfig {
+    Reconfig { next: tsn, queued: [], active: .None, resend_at: NEVER, tries: 0, expected: 0, held: .None, result: RESULT_DONE }
+}
+
+/// request_resets asks for the queued resets whose streams have no unsent message left.
+priv fn request_resets(mut a: Association, now: u64) {
+    // One request at a time is the rule.
+    if a.reconfig.queued.is_empty() || a.reconfig.active.is_some() || !carries_data(a.phase) { return }
+    let ready: Vec<u16> = []
+    let kept: Vec<u16> = []
+    let limit = (a.config.max_packet - HEADER_SIZE - 20) / 2
+    for stream in a.reconfig.queued {
+        let lane = open_lane(mut a.outbound, stream)
+        if a.outbound.lanes[lane].unsent == 0 && ready.len() < limit { ready.push(stream) } else { kept.push(stream) }
+    }
+    if ready.is_empty() { return }
+
+    // Without the extension the peer will neither answer nor ask, so the stream goes on with its numbers.
+    if !a.resets {
+        a.reconfig.queued = move kept
+        for stream in ready {
+            let lane = open_lane(mut a.outbound, stream)
+            a.outbound.lanes[lane].resetting = false
+            a.effects.push(.ResetDone { stream })
+            a.effects.push(.PeerReset { stream })
+        }
+        return
+    }
+
+    // The peer waits until everything that was sent so far arrived.
+    a.reconfig.queued = move kept
+    a.reconfig.active = .Some(ResetRequest { number: a.reconfig.next, last: low32(queue_end(a.outbound.sent) - 1), streams: move ready })
+    a.reconfig.next = a.reconfig.next.wrapping_add(1)
+    send_request(mut a, now)
+}
+
+/// send_request sends the active request and starts its timer.
+priv fn send_request(mut a: Association, now: u64) {
+    // The second number would answer a request of the peer, which gets its own packet here.
+    let value: Vec<u8> = []
+    let at = begin_param(mut value, PARAM_OUTGOING_RESET)
+    if a.reconfig.active is .Some(request) {
+        value.push_u32_be(request.number)
+        value.push_u32_be(a.reconfig.expected.wrapping_sub(1))
+        value.push_u32_be(request.last)
+        for stream in request.streams { value.push_u16_be(stream) }
+    }
+    end_chunk(mut value, at)
+    send_chunk(mut a, RE_CONFIG, 0, value)
+    a.reconfig.resend_at = now + pause(a.outbound, a.reconfig.tries)
+}
+
+/// repeat_request sends the active request again.
+priv fn repeat_request(mut a: Association, now: u64) {
+    a.errors += 1
+    a.reconfig.tries += 1
+    send_request(mut a, now)
+}
+
+/// receive_reconfig handles the one or two parameters of a RE_CONFIG.
+priv fn receive_reconfig(mut a: Association, value: [u8], now: u64) {
+    let at: u64 = 0
+    while at < value.len() {
+        let .Some(span) = read_span(value, at) else { return }
+        let body = value[span.from..span.to]
+        match std.bytes.load_u16_be(value, at) {
+            PARAM_OUTGOING_RESET => { if body.len() >= 12 { receive_reset(mut a, body) } }
+            PARAM_RESPONSE => { if body.len() >= 8 { receive_response(mut a, body, now) } }
+            // The peer may not reset the numbers or the count of this side's streams.
+            14 | 15 | 17 | 18 => { if body.len() >= 4 { answer_new(mut a, std.bytes.load_u32_be(body, 0), RESULT_DENIED) } }
+            _ => {}
+        }
+        at = span.next
+    }
+}
+
+/// receive_response finishes the active request, unless the peer still waits for data.
+priv fn receive_response(mut a: Association, body: [u8], now: u64) {
+    // Only the active request has an open question.
+    a.errors = 0
+    a.reconfig.tries = 0
+    let .Some(request) = std.mem.take(mut a.reconfig.active) else { return }
+    if std.bytes.load_u32_be(body, 0) != request.number || std.bytes.load_u32_be(body, 4) == RESULT_IN_PROGRESS {
+        a.reconfig.active = .Some(move request)
+        a.reconfig.resend_at = now + a.outbound.rto
+        return
+    }
+
+    // The streams start over. A refusal has the same effect, because the peer will not change its mind.
+    a.reconfig.resend_at = NEVER
+    for stream in request.streams {
+        let lane = open_lane(mut a.outbound, stream)
+        a.outbound.lanes[lane].next_ssn = 0
+        a.outbound.lanes[lane].resetting = false
+        a.effects.push(.ResetDone { stream })
+    }
+}
+
+/// receive_reset takes a request of the peer, which may have to wait for missing data.
+priv fn receive_reset(mut a: Association, body: [u8]) {
+    // Answer a repeated request like the first time.
+    let number = std.bytes.load_u32_be(body, 0)
+    if number != a.reconfig.expected {
+        answer_new(mut a, number, RESULT_DENIED)
+        return
+    }
+
+    // Hold the request, and run it at once when nothing is missing.
+    let streams: Vec<u16> = []
+    for i in 6..body.len() / 2 { streams.push(std.bytes.load_u16_be(body, i * 2)) }
+    a.reconfig.held = .Some(ResetRequest { number, last: std.bytes.load_u32_be(body, 8), streams: move streams })
+    run_held_reset(mut a)
+    if a.reconfig.held.is_some() { send_response(mut a, number, RESULT_IN_PROGRESS) }
+}
+
+/// run_held_reset resets the streams of the held request once all their data arrived.
+priv fn run_held_reset(mut a: Association) {
+    // The number of the last chunk decides.
+    let .Some(request) = std.mem.take(mut a.reconfig.held) else { return }
+    if extend32(a.inbound.cumulative, request.last) > a.inbound.cumulative {
+        a.reconfig.held = .Some(move request)
+        return
+    }
+
+    // An empty list means every stream.
+    let streams = if request.streams.is_empty() { a.inbound.streams.map { s => s.stream } } else { request.streams.clone() }
+    for stream in streams {
+        let at = open_stream(mut a.inbound, stream)
+        let freed: u64 = 0
+        a.inbound.streams[at].waiting.for_each { _, waiting => freed += waiting.data.len() }
+        a.inbound.buffered -= freed
+        a.inbound.waiting -= a.inbound.streams[at].waiting.len()
+        a.inbound.streams[at].waiting.clear()
+        a.inbound.streams[at].next = SSN_BASE
+        a.effects.push(.PeerReset { stream })
+    }
+    answer_new(mut a, request.number, RESULT_DONE)
+}
+
+/// answer_new answers a request with a result, or repeats the last answer when the request is a copy.
+priv fn answer_new(mut a: Association, number: u32, result: u32) {
+    if number == a.reconfig.expected {
+        a.reconfig.expected = number.wrapping_add(1)
+        a.reconfig.result = result
+    } else if number != a.reconfig.expected.wrapping_sub(1) {
+        send_response(mut a, number, RESULT_BAD_SEQUENCE)
+        return
+    }
+    let last = a.reconfig.result
+    send_response(mut a, number, last)
+}
+
+/// send_response sends the answer to one request.
+priv fn send_response(mut a: Association, number: u32, result: u32) {
+    // A response always travels alone.
+    let value: Vec<u8> = []
+    let at = begin_param(mut value, PARAM_RESPONSE)
+    value.push_u32_be(number)
+    value.push_u32_be(result)
+    end_chunk(mut value, at)
+    send_chunk(mut a, RE_CONFIG, 0, value)
+}

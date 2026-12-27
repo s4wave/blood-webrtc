@@ -1,0 +1,5 @@
+/// sctp is one SCTP association over datagrams that the host moves, as RFC 9260 and RFC 8831 describe.
+Package {
+    name: "sctp"
+    caps: []
+}

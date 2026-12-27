@@ -1,0 +1,205 @@
+/// The functions in this file learn from acknowledgments and timeouts, as RFC 9260 sections 6.3 and 7 describe.
+namespace sctp
+
+/// MAX_MISSES is the number of acknowledgments that skip a chunk before it counts as lost.
+priv const MAX_MISSES: u8 = 3
+
+/// Gap is a run of numbers that arrived behind a missing one.
+@derive(Copy)
+priv struct Gap {
+    /// from is the first number.
+    priv from: u64
+    /// to is the last number.
+    priv to: u64
+}
+
+/// receive_sack reads a SACK.
+priv fn receive_sack(mut a: Association, value: [u8], now: u64) {
+    // Check that the gap blocks are there.
+    if value.len() < 12 || !(carries_data(a.phase)) { return }
+    let count = std.bytes.load_u16_be(value, 8).to_u64()
+    if value.len() < 12 + count * 4 { return }
+    let cumulative = std.bytes.load_u32_be(value, 0)
+    let near = extend32(a.outbound.sent.first - 1, cumulative)
+
+    // The blocks count from the cumulative number.
+    let gaps: Vec<Gap> = []
+    for i in 0..count {
+        let from = std.bytes.load_u16_be(value, 12 + i * 4).to_u64()
+        let to = std.bytes.load_u16_be(value, 14 + i * 4).to_u64()
+        if from == 0 || to < from { return }
+        gaps.push(Gap { from: near + from, to: near + to })
+    }
+
+    // An old SACK also carries an old window.
+    if near + 1 >= a.outbound.sent.first { a.outbound.peer_window = std.bytes.load_u32_be(value, 4).to_u64() }
+    acknowledge(mut a, cumulative, gaps, now)
+}
+
+/// acknowledge takes every number up to the cumulative one, and those in the gaps, as arrived.
+priv fn acknowledge(mut a: Association, number: u32, gaps: Vec<Gap>, now: u64) {
+    // An old one says nothing, and one for chunks that were never sent is wrong.
+    let cumulative = extend32(a.outbound.sent.first - 1, number)
+    if cumulative + 1 < a.outbound.sent.first || cumulative >= queue_end(a.outbound.sent) { return }
+    let was_full = a.outbound.flying + a.outbound.unit > a.outbound.window
+    let advanced = cumulative >= a.outbound.sent.first
+    a.errors = 0
+
+    // Drop what the peer has for good.
+    let bytes: u64 = 0
+    let round_trip: Option<u64> = .None
+    while a.outbound.sent.first <= cumulative {
+        bytes += arrive(mut a.outbound, a.outbound.sent.first, now, mut round_trip)
+        drop_first(mut a.outbound.sent)
+    }
+    drop_finished(mut a.outbound)
+
+    // Keep what arrived behind a gap until the gap closes, because the peer may still give it up.
+    let highest: u64 = 0
+    let covered = cumulative
+    for gap in gaps {
+        let to = std.num.min(gap.to, queue_end(a.outbound.sent) - 1)
+        // Blocks that overlap must not make this walk the same chunks again.
+        for tsn in std.num.max(gap.from, covered + 1)..std.num.max(gap.from, to + 1) {
+            let fresh = arrive(mut a.outbound, tsn, now, mut round_trip)
+            if fresh > 0 { highest = tsn }
+            bytes += fresh
+        }
+        covered = std.num.max(covered, to)
+        if advanced && a.outbound.recovery > 0 { highest = std.num.max(highest, to) }
+    }
+    if advanced || bytes > 0 { a.outbound.timeouts = 0 }
+    if round_trip is .Some(time) { measure(mut a.outbound, a.config, time) }
+
+    // Learn about the path.
+    if a.outbound.recovery > 0 && cumulative >= a.outbound.recovery { a.outbound.recovery = 0 }
+    if advanced && was_full && a.outbound.recovery == 0 { grow(mut a.outbound, bytes) }
+    count_misses(mut a.outbound, highest)
+    advance_skip(mut a.outbound, now)
+    restart_timer(mut a.outbound, advanced, now)
+}
+
+/// arrive marks a chunk as acknowledged and returns its size, or 0 when that is old news.
+priv fn arrive(mut o: Outbound, tsn: u64, now: u64, mut round_trip: Option<u64>) -> u64 {
+    // Only a chunk that is still wanted counts.
+    let at = slot(o.sent, tsn)
+    let chunk = o.sent.items[at]
+    if chunk.state == .Arrived || chunk.state == .Abandoned { return 0 }
+    o.sent.items[at].state = .Arrived
+    let size = chunk.size.to_u64()
+    if chunk.state == .Lost { let _ = o.lost.remove(tsn) } else { o.flying -= size }
+    o.lanes[o.messages.items[slot(o.messages, chunk.message)].lane].buffered -= size
+
+    // After a repetition nobody knows which copy arrived.
+    if chunk.sends == 1 { round_trip = .Some(now - chunk.sent_at) }
+    size
+}
+
+/// drop_finished frees the messages whose chunks are all gone.
+priv fn drop_finished(mut o: Outbound) {
+    while o.messages.first < o.sending {
+        let at = slot(o.messages, o.messages.first)
+        if o.messages.items[at].last_tsn >= o.sent.first { break }
+        o.messages.items[at].data = []
+        drop_first(mut o.messages)
+    }
+}
+
+/// grow widens the congestion window after the peer acknowledged new bytes of a full window.
+priv fn grow(mut o: Outbound, bytes: u64) {
+    if o.window <= o.threshold {
+        o.window += std.num.min(bytes, o.unit)
+        return
+    }
+    o.partial += bytes
+    if o.partial >= o.window {
+        o.partial -= o.window
+        o.window += o.unit
+    }
+}
+
+/// count_misses counts against every chunk that the peer skipped below the highest new arrival, and shrinks the window once per loss.
+priv fn count_misses(mut o: Outbound, highest: u64) {
+    // A chunk that was repeated waits for the timer instead.
+    let found = false
+    for tsn in o.sent.first..highest {
+        let at = slot(o.sent, tsn)
+        if o.sent.items[at].state != .Flying || o.sent.items[at].sends > 1 { continue }
+        o.sent.items[at].misses += 1
+        if o.sent.items[at].misses < MAX_MISSES { continue }
+        lose(mut o, tsn)
+        found = true
+    }
+    if !found { return }
+
+    // The first packet of lost chunks goes out at once.
+    o.burst = true
+    if o.recovery > 0 { return }
+    o.recovery = queue_end(o.sent) - 1
+    o.threshold = std.num.max(o.window / 2, 4 * o.unit)
+    o.window = o.threshold
+    o.partial = 0
+}
+
+/// lose queues a flying chunk to be sent again.
+priv fn lose(mut o: Outbound, tsn: u64) {
+    let at = slot(o.sent, tsn)
+    o.sent.items[at].state = .Lost
+    o.flying -= o.sent.items[at].size.to_u64()
+    o.lost.insert(tsn, ())
+}
+
+/// restart_timer runs the timer while something waits for an acknowledgment.
+priv fn restart_timer(mut o: Outbound, advanced: bool, now: u64) {
+    if o.sent.first >= queue_end(o.sent) {
+        o.resend_at = NEVER
+    } else if advanced {
+        o.resend_at = now + pause(o, o.timeouts)
+    }
+}
+
+/// expire_outbound takes everything in flight as lost and starts over with one packet.
+priv fn expire_outbound(mut a: Association, now: u64) {
+    // Wait longer for the next answer.
+    a.errors += 1
+    a.outbound.timeouts += 1
+    a.outbound.resend_at = now + pause(a.outbound, a.outbound.timeouts)
+
+    // A peer may drop what it acknowledged behind a gap, so repeat even that when nothing else is left.
+    let only_arrived = a.outbound.flying == 0 && a.outbound.lost.is_empty()
+    for tsn in a.outbound.sent.first..queue_end(a.outbound.sent) {
+        let at = slot(a.outbound.sent, tsn)
+        if a.outbound.sent.items[at].state == .Flying { lose(mut a.outbound, tsn) }
+        if only_arrived && a.outbound.sent.items[at].state == .Arrived { revive(mut a.outbound, tsn) }
+    }
+
+    // Shrink the window as RFC 9260 section 7.2.3 describes.
+    a.outbound.threshold = std.num.max(a.outbound.window / 2, 4 * a.outbound.unit)
+    a.outbound.window = a.outbound.unit
+    a.outbound.partial = 0
+    a.outbound.recovery = 0
+    if a.outbound.skipped >= a.outbound.sent.first { a.outbound.skip_due = true }
+}
+
+/// revive sends a chunk again that the peer took back.
+priv fn revive(mut o: Outbound, tsn: u64) {
+    // Its bytes count as unacknowledged again.
+    let at = slot(o.sent, tsn)
+    let message = slot(o.messages, o.sent.items[at].message)
+    o.lanes[o.messages.items[message].lane].buffered += o.sent.items[at].size.to_u64()
+    o.sent.items[at].state = .Lost
+    o.lost.insert(tsn, ())
+}
+
+/// measure updates the retransmission time from one round trip, as RFC 9260 section 6.3.1 describes.
+priv fn measure(mut o: Outbound, config: Config, time: u64) {
+    if o.round_trip == 0 {
+        o.round_trip = std.num.max(time, 1)
+        o.variance = time / 2
+    } else {
+        let off = if time > o.round_trip { time - o.round_trip } else { o.round_trip - time }
+        o.variance = (3 * o.variance + off) / 4
+        o.round_trip = std.num.max((7 * o.round_trip + time) / 8, 1)
+    }
+    o.rto = std.num.min(std.num.max(o.round_trip + 4 * o.variance, config.min_rto), config.max_rto)
+}

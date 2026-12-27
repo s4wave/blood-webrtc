@@ -1,0 +1,220 @@
+namespace sctp
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// LATENCY is the time that a packet of the test link takes.
+priv const LATENCY: u64 = 10 * MS
+
+/// Received is a message that a host got.
+@derive(Eq, Show)
+priv struct Received {
+    /// stream is the stream.
+    priv stream: u16
+    /// ppid is the payload protocol identifier.
+    priv ppid: u32
+    /// data is the payload.
+    priv data: Vec<u8>
+}
+
+/// Host is one side of the test link with what it was told.
+priv struct Host {
+    /// side is the association.
+    priv side: Association
+    /// connected counts the Connected effects.
+    priv connected: u64 = 0
+    /// received holds the messages.
+    priv received: Vec<Received> = []
+    /// peer_resets holds the streams that the peer reset.
+    priv peer_resets: Vec<u16> = []
+    /// resets_done holds the streams that this side reset.
+    priv resets_done: Vec<u16> = []
+    /// closed holds the reasons of the Closed effects.
+    priv closed: Vec<CloseReason> = []
+}
+
+/// Flight is a packet on its way.
+priv struct Flight {
+    /// to_b reports the direction.
+    priv to_b: bool
+    /// packet is the packet.
+    priv packet: Vec<u8>
+}
+
+/// Link connects two hosts with a clock and with repeatable faults.
+priv struct Link {
+    /// a is the first host.
+    priv a: Host
+    /// b is the second host.
+    priv b: Host
+    /// now is the time.
+    priv now: u64
+    /// flights holds the packets by arrival time and order.
+    priv flights: std.BTreeMap<(u64, u64), Flight>
+    /// count is the number of packets sent so far.
+    priv count: u64 = 0
+    /// lost lists packets to drop by their number.
+    priv lost: Vec<u64> = []
+    /// loss is the share of packets to drop, in percent.
+    priv loss: u64 = 0
+    /// jitter is the largest extra delay.
+    priv jitter: u64 = 0
+    /// copies is the share of packets that arrive twice, in percent.
+    priv copies: u64 = 0
+    /// random is the state of the fault generator.
+    priv random: u64 = 88172645463325252
+    /// dead drops everything.
+    priv dead: bool = false
+}
+
+/// seed returns test secrets whose first chunk number is given.
+priv fn seed(side: u8, tsn: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(SEED_SIZE, side)
+    out.put_u32_be(4, tsn)
+    out
+}
+
+/// host wraps an association.
+priv fn host(move config: Config, side: u8, tsn: u32) -> Host {
+    Host { side: Association.new(move config, seed(side, tsn)) }
+}
+
+/// link returns two idle hosts with default limits. The numbers of both sides wrap soon.
+priv fn link() -> Link { link_with(Config {}, Config {}) }
+
+/// link_with returns two idle hosts with the limits.
+priv fn link_with(move a: Config, move b: Config) -> Link {
+    Link { a: host(move a, 1, 0xffff_fffd), b: host(move b, 2, 0), now: 5 * SECOND, flights: std.BTreeMap.new() }
+}
+
+/// connected_link returns two hosts that finished the handshake.
+priv fn connected_link() -> Link {
+    let l = link()
+    connect_a(mut l)
+    l
+}
+
+/// connect_a opens the association from the first side and waits for it.
+priv fn connect_a(mut l: Link) {
+    l.a.side.connect(l.now)
+    run(mut l, l.now + SECOND)
+    assert l.a.connected == 1 && l.b.connected == 1
+}
+
+/// draw returns the next number of a xorshift generator below the limit.
+priv fn draw(mut l: Link, limit: u64) -> u64 {
+    l.random = l.random ^ (l.random << 13)
+    l.random = l.random ^ (l.random >> 7)
+    l.random = l.random ^ (l.random << 17)
+    (l.random >> 8) % limit
+}
+
+/// file stores the effects of a host and returns its packets.
+priv fn file(mut h: Host) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    for effect in move h.side.take_effects() {
+        assert h.closed.is_empty()
+        match move effect {
+            .Transmit(packet) => packets.push(move packet),
+            .Connected => h.connected += 1,
+            .Message { stream, ppid, data } => h.received.push(Received { stream, ppid, data: move data }),
+            .PeerReset(stream) => h.peer_resets.push(stream),
+            .ResetDone(stream) => h.resets_done.push(stream),
+            .Closed(reason) => h.closed.push(reason),
+        }
+    }
+    packets
+}
+
+/// post puts packets on the link, where the faults apply.
+priv fn post(mut l: Link, to_b: bool, move packets: Vec<Vec<u8>>) {
+    for packet in move packets {
+        assert packet.len() <= 1191 && packet.len() % 4 == 0
+        l.count += 1
+        let dropped = l.dead || l.lost.contains(l.count) || (l.loss > 0 && draw(mut l, 100) < l.loss)
+        if dropped { continue }
+        let extra = if l.jitter > 0 { draw(mut l, l.jitter) } else { 0 }
+        if l.copies > 0 && draw(mut l, 100) < l.copies {
+            l.flights.insert((l.now + LATENCY + 3 * extra, l.count * 2), Flight { to_b, packet: packet.clone() })
+        }
+        l.flights.insert((l.now + LATENCY + extra, l.count * 2 + 1), Flight { to_b, packet: move packet })
+    }
+}
+
+/// exchange moves the new packets of both hosts to the link.
+priv fn exchange(mut l: Link) {
+    let from_a = file(mut l.a)
+    post(mut l, true, move from_a)
+    let from_b = file(mut l.b)
+    post(mut l, false, move from_b)
+}
+
+/// run lets time pass until nothing is left to do or the time comes.
+priv fn run(mut l: Link, until: u64) {
+    loop {
+        // Find the next arrival or timer.
+        exchange(mut l)
+        let a_at = l.a.side.next_deadline() ?? NEVER
+        let b_at = l.b.side.next_deadline() ?? NEVER
+        let arrival: Option<((u64, u64), Flight)> = l.flights.pop_first()
+        let flight_at = NEVER
+        if arrival is .Some(entry) { flight_at = entry.0.0 }
+        let next = std.num.min(flight_at, std.num.min(a_at, b_at))
+        if next > until {
+            if move arrival is .Some((key, flight)) { l.flights.insert(key, move flight) }
+            l.now = until
+            return
+        }
+
+        // Handle the arrival first, and put it back when a timer is earlier.
+        l.now = std.num.max(l.now, next)
+        if move arrival is .Some((key, flight)) {
+            if flight_at == next {
+                if flight.to_b { l.b.side.receive(flight.packet, l.now) } else { l.a.side.receive(flight.packet, l.now) }
+                continue
+            }
+            l.flights.insert(key, move flight)
+        }
+        if a_at == next { l.a.side.tick(l.now) }
+        if b_at == next { l.b.side.tick(l.now) }
+    }
+}
+
+/// body returns a payload of the size that names its number.
+priv fn body(number: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.from_fn(size) { i => ((i * 7 + number) % 251).to_u8() }
+    if size >= 8 { for i in 0..8u64 { out[i] = ((number >> (56 - 8 * i)) & 255).to_u8() } }
+    out
+}
+
+/// assert_consistent checks that the counters of a side match what it holds.
+priv fn assert_consistent(a: Association) {
+    // Count the chunks in flight and the lost ones.
+    let flying: u64 = 0
+    let lost: u64 = 0
+    for tsn in a.outbound.sent.first..queue_end(a.outbound.sent) {
+        let chunk = a.outbound.sent.items[slot(a.outbound.sent, tsn)]
+        if chunk.state == .Flying { flying += chunk.size.to_u64() }
+        if chunk.state == .Lost { lost += 1 }
+    }
+    assert flying == a.outbound.flying && lost == a.outbound.lost.len()
+
+    // Count the data that waits for a missing part.
+    let bytes: u64 = 0
+    let waiting: u64 = 0
+    for fragment in a.inbound.fragments { bytes += fragment.data.len() }
+    for stream in a.inbound.streams {
+        waiting += stream.waiting.len()
+        stream.waiting.for_each { _, message => bytes += message.data.len() }
+    }
+    assert bytes == a.inbound.buffered && waiting == a.inbound.waiting
+    assert held(a.inbound) <= 2 * a.config.receive_window
+}
+
+/// assert_quiet checks that a side holds nothing after everything was delivered.
+priv fn assert_quiet(a: Association) {
+    assert a.outbound.flying == 0 && a.outbound.lost.is_empty() && !has_unfinished(a)
+    assert a.outbound.messages.first == queue_end(a.outbound.messages)
+    assert a.inbound.buffered == 0 && a.inbound.gaps.is_empty() && a.inbound.fragments.is_empty()
+    for lane in a.outbound.lanes { assert lane.buffered == 0 && lane.unsent == 0 }
+}

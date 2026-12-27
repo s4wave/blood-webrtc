@@ -1,0 +1,87 @@
+/// The functions in this file give up on messages and tell the peer to skip them, as RFC 3758 describes.
+namespace sctp
+
+/// abandon gives up on a message, whether its chunks travel, are lost or were never cut.
+priv fn abandon(mut o: Outbound, number: u64) {
+    // Drop the unsent rest. One more number stands for it, because the peer may already have acknowledged all the others.
+    let message = slot(o.messages, number)
+    let lane = o.messages.items[message].lane
+    let rest = o.messages.items[message].data.len() - o.messages.items[message].cut
+    if rest > 0 {
+        o.sending += 1
+        o.lanes[lane].unsent -= 1
+        o.lanes[lane].buffered -= rest
+    }
+    if rest > 0 && o.messages.items[message].cut > 0 {
+        o.messages.items[message].last_tsn = queue_end(o.sent)
+        o.sent.items.push(SentChunk { message: number, from: 0, size: 0, sends: 0, misses: 0, state: .Abandoned, sent_at: 0 })
+    }
+
+    // Give up every chunk that the peer has not acknowledged for good.
+    let from = std.num.max(o.messages.items[message].first_tsn, o.sent.first)
+    for tsn in from..std.num.max(from, o.messages.items[message].last_tsn + 1) { abandon_chunk(mut o, lane, tsn) }
+    if o.messages.items[message].last_tsn == 0 { drop_finished(mut o) }
+    extend_skip(mut o)
+}
+
+/// abandon_chunk gives up on one chunk.
+priv fn abandon_chunk(mut o: Outbound, lane: u64, tsn: u64) {
+    let at = slot(o.sent, tsn)
+    let size = o.sent.items[at].size.to_u64()
+    match o.sent.items[at].state {
+        .Flying => {
+            o.flying -= size
+            o.lanes[lane].buffered -= size
+        }
+        .Lost => {
+            let _ = o.lost.remove(tsn)
+            o.lanes[lane].buffered -= size
+        }
+        .Arrived | .Abandoned => {}
+    }
+    o.sent.items[at].state = .Abandoned
+}
+
+/// extend_skip moves the skipped number over the abandoned chunks at the front.
+priv fn extend_skip(mut o: Outbound) {
+    let last = std.num.max(o.skipped, o.sent.first - 1)
+    while last + 1 < queue_end(o.sent) && o.sent.items[slot(o.sent, last + 1)].state == .Abandoned { last += 1 }
+    if last > o.skipped && last >= o.sent.first { o.skip_due = true }
+    o.skipped = last
+}
+
+/// advance_skip repeats the request after a round trip when an acknowledgment shows that the peer has not followed it.
+priv fn advance_skip(mut o: Outbound, now: u64) {
+    extend_skip(mut o)
+    if o.skipped >= o.sent.first && now >= o.skip_at + std.num.max(o.round_trip, 1) { o.skip_due = true }
+}
+
+/// send_skip tells the peer to skip the abandoned chunks and names the last skipped message of each ordered stream.
+priv fn send_skip(mut a: Association, now: u64) {
+    // The peer may have caught up in the meantime.
+    a.outbound.skip_due = false
+    if a.outbound.skipped < a.outbound.sent.first { return }
+
+    // Stop early when the streams do not fit in one packet.
+    let streams: std.BTreeMap<u16, u16> = std.BTreeMap.new()
+    let last = a.outbound.sent.first - 1
+    let limit = (a.config.max_packet - HEADER_SIZE - 8) / 4
+    while last < a.outbound.skipped && streams.len() < limit {
+        last += 1
+        let message = slot(a.outbound.messages, a.outbound.sent.items[slot(a.outbound.sent, last)].message)
+        if a.outbound.messages.items[message].options.ordered {
+            streams.insert(a.outbound.lanes[a.outbound.messages.items[message].lane].stream, a.outbound.messages.items[message].ssn)
+        }
+    }
+
+    // Send it, and again when no answer comes.
+    let value: Vec<u8> = []
+    value.push_u32_be(low32(last))
+    streams.for_each { stream, ssn =>
+        value.push_u16_be(stream)
+        value.push_u16_be(ssn)
+    }
+    send_chunk(mut a, FORWARD_TSN, 0, value)
+    a.outbound.skip_at = now
+    if a.outbound.resend_at == NEVER { a.outbound.resend_at = now + pause(a.outbound, a.outbound.timeouts) }
+}

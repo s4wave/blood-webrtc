@@ -128,9 +128,11 @@ pub fn Pipeline.write_section<I>(p: Pipeline<I>, index: u64, role: Role, mut med
     }
     if first.numbers.repair_ssrc is .Some(repair) {
         media.add_value(sdp.ATTR_SSRC_GROUP, "${sdp.SEMANTIC_FLOW_ID} ${first.numbers.ssrc} $repair")
-        media.add_source(repair, first.info.stream_id, first.info.stream_id, first.info.id)
     }
     media.add_source(first.numbers.ssrc, first.info.stream_id, first.info.stream_id, first.info.id)
+    if first.numbers.repair_ssrc is .Some(repair) {
+        media.add_source(repair, first.info.stream_id, first.info.stream_id, first.info.id)
+    }
 }
 
 /// settle starts and stops the media of every transceiver after both peers have described it.

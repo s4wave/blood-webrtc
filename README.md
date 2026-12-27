@@ -143,6 +143,8 @@ statistics.
 
 ## Running from source
 
+`blood-webrtc` requires Blood `0.0.23` or newer (`0.0.24` recommended).
+
 Check, lint, and test the workspace from the repository root:
 
 ```bash

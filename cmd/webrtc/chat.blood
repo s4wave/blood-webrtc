@@ -70,9 +70,66 @@ priv fn forward_chat_lines(lines: std.sync.Channel<str>, inbox: std.sync.Channel
     sink.release()
 }
 
+/// WAKE_TOKEN identifies the Poller waker used to unblock the stdin reader on shutdown.
+priv const WAKE_TOKEN: u64 = 1
+
+/// send_waker sends an optional Waker over waker_out and releases it if the channel cannot accept it.
+priv fn send_waker(waker_out: std.sync.Channel<Option<std.sys.Waker>>, move waker: Option<std.sys.Waker>) {
+    match move waker_out.try_send(move waker) {
+        .Ok(_) => {}
+        .Err(.Full(leftover)) | .Err(.Closed(leftover)) => { if move leftover is .Some(unused) { unused.release() } }
+    }
+}
+
+/// read_watched_lines reads stdin lines into lines and stops immediately when the waker fires.
+priv fn read_watched_lines(
+    handoff: std.sync.Channel<LineBuffer>, lines: std.sync.Channel<str>, waker_out: std.sync.Channel<Option<std.sys.Waker>>,
+) needs { std.sys.Poll, std.sys.Stdio } {
+    // Take any leftover piped bytes buffered during signaling before polling stdin.
+    let input = handoff.try_recv().ok() ?? LineBuffer.new()
+    let open = drain_lines(mut input, lines)
+    if !open || input.is_finished() {
+        send_waker(waker_out, .None)
+        lines.close()
+        return
+    }
+
+    // Watch stdin with a waker when Poll supports it, or fall back to direct reads for regular files.
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = move opened else {
+        send_waker(waker_out, .None)
+        read_lines_from(mut input, lines)
+        return
+    }
+    let registered = try std.sys.Poll.register(mut poller, STDIN_FD, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let waker: Option<std.sys.Waker> = if registered.is_ok() { (try poller.waker(std.sys.Token { raw: WAKE_TOKEN })).ok() } else { .None }
+    let .Some(w) = move waker else {
+        if (try std.sys.Poll.close(mut poller)).is_err() { std.sys.Stdio.eprintln("cannot stop watching standard input") }
+        send_waker(waker_out, .None)
+        read_lines_from(mut input, lines)
+        return
+    }
+    send_waker(waker_out, .Some(move w))
+
+    // Wait for either readable stdin or a shutdown wake from run_chat_session.
+    let ready: Vec<std.sys.PollEvent> = []
+    while open && !input.is_finished() {
+        ready.clear()
+        let waited = try std.sys.Poll.wait(mut poller, mut ready, .None)
+        if waited.is_err() || ready.any({ ev => ev.token.raw == WAKE_TOKEN }) { break }
+        input.fill()
+        open = drain_lines(mut input, lines)
+    }
+    if (try std.sys.Poll.close(mut poller)).is_err() { std.sys.Stdio.eprintln("cannot stop watching standard input") }
+    lines.close()
+}
+
 /// run_data_channel runs an interactive data-channel session with copy/paste SDP signaling.
 pub fn run_data_channel(options: ChatOptions)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty,
+        ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
+    }
     fails { blood_cli.ExitError } {
     let api = make_api(options.loopback)?
     defer blood_webrtc.close(move api)
@@ -89,33 +146,39 @@ pub fn run_data_channel(options: ChatOptions)
 /// run_chat_session negotiates SDP, runs interactive chat, and closes the peer once.
 priv fn run_chat_session(
     api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, is_offer: bool, label: str, timeout_ns: u64,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, blood_crypto.Native }
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks, blood_crypto.Native }
     fails { blood_cli.ExitError } {
-    // Open a new PeerConnection before spawning the stdin reader task.
+    // Open a new PeerConnection and exchange SDP before starting the chat stdin reader.
     let made = try blood_webrtc.new_peer_connection(api, config)
     let pc = match move made {
         .Ok(created) => created,
         .Err(e) => { fail blood_cli.ExitError { message: "cannot create peer connection: $e" } }
     }
     defer pc.free()
+    let input = LineBuffer.new()
+    let negotiated = try negotiate_chat(pc, mut input, is_offer, label, timeout_ns)
+    if negotiated is .Err(e) {
+        pc.close()
+        fail e
+    }
 
-    // Read stdin on one background task so signaling and chat share the same stream.
+    // Hand any buffered piped input to the watched reader task and wake it when chat ends.
     let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
     defer std.sync.Channel.release(move lines)
+    let handoff: std.sync.Channel<LineBuffer> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move handoff)
+    let _ = handoff.try_send(move input)
+    let waker_out: std.sync.Channel<Option<std.sys.Waker>> = std.sync.Channel.unbounded()
+    defer waker_out.close_drain { move leftover => if move leftover is .Some(w) { w.release() } }
     scope {
-        let reader = fork { read_lines(lines) }
-        let negotiated = try negotiate_chat(pc, lines, is_offer, label, timeout_ns)
-        let outcome: Result<(), blood_cli.ExitError> = match move negotiated {
-            .Ok(_) => try pump_chat(pc, lines),
-            .Err(e) => {
-                pc.close()
-                std.sys.Stdio.eprintln("signaling failed; press Enter or Ctrl-D to exit")
-                .Err(e)
-            }
-        }
-
-        // The chat pump closes its peer before joining the event task.
+        let reader = fork { read_watched_lines(handoff, lines, waker_out) }
+        let waker = (try waker_out.recv()).ok() ?? .None
+        let outcome = try pump_chat(pc, lines)
         lines.close()
+        if move waker is .Some(w) {
+            w.wake()
+            w.release()
+        }
         std.tasks.Task.join_ok(move reader)
         outcome?
     }
@@ -123,8 +186,8 @@ priv fn run_chat_session(
 
 /// negotiate_chat performs gathered copy/paste SDP exchange as offerer or answerer.
 priv fn negotiate_chat(
-    pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>, is_offer: bool, label: str, timeout_ns: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+    pc: blood_webrtc.PeerConnection, mut input: LineBuffer, is_offer: bool, label: str, timeout_ns: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Offer mode creates the channel before gathering and waits for the pasted answer.
     if is_offer {
@@ -135,7 +198,7 @@ priv fn negotiate_chat(
         let full = (try gather_local_description(pc, timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
         std.sys.Stdio.eprintln("Copy this base64 offer to the remote peer, then paste the base64 answer:")
         write_out_line(encode_signal(full))?
-        let pasted = try read_signal_line(lines, timeout_ns, .Answer)
+        let pasted = try read_signal_with_buffer(mut input, timeout_ns, .Answer)
         let remote = match move pasted {
             .Ok(desc) => desc,
             .Err(e) => { fail signal_failure(e, .Answer) }
@@ -146,7 +209,7 @@ priv fn negotiate_chat(
 
     // Answer mode reads the pasted browser offer and applies it.
     std.sys.Stdio.eprintln("Paste the remote base64 offer:")
-    let pasted = try read_signal_line(lines, timeout_ns, .Offer)
+    let pasted = try read_signal_with_buffer(mut input, timeout_ns, .Offer)
     let remote = match move pasted {
         .Ok(desc) => desc,
         .Err(e) => { fail signal_failure(e, .Offer) }
@@ -161,7 +224,7 @@ priv fn negotiate_chat(
     write_out_line(encode_signal(full))?
 }
 
-/// pump_chat prints inbound messages and sends stdin lines concurrently until EOF or disconnect.
+/// pump_chat prints inbound messages and sends stdin lines concurrently until EOF, close, or failure.
 priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, blood_crypto.Native }
     fails { blood_cli.ExitError } {
@@ -174,61 +237,53 @@ priv fn pump_chat(pc: blood_webrtc.PeerConnection, lines: std.sync.Channel<str>)
         .Ok(_) => {}
         .Err(.Full(leftover)) | .Err(.Closed(leftover)) => leftover.free(),
     }
-    let active_channel: Option<u64> = .None
-    let input_open = true
-    let peer_open = true
 
-    // Process user lines and peer events until stdin closes or the peer disconnects.
+    // Process user lines and peer events until stdin closes or the peer disconnects or fails.
     scope {
         let event_task = fork { forward_peer_events(handoff, inbox) }
         let input_task = fork { forward_chat_lines(lines, inbox) }
-        let failure: Option<blood_cli.ExitError> = .None
-        while peer_open {
-            let .Ok(item) = try inbox.recv() else { break }
-            match move item {
-                .Line { text } => {
-                    if active_channel is .Some(ch) {
-                        if (try pc.send_text(ch, text)) is .Err(e) { std.sys.Stdio.eprintln("send failed: $e") }
-                    } else {
-                        std.sys.Stdio.eprintln("data channel is not open yet")
-                    }
-                }
-                .InputClosed => {
-                    input_open = false
-                    break
-                }
-                .Peer { event } => {
-                    match try handle_chat_event(move event, active_channel) {
-                        .Ok(next) => active_channel = next,
-                        .Err(e) => {
-                            failure = .Some(e)
-                            break
-                        }
-                    }
-                }
-                .PeerClosed => peer_open = false,
-            }
-        }
+        let outcome = try run_chat_loop(pc, inbox)
 
         // Closing the inbox frees tasks that wait for room. Then trigger event_task exit and close lines so the others terminate.
         inbox.close()
         let _ = pc.graceful_close()
         std.tasks.Task.join_ok(move event_task)
-        if input_open {
-            std.sys.Stdio.eprintln("connection closed; press Enter or Ctrl-D to exit")
-            lines.close()
-        }
+        lines.close()
         std.tasks.Task.join_ok(move input_task)
-        if move failure is .Some(e) { fail e }
+        outcome?
     }
 }
 
-/// handle_chat_event updates the active channel and prints inbound messages and state transitions.
+/// run_chat_loop drives chat events from inbox until stdin closes, the peer closes, or the connection fails.
+priv fn run_chat_loop(pc: blood_webrtc.PeerConnection, inbox: std.sync.Channel<ChatEvent>)
+    needs { std.sys.Clock, std.sys.Stdio, blood_crypto.Native }
+    fails { blood_cli.ExitError } {
+    let active_channel: Option<u64> = .None
+    let peer_open = true
+    while peer_open {
+        let .Ok(item) = try inbox.recv() else { break }
+        match move item {
+            .Line { text } => {
+                if active_channel is .Some(ch) {
+                    if (try pc.send_text(ch, text)) is .Err(e) { std.sys.Stdio.eprintln("send failed: $e") }
+                } else {
+                    std.sys.Stdio.eprintln("data channel is not open yet")
+                }
+            }
+            .InputClosed => break,
+            .Peer { event } => active_channel = handle_chat_event(move event, active_channel)?,
+            .PeerClosed => peer_open = false,
+        }
+    }
+}
+
+/// handle_chat_event updates the active channel, prints inbound messages and state transitions, and fails on ConnectionState.Failed.
 priv fn handle_chat_event(move event: webrtc_peer.Event, current: Option<u64>) -> Option<u64>
     needs { std.sys.Stdio } fails { blood_cli.ExitError } {
     match move event {
         .ConnectionStateChanged { state } => {
             std.sys.Stdio.eprintln("connection state: $state")
+            if state == .Failed { fail blood_cli.ExitError { message: "connection failed" } }
             current
         }
         .DataChannelOpened { channel } => {

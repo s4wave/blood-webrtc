@@ -207,7 +207,7 @@ pub fn create_output_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { b
 /// run_play_from_disk offers an IVF video track over copy/paste SDP and streams paced frames.
 pub fn run_play_from_disk(path: str, fps_override: u64, stun_urls: [str], loopback: bool, timeout_ns: u64)
     needs {
-        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty,
         ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
     }
     fails { blood_cli.ExitError } {
@@ -236,7 +236,7 @@ pub fn run_play_from_disk(path: str, fps_override: u64, stun_urls: [str], loopba
 priv fn play_session(
     api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd,
     header: media.ivfreader.FileHeader, mut stream: IvfStream, ivf_codec: media.ivfwriter.Codec, fps_override: u64, timeout_ns: u64,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Create the sender PeerConnection and attach the outgoing video track.
     let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()
@@ -319,7 +319,7 @@ pub fn send_ivf_frames(
 /// run_save_to_disk answers an offered video track and writes received IVF frames without overwriting existing files.
 pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopback: bool)
     needs {
-        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty,
         ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
     }
     fails { blood_cli.ExitError } {
@@ -343,7 +343,7 @@ pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopb
 /// save_session answers a pasted sender offer and writes received IVF frames to a new file.
 priv fn save_session(
     api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, path: str, options: SaveOptions,
-) -> u64 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
+) -> u64 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Create the receiver PeerConnection and configure the intended video transceiver.
     let pc = (try blood_webrtc.new_peer_connection(api, config)).ok()

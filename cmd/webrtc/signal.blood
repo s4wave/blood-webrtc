@@ -24,6 +24,8 @@ pub enum SignalError {
     TooLong
     /// InputUnavailable reports that the system cannot wait for stdin.
     InputUnavailable
+    /// Interrupted reports that the user pressed Ctrl-C while pasting a description.
+    Interrupted
     /// TimedOut reports that ICE gathering or signaling did not finish before the deadline.
     TimedOut
     /// WebRtc reports a failure from blood_webrtc.
@@ -89,75 +91,128 @@ pub fn gather_local_description(pc: blood_webrtc.PeerConnection, timeout_ns: u64
     pc.local_description() ?? fail .WebRtc { detail: "local description is missing" }
 }
 
-/// read_lines reads lines from standard input and sends them to lines until EOF or channel close. It waits while lines is full.
-pub fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
-    let input = LineBuffer.new()
-    let open = true
+/// read_lines_from drains buffered and newly read lines from input into lines until EOF or channel close.
+pub fn read_lines_from(mut input: LineBuffer, lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let open = drain_lines(mut input, lines)
     while open && !input.is_finished() {
         // Stop as soon as the consumer closes the channel after a peer disconnect.
         input.fill()
-        while open && input.next() is .Some(line) {
-            match move line {
-                .Text(text) => open = lines.send(move text).is_ok(),
-                .TooLong => std.sys.Stdio.eprintln("ignored a line over $MAX_LINE_BYTES bytes"),
-            }
-        }
+        open = drain_lines(mut input, lines)
     }
     lines.close()
 }
 
-/// read_signal_line reads non-empty lines until one decodes as the expected SDP type.
-pub fn read_signal_line(lines: std.sync.Channel<str>, timeout_ns: u64, expected: jsep.SdpType) -> jsep.SessionDescription
-    needs { std.sys.Clock, std.sys.Stdio } fails { SignalError } {
-    // Block until a line arrives or the overall signaling deadline expires.
-    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
-    loop {
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail .TimedOut }
-        match lines.recv_timeout(deadline - now) {
-            .Ok(line) => { if accept_signal(line, expected) is .Some(desc) { return desc } }
-            .Err(.Timeout) => { fail .TimedOut }
-            .Err(.Closed) => { fail .UnexpectedEnd }
+/// drain_lines forwards every complete line already in input into lines and reports whether lines stays open.
+priv fn drain_lines(mut input: LineBuffer, lines: std.sync.Channel<str>) -> bool needs { std.sys.Stdio } {
+    let open = true
+    while open && input.next() is .Some(line) {
+        match move line {
+            .Text(text) => open = lines.send(move text).is_ok(),
+            .TooLong => std.sys.Stdio.eprintln("ignored a line over $MAX_LINE_BYTES bytes"),
+            .Interrupted => open = false,
         }
     }
+    open
 }
 
 /// accept_signal returns the description in a line, or tells the user why the line does not have the expected one.
-priv fn accept_signal(line: str, expected: jsep.SdpType) -> Option<jsep.SessionDescription> needs { std.sys.Stdio } {
+priv fn accept_signal(line: str, expected: jsep.SdpType, is_raw: bool) -> Option<jsep.SessionDescription> needs { std.sys.Stdio } {
     if line.trim().is_empty() { return .None }
     match try decode_signal(line) {
         .Ok(desc) if desc.kind == expected => return .Some(desc),
-        .Ok(desc) => std.sys.Stdio.eprintln("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again"),
-        .Err(e) => std.sys.Stdio.eprintln("invalid SDP signal ($e); paste again"),
+        .Ok(desc) => write_signal_err("expected ${expected.as_str()} description, got ${desc.kind.as_str()}; paste again", is_raw),
+        .Err(e) => write_signal_err("invalid SDP signal ($e); paste again", is_raw),
     }
     .None
+}
+
+/// write_signal_err writes one diagnostic line to standard error, adding CR when raw mode disables OPOST.
+priv fn write_signal_err(message: str, is_raw: bool) needs { std.sys.Stdio } {
+    if is_raw && (try std.sys.Stdio.write_err_bytes("${message}\r\n")).is_ok() { return }
+    std.sys.Stdio.eprintln(message)
 }
 
 /// read_signal_stdin reads directly from stdin until one line decodes as the expected SDP type or the time is over.
 ///
 /// It needs no background reader, so play-from-disk and save-to-disk can exit while stdin stays open.
 pub fn read_signal_stdin(timeout_ns: u64, expected: jsep.SdpType) -> jsep.SessionDescription
-    needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { SignalError } {
-    // A regular file cannot be watched, but reading it never blocks either.
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { SignalError } {
+    let input = LineBuffer.new()
+    read_signal_with_buffer(mut input, timeout_ns, expected)?
+}
+
+/// read_signal_with_buffer reads one expected description from stdin, switching TTYs into raw mode to avoid canonical line limits.
+pub fn read_signal_with_buffer(mut input: LineBuffer, timeout_ns: u64, expected: jsep.SdpType) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { SignalError } {
+    // Open a poller once and close it on every return path.
     let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
     let poller = (try std.sys.Poll.open()).ok() ?? fail .InputUnavailable
     let watch = try std.sys.Poll.register(mut poller, STDIN_FD, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
-    let result = try read_signal_until(mut poller, watch.is_ok(), deadline, expected)
+    let result = if std.sys.Stdio.is_tty(STDIN_FD) {
+        try read_signal_tty(mut poller, watch.is_ok(), mut input, deadline, expected)
+    } else {
+        try read_signal_until(mut poller, watch.is_ok(), mut input, deadline, expected)
+    }
     if (try std.sys.Poll.close(mut poller)).is_err() { std.sys.Stdio.eprintln("cannot stop watching standard input") }
     result?
 }
 
-/// read_signal_until does the work of read_signal_stdin with an open poller.
-priv fn read_signal_until(mut poller: std.sys.Poller, is_watched: bool, deadline: u64, expected: jsep.SdpType) -> jsep.SessionDescription
+/// read_signal_tty puts stdin into raw mode when possible, restores it via defer, and reads one pasted description.
+priv fn read_signal_tty(
+    mut poller: std.sys.Poller, is_watched: bool, mut input: LineBuffer, deadline: u64, expected: jsep.SdpType,
+) -> jsep.SessionDescription needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { SignalError } {
+    let stdin = std.os.from_raw(STDIN_FD)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let mode = try std.sys.Tty.raw_mode(stdin)
+    match mode {
+        .Ok(saved) => {
+            defer { if (try std.sys.Tty.restore(stdin, saved)).is_err() { std.sys.Stdio.eprintln("cannot restore terminal mode") } }
+            read_signal_raw_until(mut poller, is_watched, deadline, expected)?
+        }
+        .Err(_) => read_signal_until(mut poller, is_watched, mut input, deadline, expected)?,
+    }
+}
+
+/// read_signal_raw_until reads lines from a raw TTY until one decodes as expected, times out, or is interrupted.
+priv fn read_signal_raw_until(mut poller: std.sys.Poller, is_watched: bool, deadline: u64, expected: jsep.SdpType) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { SignalError } {
-    let input = LineBuffer.new()
+    let input = RawLineBuffer.new()
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         // Use up what has arrived before waiting for more.
         while input.next() is .Some(line) {
             match move line {
-                .Text(text) => { if accept_signal(text, expected) is .Some(desc) { return desc } }
+                .Text(text) => { if accept_signal(text, expected, true) is .Some(desc) { return desc } }
                 .TooLong => { fail .TooLong }
+                .Interrupted => { fail .Interrupted }
+            }
+        }
+        if input.is_finished() { fail .UnexpectedEnd }
+
+        // A read starts only when it cannot block.
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        if is_watched {
+            ready.clear()
+            let count = (try std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))).ok() ?? fail .InputUnavailable
+            if count == 0 { continue }
+        }
+        input.fill()
+    }
+}
+
+/// read_signal_until does the work of read_signal_stdin with an open poller.
+priv fn read_signal_until(
+    mut poller: std.sys.Poller, is_watched: bool, mut input: LineBuffer, deadline: u64, expected: jsep.SdpType,
+) -> jsep.SessionDescription needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { SignalError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        // Use up what has arrived before waiting for more.
+        while input.next() is .Some(line) {
+            match move line {
+                .Text(text) => { if accept_signal(text, expected, false) is .Some(desc) { return desc } }
+                .TooLong => { fail .TooLong }
+                .Interrupted => { fail .Interrupted }
             }
         }
         if input.is_finished() { fail .UnexpectedEnd }
@@ -181,6 +236,7 @@ pub fn signal_failure(e: SignalError, expected: jsep.SdpType) -> blood_cli.ExitE
         .UnexpectedEnd => "standard input ended",
         .TooLong => "a line is over $MAX_LINE_BYTES bytes",
         .InputUnavailable => "standard input cannot be read",
+        .Interrupted => "interrupted",
         _ => "$e",
     }
     blood_cli.ExitError { message: "no valid ${expected.as_str()} received: $reason" }

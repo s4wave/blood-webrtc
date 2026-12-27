@@ -26,7 +26,44 @@ priv layer ReadyPoll: std.sys.Poll {
 /// QuietHost runs real sessions whose standard input and output the test controls.
 priv layer QuietHost = {
     std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemEnv, std.sys.Random.Live,
-    std.sys.Stdio.Capture, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash,
+    std.sys.Stdio.Capture, std.sys.Tty.Live, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash,
+}
+
+/// TtyCounts records raw_mode and restore transitions on FakeTty.
+@derive(Copy, Eq, Show)
+priv struct TtyCounts {
+    /// raw_calls counts raw_mode transitions.
+    priv raw_calls: u64 = 0
+    /// restore_calls counts restore transitions.
+    priv restore_calls: u64 = 0
+    /// is_raw reports whether the fake terminal is currently in raw mode.
+    priv is_raw: bool = false
+}
+
+/// TtyProbe reads the recorded terminal mode transitions from FakeTty.
+priv service TtyProbe {
+    /// counts returns the current raw_mode and restore counters.
+    fn counts() -> TtyCounts
+}
+
+/// FakeTty simulates a terminal and verifies that raw_mode is paired with restore.
+priv layer FakeTty: std.sys.Tty, TtyProbe {
+    let state: std.sync.Shared<std.sync.Mutex<TtyCounts>> = std.sync.Shared.new_mutex(TtyCounts {})
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(state) { mut c =>
+            c.raw_calls += 1
+            c.is_raw = true
+        }
+        std.sys.TtyMode { words: [1, 0, 0, 0, 0, 0, 0, 0, 0] }
+    }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(state) { mut c =>
+            c.restore_calls += 1
+            c.is_raw = false
+        }
+    }
+    fn counts() -> TtyCounts { std.sync.Shared.with_mutex(state) { mut c => c } }
 }
 
 /// SHORT_WAIT_NS is a timeout that a test can wait for.
@@ -44,11 +81,12 @@ priv fn short_save_options() -> SaveOptions {
     SaveOptions { codec: .Vp8, width: 64, height: 48, fps: 30, max_frames: 0, idle_ns: SHORT_WAIT_NS, timeout_ns: SHORT_WAIT_NS }
 }
 
-/// queued_lines returns the lines that read_lines sends for the captured input.
+/// queued_lines returns the lines that read_lines_from sends for the captured input.
 priv fn queued_lines() -> Vec<str> needs { std.sys.Stdio } {
     let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
     defer std.sync.Channel.release(move lines)
-    read_lines(lines)
+    let input = LineBuffer.new()
+    read_lines_from(mut input, lines)
     let found: Vec<str> = []
     while lines.try_recv() is .Ok(line) { found.push(line) }
     found
@@ -102,20 +140,23 @@ test "a line of exactly the limit is accepted" {
 
 test "a piped signal needs no line ending and an oversized one is refused" {
     let offer = jsep.SessionDescription { kind: .Offer, sdp: "v=0\r\ns=-\r\n" }
-    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Stdio.Capture } {
-        // The channel of data-channel and the direct reader both accept the end of the input as the end of the line.
-        std.sys.Stdio.Capture.feed_text(encode_signal(offer))
+    provide { std.sys.Clock.Live, ReadyPoll, std.sys.Stdio.Capture, FakeTty } {
+        // Extra piped chat lines after the signal stay buffered in LineBuffer for read_lines_from.
+        std.sys.Stdio.Capture.feed_text("${encode_signal(offer)}\nhello chat\n")
+        let input = LineBuffer.new()
+        assert read_signal_with_buffer(mut input, SHORT_WAIT_NS, .Offer)?.sdp == offer.sdp
         let lines: std.sync.Channel<str> = std.sync.Channel.new(MAX_QUEUED_LINES)
         defer std.sync.Channel.release(move lines)
-        read_lines(lines)
-        assert read_signal_line(lines, SHORT_WAIT_NS, .Offer)?.sdp == offer.sdp
-    }
-    provide { std.sys.Clock.Live, ReadyPoll, std.sys.Stdio.Capture } {
+        read_lines_from(mut input, lines)
+        assert lines.try_recv() == .Ok("hello chat")
+
+        // The direct reader accepts EOF without a trailing newline and refuses oversized lines.
         std.sys.Stdio.Capture.feed_text(encode_signal(offer))
         assert read_signal_stdin(SHORT_WAIT_NS, .Offer)?.sdp == offer.sdp
         assert (try read_signal_stdin(SHORT_WAIT_NS, .Offer)) is .Err(.UnexpectedEnd)
         std.sys.Stdio.Capture.feed(oversized_line())
         assert (try read_signal_stdin(10_000_000_000, .Offer)) is .Err(.TooLong)
+        assert TtyProbe.counts() == TtyCounts { raw_calls: 0, restore_calls: 0, is_raw: false }
     }
 }
 
@@ -204,5 +245,79 @@ test "a line typed before the data channel opens says so" {
             outcome?
         }
         assert std.sys.Stdio.Capture.stderr_text()? == "data channel is not open yet\n"
+    }
+}
+
+/// large_offer builds a valid SDP offer whose base64 encoding exceeds min_bytes.
+priv fn large_offer(min_bytes: u64) -> jsep.SessionDescription {
+    let sdp_buf = std.bytes.Bytes.with_capacity(min_bytes)
+    sdp_buf.push_str("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+    let i: u64 = 0
+    while sdp_buf.len() < min_bytes {
+        sdp_buf.push_str("a=candidate:${i} 1 udp 2122260223 192.0.2.1 50000 typ host\r\n")
+        i += 1
+    }
+    jsep.SessionDescription { kind: .Offer, sdp: sdp_buf.into_str_lossy() }
+}
+
+test "raw tty reader accepts pasted offers past 2048 bytes and 64 KiB and restores terminal mode" {
+    for target_len in [3072u64, 70_000u64] {
+        let offer = large_offer(target_len)
+        let encoded = encode_signal(offer)
+        assert encoded.len() > target_len
+        provide { std.sys.Clock.Live, ReadyPoll, std.sys.Stdio.Capture, FakeTty } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("${encoded}\r")
+            let got = read_signal_stdin(10_000_000_000, .Offer)?
+            assert got.kind == .Offer && got.sdp == offer.sdp
+            assert TtyProbe.counts() == TtyCounts { raw_calls: 1, restore_calls: 1, is_raw: false }
+        }
+    }
+}
+
+test "raw tty reader handles line endings, backspace, ctrl-c, ctrl-d, and timeout while restoring mode" {
+    // Check raw editing keys and split CRLF directly on RawLineBuffer.
+    let buf = RawLineBuffer.new()
+    buf.raw.push_str("ab\x7fc\x08d\r")
+    assert buf.next() == .Some(.Text { text: "ad" })
+    buf.raw.push_str("\n\x7f\x08ok\r\nnext\x04")
+    assert buf.next() == .Some(.Text { text: "ok" })
+    assert buf.next() == .Some(.Text { text: "next" })
+    assert buf.is_finished() && buf.next() is .None
+
+    // Check Ctrl-C, empty Ctrl-D, and non-empty Ctrl-D through read_signal_stdin with FakeTty.
+    let offer = large_offer(2500)
+    let encoded = encode_signal(offer)
+    provide { std.sys.Clock.Live, ReadyPoll, std.sys.Stdio.Capture, FakeTty } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("partial\x03")
+        assert (try read_signal_stdin(SHORT_WAIT_NS, .Offer)) is .Err(.Interrupted)
+        std.sys.Stdio.Capture.feed_text("\x04")
+        assert (try read_signal_stdin(SHORT_WAIT_NS, .Offer)) is .Err(.UnexpectedEnd)
+        std.sys.Stdio.Capture.feed_text("${encoded}\x04")
+        assert read_signal_stdin(10_000_000_000, .Offer)?.sdp == offer.sdp
+        assert TtyProbe.counts() == TtyCounts { raw_calls: 3, restore_calls: 3, is_raw: false }
+    }
+
+    // Check timeout restores terminal mode.
+    provide { std.sys.Clock.Live, SilentPoll, std.sys.Stdio.Capture, FakeTty } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert (try read_signal_stdin(SHORT_WAIT_NS, .Offer)) is .Err(.TimedOut)
+        assert TtyProbe.counts() == TtyCounts { raw_calls: 1, restore_calls: 1, is_raw: false }
+    }
+}
+
+test "connection state Failed terminates the chat loop with an error while stdin is open" {
+    provide { QuietHost } {
+        let api = make_api(true)?
+        defer blood_webrtc.close(move api)
+        let pc = (try blood_webrtc.new_peer_connection(api, blood_webrtc.Configuration {})).ok() ?? fail blood_cli.ExitError { message: "pc" }
+        defer pc.free()
+        let inbox: std.sync.Channel<ChatEvent> = std.sync.Channel.new(MAX_QUEUED_EVENTS)
+        defer std.sync.Channel.release(move inbox)
+        assert inbox.send(.Peer { event: .ConnectionStateChanged { state: .Failed } }).is_ok()
+        let outcome = try run_chat_loop(pc, inbox)
+        assert outcome.err().map { move e => e.message } == .Some("connection failed")
+        assert std.sys.Stdio.Capture.stderr_text()? == "connection state: ConnectionState.Failed\n"
     }
 }

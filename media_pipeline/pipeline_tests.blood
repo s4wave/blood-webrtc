@@ -287,3 +287,19 @@ test "other sections and rejected ones carry no media" {
     p.settle(START)
     assert p.transceivers().len() == 1 && p.transceivers()[0].current_direction() == .Some(.RecvOnly)
 }
+
+test "write_section emits media ssrc lines before rtx ssrc lines" {
+    // Announce one video stream with a retransmission source.
+    let p = new_peer(1)
+    let camera = p.add_transceiver(.Video, .SendOnly)
+    p.add_layer(camera, video_info(""), StreamNumbers { ssrc: 200, repair_ssrc: .Some(201) })?
+    let media = sdp.Media.new_jsep("video")
+    p.write_section(camera, .Offer, mut media)?
+
+    // Check that FID keeps <media> <rtx> order and media a=ssrc lines precede rtx a=ssrc lines.
+    assert media.attribute(sdp.ATTR_SSRC_GROUP) == .Some("FID 200 201")
+    let sources: Vec<str> = [a.value.clone() for a in media.attributes if a.key == sdp.ATTR_SSRC]
+    assert sources.len() == 8
+    for i in 0..4u64 { assert sources[i].starts_with("200 ") }
+    for i in 4..8u64 { assert sources[i].starts_with("201 ") }
+}

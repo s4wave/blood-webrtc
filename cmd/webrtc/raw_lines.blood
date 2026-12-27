@@ -1,0 +1,110 @@
+/// RawLineBuffer assembles lines from raw terminal reads without canonical-mode length limits.
+namespace webrtc_cli
+
+/// RawLineBuffer assembles lines from raw terminal reads without canonical-mode length limits.
+pub struct RawLineBuffer {
+    /// raw holds unread bytes received from standard input.
+    priv raw: std.bytes.Bytes
+    /// line accumulates the edited bytes of the current line.
+    priv line: std.bytes.Bytes
+    /// is_skipping reports that the rest of an oversized line is still to come.
+    priv is_skipping: bool = false
+    /// is_finished reports that EOF or Ctrl-D ended input.
+    priv is_finished: bool = false
+    /// skip_lf ignores a line feed immediately following a carriage return.
+    priv skip_lf: bool = false
+}
+
+/// new returns an empty raw line buffer.
+pub fn RawLineBuffer.new() -> RawLineBuffer {
+    RawLineBuffer { raw: std.bytes.Bytes.new(), line: std.bytes.Bytes.new() }
+}
+
+/// is_finished reports that EOF or Ctrl-D ended raw input.
+pub fn RawLineBuffer.is_finished(b: RawLineBuffer) -> bool { b.is_finished }
+
+/// fill reads once from standard input, which may block. An error counts as the end.
+pub fn RawLineBuffer.fill(mut b: RawLineBuffer) needs { std.sys.Stdio } {
+    let count: Option<u64> = try std.sys.Stdio.read_in(mut b.raw)
+    if (count ?? 0) == 0 { b.is_finished = true }
+}
+
+/// next returns the next raw terminal line, control event, or none until more input arrives.
+pub fn RawLineBuffer.next(mut b: RawLineBuffer) -> Option<InputLine> {
+    loop {
+        // Scan queued raw bytes for line endings, editing keys, and control bytes.
+        let pos: u64 = 0
+        let len = b.raw.len()
+        while pos < len {
+            let byte = b.raw.byte(pos)
+            pos += 1
+            if b.skip_lf {
+                b.skip_lf = false
+                if byte == 10 { continue }
+            }
+            if byte == 3 {
+                b.raw.consume(pos)
+                b.line.clear()
+                b.is_skipping = false
+                return .Some(.Interrupted)
+            }
+            if byte == 4 {
+                b.raw.consume(pos)
+                b.is_finished = true
+                if b.is_skipping {
+                    b.is_skipping = false
+                    return .None
+                }
+                return take_raw_line(mut b.line)
+            }
+            if byte == 13 || byte == 10 {
+                if byte == 13 { b.skip_lf = true }
+                b.raw.consume(pos)
+                if b.is_skipping {
+                    b.is_skipping = false
+                    pos = 0
+                    len = b.raw.len()
+                    continue
+                }
+                let text = std.text.from_utf8_lossy(b.line.view_of())
+                b.line.clear()
+                return .Some(.Text { text: move text })
+            }
+            if byte == 127 || byte == 8 {
+                if !b.is_skipping { truncate_last_char(mut b.line) }
+                continue
+            }
+            if b.is_skipping { continue }
+            if b.line.len() >= MAX_LINE_BYTES {
+                b.is_skipping = true
+                b.line.clear()
+                b.raw.consume(pos)
+                return .Some(.TooLong)
+            }
+            b.line.push_byte(byte)
+        }
+
+        // Flush any buffered text when EOF ends the final line.
+        b.raw.clear()
+        if !b.is_finished || b.is_skipping { return .None }
+        return take_raw_line(mut b.line)
+    }
+}
+
+/// take_raw_line drains a non-empty raw line buffer as Text, or returns none when empty.
+priv fn take_raw_line(mut line: std.bytes.Bytes) -> Option<InputLine> {
+    if line.is_empty() { return .None }
+    let text = std.text.from_utf8_lossy(line.view_of())
+    line.clear()
+    .Some(.Text { text: move text })
+}
+
+/// truncate_last_char removes the trailing UTF-8 scalar or byte from line when non-empty.
+priv fn truncate_last_char(mut line: std.bytes.Bytes) {
+    // Walk back across UTF-8 continuation bytes so backspace deletes one character.
+    let cur = line.len()
+    if cur == 0 { return }
+    let i = cur - 1
+    while i > 0 && (line.byte(i) & 0xC0) == 0x80 { i -= 1 }
+    line.truncate(i)
+}

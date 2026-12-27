@@ -11,6 +11,8 @@ pub enum InputLine {
     Text { text: str }
     /// TooLong reports a line over MAX_LINE_BYTES, whose content is lost.
     TooLong
+    /// Interrupted reports Ctrl-C while reading from a terminal in raw mode.
+    Interrupted
 }
 
 /// LineBuffer holds the input that has not become a line yet, which is at most MAX_LINE_BYTES and one read.

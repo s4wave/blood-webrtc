@@ -1,0 +1,55 @@
+/// Sender protects the packets that this side sends.
+namespace srtp
+
+/// MAX_RTP_INDEX is the largest packet index that one key may protect.
+priv const MAX_RTP_INDEX: u64 = 0xffff_ffff_ffff
+
+/// MAX_RTCP_INDEX is the largest index of an RTCP compound that one key may protect.
+priv const MAX_RTCP_INDEX: u32 = 0x7fff_ffff
+
+/// Sender owns the keys of the sending direction and the packet counts of its streams.
+pub struct Sender {
+    /// rtp protects RTP packets.
+    priv rtp: SessionKeys
+    /// rtcp protects RTCP compounds.
+    priv rtcp: SessionKeys
+    /// highest holds the largest RTP packet index of each stream.
+    priv highest: std.BTreeMap<u32, u64>
+    /// next_rtcp holds the next RTCP index of each stream.
+    priv next_rtcp: std.BTreeMap<u32, u32>
+}
+
+/// new derives the session keys of a direction from its master key and salt.
+pub fn Sender.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) -> Sender needs { blood_crypto.Native } fails { Error } {
+    Sender {
+        rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
+        highest: std.BTreeMap.new(), next_rtcp: std.BTreeMap.new(),
+    }
+}
+
+/// protect_rtp returns the protected form of an RTP packet.
+///
+/// Two different packets must never share a stream and a sequence number between wraps, because they would share a
+/// nonce. Sending the same packet again is safe.
+pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Count the wraps of the sequence number.
+    let header = read_header(packet)?
+    let known = s.highest.get_cloned(header.ssrc)
+    let index = if known is .Some(highest) { estimate_index(highest, header.sequence) } else { header.sequence.to_u64() }
+    if index > MAX_RTP_INDEX { fail .KeyExhausted }
+
+    // Encrypt and remember the newest packet.
+    let sealed = seal_rtp(s.rtp, move packet, header, index)?
+    if index >= (known ?? 0) { s.highest.insert(header.ssrc, index) }
+    sealed
+}
+
+/// protect_rtcp returns the protected form of an RTCP compound.
+pub fn Sender.protect_rtcp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Every compound takes the next index, also when it fails, so that no nonce repeats.
+    let ssrc = read_rtcp_ssrc(packet)?
+    let index = s.next_rtcp.get_cloned(ssrc) ?? 0
+    if index > MAX_RTCP_INDEX { fail .KeyExhausted }
+    s.next_rtcp.insert(ssrc, index + 1)
+    seal_rtcp(s.rtcp, move packet, ssrc, index)?
+}

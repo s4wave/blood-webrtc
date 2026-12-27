@@ -1,0 +1,39 @@
+namespace srtp
+
+/// allocations returns how often sealing and opening a number of RTP and RTCP packets with the payload size allocates.
+priv fn allocations(profile: blood_crypto.SrtpProfile, count: u16, size: u64) -> u64 needs { blood_crypto.Native } fails { Error } {
+    // Warm up, so that the first packet of the stream does not count.
+    let s = sender(profile)?
+    let r = receiver(profile)?
+    let packets: Vec<Vec<u8>> = Vec.from_fn(count.to_u64() + 1) { i => sized_packet(i.to_u16(), size) }
+    let start: u64 = 0
+    for packet in move packets {
+        let opened = r.open_rtp(s.protect_rtp(move packet)?)?
+        assert opened.len() == 12 + size
+        let report = r.open_rtcp(s.protect_rtcp(rtcp_packet())?)?
+        assert report.len() == 20
+        if start == 0 { start = std.perf.heap_allocs() }
+    }
+    std.perf.heap_allocs() - start
+}
+
+/// sized_packet returns a packet without extensions.
+priv fn sized_packet(sequence: u16, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0x60]
+    out.push_u16_be(sequence)
+    out.push_bytes([0u8, 0, 0, 9, 0xca, 0xfe, 0xba, 0xbe])
+    out.push_bytes(Vec.filled(size, 7u8))
+    out
+}
+
+test "allocations grow with the packets and not with their size" {
+    provide { blood_crypto.Native } {
+        for profile in all_profiles() {
+            let few = allocations(profile, 100, 100)?
+            let many = allocations(profile, 1000, 100)?
+            let large = allocations(profile, 100, 1200)?
+            let _ = dbg("$profile allocations few=$few many=$many large=$large")
+            assert many <= few * 10 + 10 && large <= few + 100
+        }
+    }
+}

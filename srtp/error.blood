@@ -1,0 +1,26 @@
+/// Error reports why a packet was not protected or not accepted.
+namespace srtp
+
+/// Error is a failure to protect or open a packet.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// UnexpectedEnd reports a packet that is shorter than its header and authentication code.
+    UnexpectedEnd
+    /// InvalidVersion reports a packet of another version than 2.
+    InvalidVersion { version: u8 }
+    /// InvalidKey reports a master key or salt whose size does not fit the profile.
+    InvalidKey
+    /// Replayed reports a packet that arrived before, or one too old to tell.
+    Replayed
+    /// Refused reports a packet that the key did not authenticate.
+    Refused
+    /// KeyExhausted reports that a stream has used every packet index of its key.
+    KeyExhausted
+    /// CryptoUnavailable reports that no native library could do the work.
+    CryptoUnavailable
+}
+
+/// from_crypto returns the error for a failure of the native library.
+priv fn from_crypto(e: blood_crypto.CryptoError) -> Error {
+    if e == .Refused { .Refused } else { .CryptoUnavailable }
+}

@@ -1,0 +1,290 @@
+namespace srtp
+
+/// unhex decodes a test vector.
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+/// all_profiles lists the profiles.
+priv fn all_profiles() -> Vec<blood_crypto.SrtpProfile> { [.Aes128CmHmacSha1_80, .Aes128CmHmacSha1_32, .AeadAes128Gcm, .AeadAes256Gcm] }
+
+/// master returns the master key and salt that the Go program in interop/secure/pion uses.
+priv fn master(profile: blood_crypto.SrtpProfile) -> (Vec<u8>, Vec<u8>) {
+    (Vec.from_fn(profile.key_length()) { i => (i + 1).to_u8() }, Vec.from_fn(profile.salt_length()) { i => (i + 128).to_u8() })
+}
+
+/// sender returns a sender with the test keys.
+priv fn sender(profile: blood_crypto.SrtpProfile) -> Sender needs { blood_crypto.Native } fails { Error } {
+    let (key, salt) = master(profile)
+    Sender.new(profile, key, salt)?
+}
+
+/// receiver returns the receiver for sender.
+priv fn receiver(profile: blood_crypto.SrtpProfile) -> Receiver needs { blood_crypto.Native } fails { Error } {
+    let (key, salt) = master(profile)
+    Receiver.new(profile, key, salt)?
+}
+
+/// rtp_packet returns a packet with a contributing source, an extension and a payload.
+priv fn rtp_packet(sequence: u16) -> Vec<u8> {
+    let packet: Vec<u8> = [0x91, 0xe0]
+    packet.push_u16_be(sequence)
+    packet.push_bytes([0u8, 0, 0, 9, 0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 7, 0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0])
+    packet.push_str("payload")
+    packet
+}
+
+/// rtcp_packet returns an empty receiver report and a picture loss indication.
+priv fn rtcp_packet() -> Vec<u8> {
+    [0x80, 201, 0, 1, 0xca, 0xfe, 0xba, 0xbe, 0x81, 206, 0, 2, 0xca, 0xfe, 0xba, 0xbe, 1, 2, 3, 4]
+}
+
+test "session keys match RFC 3711 appendix B.3" {
+    provide { blood_crypto.Native } {
+        let key = unhex("e1f97a0d3e018be0d64fa32c06de4139")?
+        let salt = unhex("0ec675ad498afeebb6960b3aabe6")?
+        let keys = derive_keys(.Aes128CmHmacSha1_80, key, salt, LABEL_RTP)?
+        assert keys.cipher_key == unhex("c61e7a93744f39ee10734afe3ff7a087")?
+        assert keys.salt == unhex("30cbbc08863d8c85d49db34a9ae1")?
+        assert keys.auth_key == unhex("cebe321f6ff7716b6fd4ab49af256a156d38baa4")?
+    }
+}
+
+test "session keys match RFC 6188 section 7.2" {
+    provide { blood_crypto.Native } {
+        let key = unhex("f0f04914b513f2763a1b1fa130f10e2998f6f6e43e4309d1e622a0e332b9f1b6")?
+        let salt = unhex("3b04803de51ee7c96423ab5b78d2")?
+        assert derive(key, salt, 0, 32)? == unhex("5ba1064e30ec51613cad926c5a28ef731ec7fb397f70a960653caf06554cd8c4")?
+        assert derive(key, salt, 2, 14)? == unhex("fa31791685ca444a9e07c6c64e93")?
+        assert derive(key, salt, 1, 20)? == unhex("fd9c32d39ed5fbb5a9dc96b30818454d1313dc05")?
+    }
+}
+
+test "counter mode matches the key stream of RFC 3711 appendix B.2" {
+    provide { blood_crypto.Native } {
+        let keys = SessionKeys {
+            profile: .Aes128CmHmacSha1_80, cipher_key: unhex("2b7e151628aed2a6abf7158809cf4f3c")?, auth_key: [], salt: unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfd")?,
+        }
+        let data: Vec<u8> = Vec.filled(48, 0u8)
+        apply_stream(keys, 0, 0, mut data[..])?
+        assert data == unhex("e03ead0935c95e80e166b16dd92b4eb4d23513162b02d0f72a43a2fe4a5f97ab41e95b3bb0a2e8dd477901e4fca894c0")?
+    }
+}
+
+/// AeadVector is one profile of RFC 7714 sections 16 and 17.
+priv struct AeadVector {
+    /// profile names the cipher.
+    priv profile: blood_crypto.SrtpProfile
+    /// rtp is the encrypted RTP packet behind its header.
+    priv rtp: str
+    /// rtcp is the encrypted RTCP compound behind its header.
+    priv rtcp: str
+    /// readable is the code and the index of the compound without encryption.
+    priv readable: str
+}
+
+/// aead_vectors returns the vectors of both key sizes.
+priv fn aead_vectors() -> Vec<AeadVector> {
+    [
+        AeadVector {
+            profile: .AeadAes128Gcm,
+            rtp: "f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce",
+            rtcp: "63e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32dc676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4",
+            readable: "841dd9683dd78ec92ae58790125f62b3000005d4",
+        },
+        AeadVector {
+            profile: .AeadAes256Gcm,
+            rtp: "32b1de78a822fe12ef9f78fa332e33aab18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13",
+            rtcp: "d50ae4d1f5ce5d304ba297e47d470c282c3ece5dbffe0a50a2eaa5c1110555be8415f658c61de0476f1b6fad1d1eb30c4446839f57ff6f6cb26ac3be800005d4",
+            readable: "91db4afbfeee5a978fab4393ed2615fe000005d4",
+        },
+    ]
+}
+
+test "AEAD profiles match RFC 7714 sections 16 and 17" {
+    provide { blood_crypto.Native } {
+        for v in aead_vectors() {
+            let keys = SessionKeys {
+                profile: v.profile, cipher_key: Vec.from_fn(v.profile.key_length()) { i => i.to_u8() }, auth_key: [], salt: unhex("517569642070726f2071756f")?,
+            }
+            let header_text = "8040f17b8041f8d35501a0b2"
+            let plain = unhex("${header_text}47616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573")?
+            let header = read_header(plain)?
+            let sealed = seal_rtp(keys, plain.clone(), header, header.sequence.to_u64())?
+            assert sealed == unhex("$header_text${v.rtp}")?
+            assert open_rtp(keys, move sealed, header, header.sequence.to_u64())? == plain
+
+            // The index of the compound is 0x5d4.
+            let head_text = "81c8000d4d617273"
+            let compound = unhex("${head_text}4e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+            let ssrc = read_rtcp_ssrc(compound)?
+            let closed = seal_rtcp(keys, compound.clone(), ssrc, 0x5d4)?
+            assert closed == unhex("$head_text${v.rtcp}")?
+            let at = rtcp_index_offset(v.profile, closed)?
+            assert open_rtcp(keys, move closed, ssrc, at, 0x8000_05d4)? == compound
+
+            // A sender may leave the compound readable and still authenticate it.
+            let readable = compound.clone()
+            readable.push_bytes(unhex(v.readable)?)
+            let start = rtcp_index_offset(v.profile, readable)?
+            assert open_rtcp(keys, move readable, ssrc, start, 0x5d4)? == compound
+        }
+    }
+}
+
+test "packets equal those of Pion across a wrap" {
+    // The program in interop/secure/pion printed these: two RTP packets, then two RTCP compounds.
+    let vectors: Vec<(blood_crypto.SrtpProfile, Vec<str>)> = [
+        (.Aes128CmHmacSha1_80, [
+            "91e0ffff00000009cafebabe00000007bede000110aa00000ab49c01d739e0ce243092ae952e255882",
+            "91e0000000000009cafebabe00000007bede000110aa00009fe65d13cb1305debee3105e04731fc19e",
+            "80c90001cafebabe77af6638edc6f4176b6ec20780000001e0888d043e908d0127a0",
+            "80c90001cafebabe999683d5435a557b91653c44800000024c94fbeebc98d1ff5431",
+        ]),
+        (.Aes128CmHmacSha1_32, [
+            "91e0ffff00000009cafebabe00000007bede000110aa00000ab49c01d739e0ce243092",
+            "91e0000000000009cafebabe00000007bede000110aa00009fe65d13cb1305debee310",
+            "80c90001cafebabe77af6638edc6f4176b6ec20780000001e0888d043e908d0127a0",
+            "80c90001cafebabe999683d5435a557b91653c44800000024c94fbeebc98d1ff5431",
+        ]),
+        (.AeadAes128Gcm, [
+            "91e0ffff00000009cafebabe00000007bede000110aa00003265692cf70d5a3d2c6e51641cdb490e81de2244b7d899",
+            "91e0000000000009cafebabe00000007bede000110aa00009144a5e8368c78633f1b45b428c92f9a4c83d36dc5371c",
+            "80c90001cafebabeec3c809315dda22e6c6b8f531e4c3cfd1ea11460a1f1a1361bfb20d880000001",
+            "80c90001cafebabe8a9c8091c7c30e9bf943b92266cf92383b4a5542383df206295a940e80000002",
+        ]),
+        (.AeadAes256Gcm, [
+            "91e0ffff00000009cafebabe00000007bede000110aa0000fbdd8e734bb01b87bf57012660f86fad327a0822c16925",
+            "91e0000000000009cafebabe00000007bede000110aa000015accb47baf20d0f45b84108ab71caff7e830d5b58a1d7",
+            "80c90001cafebabeb290172d8aacdbcc36ab437680152cfd9623e9632bd810d155d6218d80000001",
+            "80c90001cafebabe5a0cdc53bf2a1c19d8ee2526b783ad842dabb024dcc486668ca7abcb80000002",
+        ]),
+    ]
+    provide { blood_crypto.Native } {
+        for v in vectors {
+            let s = sender(v.0)?
+            let r = receiver(v.0)?
+            for i in 0..2u64 {
+                let packet = rtp_packet(if i == 0 { 65535 } else { 0 })
+                assert s.protect_rtp(packet.clone())? == unhex(v.1[i])?
+                assert r.open_rtp(unhex(v.1[i])?)? == packet
+            }
+
+            // Pion counts compounds from 1.
+            s.next_rtcp.insert(0xcafebabe, 1)
+            for i in 2..4u64 {
+                assert s.protect_rtcp(rtcp_packet())? == unhex(v.1[i])?
+                assert r.open_rtcp(unhex(v.1[i])?)? == rtcp_packet()
+            }
+        }
+    }
+}
+
+test "a changed, cut or replayed packet is refused and changes nothing" {
+    provide { blood_crypto.Native } {
+        for profile in all_profiles() {
+            let s = sender(profile)?
+            let r = receiver(profile)?
+            let sealed = s.protect_rtp(rtp_packet(7))?
+            let compound = s.protect_rtcp(rtcp_packet())?
+            for i in 0..sealed.len() {
+                let bad = sealed.clone()
+                bad[i] = bad[i] ^ 1
+                assert (try r.open_rtp(move bad)).is_err()
+                assert (try r.open_rtp(sealed[..i].to_vec())).is_err()
+            }
+            for i in 0..compound.len() {
+                let bad = compound.clone()
+                bad[i] = bad[i] ^ 1
+                assert (try r.open_rtcp(move bad)).is_err()
+                assert (try r.open_rtcp(compound[..i].to_vec())).is_err()
+            }
+            assert r.rtp_windows.is_empty() && r.rtcp_windows.is_empty()
+
+            // The real ones still open, once.
+            assert r.open_rtp(sealed.clone())? == rtp_packet(7)
+            assert (try r.open_rtp(sealed.clone())).err() == .Some(.Replayed)
+            assert r.open_rtcp(compound.clone())? == rtcp_packet()
+            assert (try r.open_rtcp(compound.clone())).err() == .Some(.Replayed)
+        }
+    }
+}
+
+test "keys of the wrong size and other protocols are refused" {
+    provide { blood_crypto.Native } {
+        assert (try Sender.new(.AeadAes256Gcm, Vec.filled(16, 1u8), Vec.filled(12, 1u8))).err() == .Some(.InvalidKey)
+        assert (try Receiver.new(.AeadAes128Gcm, Vec.filled(16, 1u8), Vec.filled(14, 1u8))).err() == .Some(.InvalidKey)
+        let s = sender(.AeadAes128Gcm)?
+        assert (try s.protect_rtp([0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).err() == .Some(.InvalidVersion { version: 1 })
+        assert (try s.protect_rtcp([0x80, 200, 0, 0])).err() == .Some(.UnexpectedEnd)
+        assert (try s.protect_rtp([0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).err() == .Some(.UnexpectedEnd)
+    }
+}
+
+test "a stream survives loss, reordering and many wraps" {
+    provide { blood_crypto.Native } {
+        let s = sender(.AeadAes128Gcm)?
+        let r = receiver(.AeadAes128Gcm)?
+        let held: Vec<Vec<u8>> = []
+        for i in 0..40u64 {
+            // Steps of 9973 lose packets and wrap the sequence number six times. Every third packet waits for the next one.
+            let sequence = ((i * 9973 + 60000) % 65536).to_u16()
+            let sealed = s.protect_rtp(rtp_packet(sequence))?
+            if i % 3 == 2 {
+                held.push(move sealed)
+                continue
+            }
+            assert r.open_rtp(move sealed)? == rtp_packet(sequence)
+            if i % 3 == 0 { for late in move std.mem.take(mut held) { assert (try r.open_rtp(late)).err() == .Some(.Replayed) } }
+        }
+        let .Some(window) = r.rtp_windows.get_cloned(0xcafebabe) else { assert false; return }
+        assert window.highest == 60000 + 39 * 9973
+        assert s.highest.get_cloned(0xcafebabe) == .Some(60000 + 39 * 9973)
+    }
+}
+
+test "packets around a wrap may arrive out of order" {
+    provide { blood_crypto.Native } {
+        let s = sender(.Aes128CmHmacSha1_80)?
+        let r = receiver(.Aes128CmHmacSha1_80)?
+        let sealed: Vec<Vec<u8>> = []
+        for sequence in [65534u16, 65535, 0, 1] { sealed.push(s.protect_rtp(rtp_packet(sequence))?) }
+        for i in [0u64, 2, 1, 3] { assert r.open_rtp(sealed[i].clone())?.len() == 31 }
+        assert (try r.open_rtp(sealed[1].clone())).err() == .Some(.Replayed)
+
+        // A sender may repeat an old packet, which then has the same bytes.
+        assert s.protect_rtp(rtp_packet(65535))? == sealed[1]
+    }
+}
+
+test "the index follows the nearest rollover" {
+    let cases: Vec<(u64, u16, u64)> = [
+        (5, 6, 6), (65535, 0, 65536), (65536, 65535, 65535), (65536 + 40000, 100, 131072 + 100), (5, 65534, 65534), (0, 40000, 40000),
+        (131072 + 10, 65000, 65536 + 65000), (32768, 0, 0), (32769, 0, 65536),
+    ]
+    for case in cases { assert estimate_index(case.0, case.1) == case.2 }
+}
+
+test "the replay window accepts each recent index once" {
+    let w = new_window(5000)
+    assert !is_new(w, 5000) && is_new(w, 4999) && is_new(w, 5000 - REPLAY_WINDOW + 1) && !is_new(w, 5000 - REPLAY_WINDOW)
+    record(mut w, 4999)
+    assert !is_new(w, 4999)
+
+    // A step of any size keeps the seen indexes in the window and forgets the others.
+    for step in [1u64, 63, 64, 65, 1000, 1023, 1024, 1025, 70000] {
+        let from = w.highest
+        record(mut w, from + step)
+        assert !is_new(w, from + step) && !is_new(w, from)
+        for i in 1..step { if i < REPLAY_WINDOW { assert is_new(w, from + step - i) } }
+    }
+}
+
+test "an exhausted key is refused" {
+    provide { blood_crypto.Native } {
+        let s = sender(.Aes128CmHmacSha1_80)?
+        s.highest.insert(0xcafebabe, MAX_RTP_INDEX)
+        s.next_rtcp.insert(0xcafebabe, MAX_RTCP_INDEX)
+        assert (try s.protect_rtp(rtp_packet(0))).err() == .Some(.KeyExhausted)
+        assert s.protect_rtcp(rtcp_packet())?.len() == 34
+        assert (try s.protect_rtcp(rtcp_packet())).err() == .Some(.KeyExhausted)
+    }
+}

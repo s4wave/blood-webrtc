@@ -1,0 +1,62 @@
+/// Receiver checks and opens the packets that the peer sends.
+namespace srtp
+
+/// Receiver owns the keys of the receiving direction and the replay windows of its streams.
+///
+/// A packet changes the state only after the key authenticated it.
+pub struct Receiver {
+    /// rtp opens RTP packets.
+    priv rtp: SessionKeys
+    /// rtcp opens RTCP compounds.
+    priv rtcp: SessionKeys
+    /// rtp_windows holds the window of each RTP stream.
+    priv rtp_windows: std.BTreeMap<u32, ReplayWindow>
+    /// rtcp_windows holds the window of each RTCP sender.
+    priv rtcp_windows: std.BTreeMap<u32, ReplayWindow>
+}
+
+/// new derives the session keys of a direction from its master key and salt.
+pub fn Receiver.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) -> Receiver needs { blood_crypto.Native } fails { Error } {
+    Receiver {
+        rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
+        rtp_windows: std.BTreeMap.new(), rtcp_windows: std.BTreeMap.new(),
+    }
+}
+
+/// open_rtp returns the RTP packet behind its protected form.
+pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Find the index and refuse a replay before any cryptography.
+    let header = read_header(packet)?
+    let known = r.rtp_windows.get_cloned(header.ssrc)
+    let index = if known is .Some(window) { estimate_index(window.highest, header.sequence) } else { header.sequence.to_u64() }
+    if index > MAX_RTP_INDEX { fail .KeyExhausted }
+    if known is .Some(window) && !is_new(window, index) { fail .Replayed }
+
+    // Remember only an authentic packet.
+    let plain = open_rtp(r.rtp, move packet, header, index)?
+    r.rtp_windows.insert(header.ssrc, recorded(known, index))
+    plain
+}
+
+/// open_rtcp returns the RTCP compound behind its protected form.
+pub fn Receiver.open_rtcp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // The packet states its index.
+    let ssrc = read_rtcp_ssrc(packet)?
+    let at = rtcp_index_offset(r.rtcp.profile, packet)?
+    let word = std.bytes.load_u32_be(packet, at)
+    let index = (word & ~RTCP_ENCRYPTED).to_u64()
+    let known = r.rtcp_windows.get_cloned(ssrc)
+    if known is .Some(window) && !is_new(window, index) { fail .Replayed }
+
+    // Remember only an authentic compound.
+    let plain = open_rtcp(r.rtcp, move packet, ssrc, at, word)?
+    r.rtcp_windows.insert(ssrc, recorded(known, index))
+    plain
+}
+
+/// recorded returns the window of a stream after one more authentic packet.
+priv fn recorded(known: Option<ReplayWindow>, index: u64) -> ReplayWindow {
+    let .Some(window) = known else { return new_window(index) }
+    record(mut window, index)
+    window
+}

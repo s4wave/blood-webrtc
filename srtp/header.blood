@@ -1,0 +1,39 @@
+/// RtpHeader holds what the ciphers need to know about an RTP packet.
+namespace srtp
+
+/// VERSION is the version of RTP and RTCP packets.
+priv const VERSION: u8 = 2
+
+/// RtpHeader names a packet and its readable part.
+@derive(Copy)
+priv struct RtpHeader {
+    /// size is the number of bytes before the payload.
+    priv size: u64
+    /// sequence is the sequence number.
+    priv sequence: u16
+    /// ssrc identifies the stream.
+    priv ssrc: u32
+}
+
+/// read_header finds the payload of an RTP packet without decoding its extensions.
+priv fn read_header(packet: [u8]) -> RtpHeader fails { Error } {
+    // Count the contributing sources.
+    if packet.len() < 12 { fail .UnexpectedEnd }
+    if packet[0] >> 6 != VERSION { fail .InvalidVersion { version: packet[0] >> 6 } }
+    let size = 12 + (packet[0] & 15).to_u64() * 4
+
+    // Count the extension block, whose length is in 4-byte words.
+    if packet[0] & 16 != 0 {
+        if packet.len() < size + 4 { fail .UnexpectedEnd }
+        size += 4 + std.bytes.load_u16_be(packet, size + 2).to_u64() * 4
+    }
+    if packet.len() < size { fail .UnexpectedEnd }
+    RtpHeader { size, sequence: std.bytes.load_u16_be(packet, 2), ssrc: std.bytes.load_u32_be(packet, 8) }
+}
+
+/// read_rtcp_ssrc returns the sender of an RTCP compound.
+priv fn read_rtcp_ssrc(packet: [u8]) -> u32 fails { Error } {
+    if packet.len() < RTCP_HEADER_SIZE { fail .UnexpectedEnd }
+    if packet[0] >> 6 != VERSION { fail .InvalidVersion { version: packet[0] >> 6 } }
+    std.bytes.load_u32_be(packet, 4)
+}

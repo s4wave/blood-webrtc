@@ -1,0 +1,165 @@
+/// These functions turn one packet into its protected form and back, given its index.
+namespace srtp
+
+/// RTCP_HEADER_SIZE is the part of an RTCP compound that stays readable.
+priv const RTCP_HEADER_SIZE: u64 = 8
+
+/// RTCP_INDEX_SIZE is the size of the index that follows a protected RTCP compound.
+priv const RTCP_INDEX_SIZE: u64 = 4
+
+/// RTCP_ENCRYPTED is the flag above the 31-bit RTCP index.
+priv const RTCP_ENCRYPTED: u32 = 0x8000_0000
+
+/// RTCP_TAG_SIZE is the size of the HMAC code of RTCP, which RFC 5764 section 4.1.2 keeps at 80 bits.
+priv const RTCP_TAG_SIZE: u64 = 10
+
+/// rtp_tag_size returns the size of the code behind an RTP packet.
+priv fn rtp_tag_size(profile: blood_crypto.SrtpProfile) -> u64 {
+    match profile {
+        .Aes128CmHmacSha1_80 => 10
+        .Aes128CmHmacSha1_32 => 4
+        .AeadAes128Gcm | .AeadAes256Gcm => blood_crypto.AEAD_TAG_LENGTH
+    }
+}
+
+/// seal_rtp encrypts what follows the header and appends the code, in place for the counter mode profiles.
+priv fn seal_rtp(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // The AEAD profiles authenticate the header as associated data.
+    let size = packet.len()
+    if is_aead(keys.profile) {
+        let sealed = seal(keys, header.ssrc, index, packet[..header.size], packet[header.size..size])?
+        packet.truncate(header.size)
+        packet.push_bytes(sealed)
+        return packet
+    }
+
+    // The code covers the rollover count, which the packet itself does not carry.
+    apply_stream(keys, header.ssrc, index, mut packet[header.size..size])?
+    packet.push_u32_be((index >> 16).to_u32())
+    let code = authenticate(keys, packet)?
+    packet.truncate(size)
+    packet.push_bytes(code[..rtp_tag_size(keys.profile)])
+    packet
+}
+
+/// open_rtp checks the code and only then decrypts.
+priv fn open_rtp(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // The AEAD profiles check the code themselves.
+    let tag_size = rtp_tag_size(keys.profile)
+    if packet.len() < header.size + tag_size { fail .UnexpectedEnd }
+    if is_aead(keys.profile) {
+        let plain = open(keys, header.ssrc, index, packet[..header.size], packet[header.size..])?
+        packet.truncate(header.size)
+        packet.push_bytes(plain)
+        return packet
+    }
+
+    // Put the rollover count where the code was, as the sender did.
+    let size = packet.len() - tag_size
+    let tag = packet[size..].to_vec()
+    packet.truncate(size)
+    packet.push_u32_be((index >> 16).to_u32())
+    if !blood_crypto.constant_time_eq(tag, authenticate(keys, packet)?[..tag_size]) { fail .Refused }
+    packet.truncate(size)
+    apply_stream(keys, header.ssrc, index, mut packet[header.size..size])?
+    packet
+}
+
+/// seal_rtcp encrypts a compound behind its first header and appends the index and the code.
+priv fn seal_rtcp(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, index: u32) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // The AEAD profiles authenticate the header and the index, and put the index last.
+    let size = packet.len()
+    let word = index | RTCP_ENCRYPTED
+    if is_aead(keys.profile) {
+        let sealed = seal(keys, ssrc, index.to_u64(), rtcp_associated(packet[..RTCP_HEADER_SIZE], word), packet[RTCP_HEADER_SIZE..size])?
+        packet.truncate(RTCP_HEADER_SIZE)
+        packet.push_bytes(sealed)
+        packet.push_u32_be(word)
+        return packet
+    }
+
+    // The other profiles put the code last, which covers the index.
+    apply_stream(keys, ssrc, index.to_u64(), mut packet[RTCP_HEADER_SIZE..size])?
+    packet.push_u32_be(word)
+    let code = authenticate(keys, packet)?
+    packet.push_bytes(code[..RTCP_TAG_SIZE])
+    packet
+}
+
+/// rtcp_index_offset returns where the index of a protected compound starts.
+priv fn rtcp_index_offset(profile: blood_crypto.SrtpProfile, packet: [u8]) -> u64 fails { Error } {
+    // The code comes before the index in the AEAD profiles and after it in the others.
+    let tail = if is_aead(profile) { RTCP_INDEX_SIZE } else { RTCP_INDEX_SIZE + RTCP_TAG_SIZE }
+    let code = if is_aead(profile) { blood_crypto.AEAD_TAG_LENGTH } else { 0 }
+    if packet.len() < RTCP_HEADER_SIZE + code + tail { fail .UnexpectedEnd }
+    packet.len() - tail
+}
+
+/// open_rtcp checks the code of a compound and only then decrypts it, unless the sender left it readable.
+priv fn open_rtcp(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, at: u64, word: u32) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // The AEAD profiles need the whole word.
+    let index = (word & ~RTCP_ENCRYPTED).to_u64()
+    let encrypted = word & RTCP_ENCRYPTED != 0
+    if is_aead(keys.profile) { return open_rtcp_aead(keys, move packet, ssrc, at, word)? }
+
+    // The code covers everything before it.
+    let end = at + RTCP_INDEX_SIZE
+    if !blood_crypto.constant_time_eq(packet[end..], authenticate(keys, packet[..end])?[..RTCP_TAG_SIZE]) { fail .Refused }
+    packet.truncate(at)
+    if encrypted { apply_stream(keys, ssrc, index, mut packet[RTCP_HEADER_SIZE..at])? }
+    packet
+}
+
+/// open_rtcp_aead opens a compound of an AEAD profile, where a readable one is associated data as a whole.
+priv fn open_rtcp_aead(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, at: u64, word: u32) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // A readable compound has only the code to open.
+    let encrypted = word & RTCP_ENCRYPTED != 0
+    let start = if encrypted { RTCP_HEADER_SIZE } else { at - blood_crypto.AEAD_TAG_LENGTH }
+    let plain = open(keys, ssrc, (word & ~RTCP_ENCRYPTED).to_u64(), rtcp_associated(packet[..start], word), packet[start..at])?
+    packet.truncate(start)
+    packet.push_bytes(plain)
+    packet
+}
+
+/// rtcp_associated returns the authenticated part of a compound with its index word.
+priv fn rtcp_associated(head: [u8], word: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(head.len() + RTCP_INDEX_SIZE)
+    out.push_bytes(head)
+    out.push_u32_be(word)
+    out
+}
+
+/// apply_stream encrypts or decrypts data in place in counter mode.
+priv fn apply_stream(keys: SessionKeys, ssrc: u32, index: u64, mut data: [u8]) needs { blood_crypto.Native } fails { Error } {
+    let counter = nonce(keys.salt, 2, ssrc, index, blood_crypto.AES_BLOCK_LENGTH)
+    blood_crypto.aes128_ctr(keys.cipher_key, counter, mut data) catch { e => fail from_crypto(e) }
+}
+
+/// authenticate returns the full HMAC-SHA1 code of the data.
+priv fn authenticate(keys: SessionKeys, data: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    blood_crypto.hmac_sha1(keys.auth_key, data) catch { e => fail from_crypto(e) }
+}
+
+/// seal encrypts with an AEAD profile.
+priv fn seal(keys: SessionKeys, ssrc: u32, index: u64, associated: [u8], plain: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    let iv = nonce(keys.salt, 0, ssrc, index, blood_crypto.AEAD_NONCE_LENGTH)
+    aead(keys.profile).seal(keys.cipher_key, iv, associated, plain) catch { e => fail from_crypto(e) }
+}
+
+/// open decrypts with an AEAD profile.
+priv fn open(keys: SessionKeys, ssrc: u32, index: u64, associated: [u8], sealed: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    let iv = nonce(keys.salt, 0, ssrc, index, blood_crypto.AEAD_NONCE_LENGTH)
+    aead(keys.profile).open(keys.cipher_key, iv, associated, sealed) catch { e => fail from_crypto(e) }
+}
+
+/// nonce mixes the stream and the 48-bit packet index into the salt.
+///
+/// RFC 3711 section 4.1.1 and RFC 7714 section 8.1 use the same layout, which starts 2 bytes later in counter mode.
+priv fn nonce(salt: [u8], shift: u64, ssrc: u32, index: u64, size: u64) -> Vec<u8> {
+    // The stream takes 4 bytes and the index the 6 behind them.
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    for i in 0..salt.len() { out[i] = salt[i] }
+    for i in 0..4u64 { out[shift + 2 + i] = out[shift + 2 + i] ^ ((ssrc >> (24 - 8 * i.to_u32())) & 255).to_u8() }
+    for i in 0..6u64 { out[shift + 6 + i] = out[shift + 6 + i] ^ ((index >> (40 - 8 * i)) & 255).to_u8() }
+    out
+}

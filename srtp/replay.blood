@@ -1,0 +1,59 @@
+/// ReplayWindow remembers which of the latest packets of a stream arrived.
+namespace srtp
+
+/// REPLAY_WINDOW is the number of packets behind the newest one that may still arrive.
+/// It leaves room for retransmitted video, which RFC 3711 section 3.3.2 allows from a minimum of 64.
+pub const REPLAY_WINDOW: u64 = 1024
+
+/// ReplayWindow holds one bit for each packet index up to the highest one that was authentic.
+priv struct ReplayWindow {
+    /// highest is the largest index so far.
+    priv highest: u64
+    /// seen holds the bit of an index at the index modulo the window.
+    priv seen: [u64; 16]
+}
+
+/// new_window returns a window whose only packet has the index.
+priv fn new_window(index: u64) -> ReplayWindow {
+    let window = ReplayWindow { highest: index, seen: [0u64; 16] }
+    mark(mut window, index, true)
+    window
+}
+
+/// is_new reports whether the packet has not arrived and is recent enough to tell.
+priv fn is_new(w: ReplayWindow, index: u64) -> bool {
+    if index > w.highest { return true }
+    if w.highest - index >= REPLAY_WINDOW { return false }
+    (w.seen[index % REPLAY_WINDOW / 64] >> (index % 64)) & 1 == 0
+}
+
+/// record stores an authentic packet, for which is_new held.
+priv fn record(mut w: ReplayWindow, index: u64) {
+    // Forget the indexes that the window leaves behind.
+    if index > w.highest {
+        let steps = std.num.min(index - w.highest, REPLAY_WINDOW)
+        for i in 0..steps { mark(mut w, index - i, false) }
+        w.highest = index
+    }
+    mark(mut w, index, true)
+}
+
+/// mark sets or clears the bit of an index.
+priv fn mark(mut w: ReplayWindow, index: u64, seen: bool) {
+    let word = index % REPLAY_WINDOW / 64
+    let bit = 1u64 << (index % 64)
+    if seen { w.seen[word] = w.seen[word] | bit } else { w.seen[word] = w.seen[word] & ~bit }
+}
+
+/// estimate_index returns the 48-bit index that a sequence number most likely has, given the highest index so far.
+///
+/// It takes the rollover count that puts the packet closest to the highest one, as RFC 3711 appendix A does. A
+/// stream that began just before a wrap has no earlier rollover, so its count then stays at zero.
+priv fn estimate_index(highest: u64, sequence: u16) -> u64 {
+    // Compare within the current rollover.
+    let base = highest & ~65535u64
+    let index = base | sequence.to_u64()
+    if index > highest + 32768 && base > 0 { return index - 65536 }
+    if index + 32768 < highest { return index + 65536 }
+    index
+}

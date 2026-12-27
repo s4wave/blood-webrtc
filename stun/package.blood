@@ -1,5 +1,12 @@
 /// stun reads and writes STUN messages, their address attributes and their integrity checks.
 Package {
     name: "stun"
+    deps: [
+        Dep {
+            name: "blood_crypto",
+            source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "d08c75fb19e45b163a4dba0eb0bf19d4728c0147" },
+            allow_ffi: true,
+        }
+    ]
     caps: []
 }

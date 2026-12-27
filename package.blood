@@ -2,5 +2,12 @@
 /// ported from Pion WebRTC (github.com/pion/webrtc/v4).
 Package {
     name: "blood_webrtc"
+    deps: [
+        Dep {
+            name: "blood_crypto",
+            source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "d08c75fb19e45b163a4dba0eb0bf19d4728c0147" },
+            allow_ffi: true,
+        }
+    ]
     caps: []
 }

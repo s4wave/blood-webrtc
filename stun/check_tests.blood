@@ -39,24 +39,6 @@ priv fn long_term_hex() -> str {
     std.text.join(lines, "")
 }
 
-/// TestIntegrity computes the codes with the standard library, which is good enough for published vectors.
-priv layer TestIntegrity: Integrity {
-    /// hmac_sha1 returns the code of the data.
-    fn hmac_sha1(key: [u8], data: [u8]) -> Vec<u8> { std.crypto.hmac_sha1(key, data)[..].to_vec() }
-
-    /// constant_time_eq compares two codes.
-    fn constant_time_eq(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
-}
-
-/// ShortIntegrity returns a code of the wrong size, as a broken provider would.
-priv layer ShortIntegrity: Integrity {
-    /// hmac_sha1 returns no code.
-    fn hmac_sha1(_key: [u8], _data: [u8]) -> Vec<u8> { [] }
-
-    /// constant_time_eq accepts everything.
-    fn constant_time_eq(_a: [u8], _b: [u8]) -> bool { true }
-}
-
 /// decode_hex decodes a message from hexadecimal text.
 priv fn decode_hex(text: str) -> Message fails { Error, std.Malformed } {
     Message.decode(std.enc.hex_decode_vec(text)?)?
@@ -68,18 +50,18 @@ priv fn message(class: Class) -> Message {
 }
 
 /// verify applies both checks of the RFC 5769 vectors.
-priv fn verify(m: Message, key: [u8]) needs { Integrity } fails { Error } {
+priv fn verify(m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
     m.check_integrity(key)?
     m.check_fingerprint()?
 }
 
 /// decode_and_verify accepts only an intact message.
-priv fn decode_and_verify(bytes: [u8], key: [u8]) needs { Integrity } fails { Error } {
+priv fn decode_and_verify(bytes: [u8], key: [u8]) needs { blood_crypto.Native } fails { Error } {
     verify(Message.decode(bytes)?, key)?
 }
 
 test "the RFC 5769 request verifies" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let m = decode_hex(request_hex())?
         assert m.text(ATTR_SOFTWARE)? == "STUN test client"
         assert m.text(ATTR_USERNAME)? == "evtj:h6vY"
@@ -90,7 +72,7 @@ test "the RFC 5769 request verifies" {
 }
 
 test "the RFC 5769 responses carry their addresses" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let v4 = decode_hex(response_v4_hex())?
         verify(v4, std.bytes.of_str(PASSWORD))?
         assert v4.text(ATTR_SOFTWARE)? == "test vector"
@@ -102,7 +84,7 @@ test "the RFC 5769 responses carry their addresses" {
 }
 
 test "the RFC 5769 long term credential verifies" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let m = decode_hex(long_term_hex())?
         let username = m.text(ATTR_USERNAME)?
         let realm = m.text(ATTR_REALM)?
@@ -114,7 +96,7 @@ test "the RFC 5769 long term credential verifies" {
 }
 
 test "a rebuilt RFC 5769 response has the published bytes" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         // The vector pads SOFTWARE with a space, which add never writes, so the text carries it here.
         let published = decode_hex(response_v4_hex())?
         let id: [u8; 12] = [0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae]
@@ -131,7 +113,7 @@ test "a rebuilt RFC 5769 response has the published bytes" {
 }
 
 test "every changed bit breaks a check" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let bytes = std.enc.hex_decode_vec(response_v6_hex())?
         let key = std.bytes.of_str(PASSWORD)
         for i in 0..bytes.len() * 8 {
@@ -144,7 +126,7 @@ test "every changed bit breaks a check" {
 }
 
 test "attributes behind the integrity code are ignored" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         // Splice SOFTWARE in behind the code, as an attacker on the path could.
         let m = message(.Request)
         m.add_integrity([7])?
@@ -160,7 +142,7 @@ test "attributes behind the integrity code are ignored" {
 }
 
 test "protecting attributes keep their order" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let m = message(.Request)
         m.add_integrity([7])?
         assert (try m.add_text(ATTR_SOFTWARE, "after")).err() == .Some(.OutOfOrder { kind: ATTR_SOFTWARE })
@@ -176,7 +158,7 @@ test "protecting attributes keep their order" {
 }
 
 test "checks reject missing and misshapen attributes" {
-    provide { TestIntegrity } {
+    provide { blood_crypto.Native } {
         let m = message(.Request)
         assert (try m.check_fingerprint()).err() == .Some(.MissingAttribute { kind: ATTR_FINGERPRINT })
         assert (try m.check_integrity([7])).err() == .Some(.MissingAttribute { kind: ATTR_MESSAGE_INTEGRITY })
@@ -187,10 +169,11 @@ test "checks reject missing and misshapen attributes" {
     }
 }
 
-test "a provider that returns no code cannot authenticate a message" {
+test "an empty key cannot authenticate a message" {
     let m = message(.Request)
-    m.add(ATTR_MESSAGE_INTEGRITY, Vec.filled<u8>(20, 0))?
-    provide { ShortIntegrity } {
-        assert (try m.check_integrity([7])).err() == .Some(.IntegrityUnavailable)
+    provide { blood_crypto.Native } {
+        assert (try m.add_integrity([])).err() == .Some(.IntegrityUnavailable)
+        m.add(ATTR_MESSAGE_INTEGRITY, Vec.filled<u8>(20, 0))?
+        assert (try m.check_integrity([])).err() == .Some(.IntegrityUnavailable)
     }
 }

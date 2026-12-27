@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_crypto"
+      url: "https://github.com/s4wave/blood-crypto"
+      version: "0.1.0"
+      commit: "d08c75fb19e45b163a4dba0eb0bf19d4728c0147"
+      hash: "blake3:1c05d6fac5da8af3de2e981484af02aa0eec98b71babdb6d222fe3a4878ca9a2"
+      allow_ffi: true
+    }
+  ]
+}

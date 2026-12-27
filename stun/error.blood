@@ -20,6 +20,6 @@ pub enum Error {
     FingerprintMismatch
     /// IntegrityMismatch reports a MESSAGE-INTEGRITY that the key did not produce.
     IntegrityMismatch
-    /// IntegrityUnavailable reports that the Integrity provider could not compute a code.
+    /// IntegrityUnavailable reports an empty key, or that no native library could compute a code.
     IntegrityUnavailable
 }

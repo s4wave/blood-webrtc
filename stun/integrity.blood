@@ -7,16 +7,6 @@ pub const INTEGRITY_CODE_SIZE: u64 = 20
 /// INTEGRITY_SIZE is the size of the whole attribute.
 priv const INTEGRITY_SIZE: u64 = 24
 
-/// Integrity supplies the cryptography of the integrity check.
-/// A program provides a layer over an audited library, so this package declares no capabilities.
-pub service Integrity {
-    /// hmac_sha1 returns the 20-byte HMAC-SHA1 code of the data, or fails with IntegrityUnavailable.
-    fn hmac_sha1(key: [u8], data: [u8]) -> Vec<u8> fails { Error }
-
-    /// constant_time_eq compares two codes in a time that depends only on their lengths.
-    fn constant_time_eq(a: [u8], b: [u8]) -> bool
-}
-
 /// long_term_key_text returns the text whose MD5 digest is the key of a long term credential.
 /// The key of a short term credential is the password itself.
 pub fn long_term_key_text(username: str, realm: str, password: str) -> str {
@@ -24,14 +14,14 @@ pub fn long_term_key_text(username: str, realm: str, password: str) -> str {
 }
 
 /// add_integrity appends the MESSAGE-INTEGRITY attribute, after which only a FINGERPRINT may follow.
-pub fn Message.add_integrity(mut m: Message, key: [u8]) needs { Integrity } fails { Error } {
+pub fn Message.add_integrity(mut m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
     let covered = covered_bytes(m, ATTR_MESSAGE_INTEGRITY, m.bytes().len(), INTEGRITY_SIZE)?
     let code = integrity_code(key, covered)?
     m.add(ATTR_MESSAGE_INTEGRITY, code)?
 }
 
 /// check_integrity fails unless the key produced the MESSAGE-INTEGRITY attribute.
-pub fn Message.check_integrity(m: Message, key: [u8]) needs { Integrity } fails { Error } {
+pub fn Message.check_integrity(m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
     // The code covers the bytes before the attribute.
     let value = m.get(ATTR_MESSAGE_INTEGRITY)?
     if value.len() != INTEGRITY_CODE_SIZE { fail .InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY } }
@@ -39,14 +29,12 @@ pub fn Message.check_integrity(m: Message, key: [u8]) needs { Integrity } fails 
 
     // Compare without revealing how many bytes match.
     let expected = integrity_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY, start, INTEGRITY_SIZE)?)?
-    if !Integrity.constant_time_eq(value, expected) { fail .IntegrityMismatch }
+    if !blood_crypto.constant_time_eq(value, expected) { fail .IntegrityMismatch }
 }
 
-/// integrity_code asks the provider for a code and refuses one of the wrong size.
-priv fn integrity_code(key: [u8], covered: [u8]) -> Vec<u8> needs { Integrity } fails { Error } {
-    let code = Integrity.hmac_sha1(key, covered)?
-    if code.len() != INTEGRITY_CODE_SIZE { fail .IntegrityUnavailable }
-    code
+/// integrity_code returns the HMAC-SHA1 code of the bytes, or fails when the key is empty or no native library is installed.
+priv fn integrity_code(key: [u8], covered: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    blood_crypto.hmac_sha1(key, covered) ?? fail .IntegrityUnavailable
 }
 
 /// covered_bytes copies the message up to the offset under a header that counts one more attribute and nothing behind it.

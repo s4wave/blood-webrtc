@@ -1,0 +1,80 @@
+/// Parameters parses the key and value pairs of an SDP format parameter line.
+namespace fmtp
+
+/// Parameter is one key and value of a format parameter line.
+@derive(Eq, Show)
+pub struct Parameter {
+    /// key is the parameter name in lowercase.
+    pub key: str
+    /// value is the text after the first equals sign, or empty.
+    pub value: str = ""
+}
+
+/// Parameters holds format parameters sorted by key, with one entry per key.
+///
+/// Sorting bounds a lookup by the logarithm of a line's length, whatever keys a peer chooses.
+@derive(Eq, Show)
+pub struct Parameters {
+    /// entries holds the parameters in ascending key order.
+    priv entries: Vec<Parameter>
+}
+
+/// parse reads semicolon separated parameters, where the last value of a repeated key wins.
+pub fn Parameters.parse(line: str) -> Parameters {
+    // Split each part around its first equals sign.
+    let parsed: Vec<Parameter> = []
+    for part in line.split(";") {
+        let trimmed: view str = part.trim_view()
+        let at = std.text.find_byte_in(trimmed, 0, trimmed.len(), '=')
+        let value = if at < trimmed.len() { trimmed[at + 1..].clone() } else { "" }
+        let key: view str = trimmed[..at]
+        parsed.push(Parameter { key: key.to_owned().ascii_lower_str(), value: move value })
+    }
+
+    // Keep the last parameter of each key, which the stable sort leaves at the end of its run.
+    parsed.sort_by { a, b => a.key.cmp(b.key) }
+    let entries: Vec<Parameter> = []
+    for parameter in move parsed {
+        if entries.len() > 0 && entries[entries.len() - 1].key == parameter.key { entries.truncate(entries.len() - 1) }
+        entries.push(parameter)
+    }
+    Parameters { entries: move entries }
+}
+
+/// get returns the value of a lowercase key, or none when the line did not hold it.
+pub fn Parameters.get(p: Parameters, key: str) -> Option<str> {
+    let low: u64 = 0
+    let high = p.entries.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match p.entries[middle].key.cmp(key) {
+            .Equal => return .Some(p.entries[middle].value.clone()),
+            .Less => { low = middle + 1 },
+            .Greater => { high = middle },
+        }
+    }
+    .None
+}
+
+/// len returns the number of distinct keys.
+pub fn Parameters.len(p: Parameters) -> u64 {
+    p.entries.len()
+}
+
+/// agrees reports whether every key in both sets has the same value, ignoring ASCII case.
+pub fn Parameters.agrees(a: Parameters, b: Parameters) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.entries.len() && j < b.entries.len() {
+        match a.entries[i].key.cmp(b.entries[j].key) {
+            .Less => { i += 1 },
+            .Greater => { j += 1 },
+            .Equal => {
+                if !std.text.eq_ignore_ascii_case(a.entries[i].value, b.entries[j].value) { return false }
+                i += 1
+                j += 1
+            },
+        }
+    }
+    true
+}

@@ -1,0 +1,5 @@
+/// fmtp parses codec format parameters and decides whether two media formats are compatible.
+Package {
+    name: "fmtp"
+    caps: []
+}

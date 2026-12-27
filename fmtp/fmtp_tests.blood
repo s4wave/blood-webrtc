@@ -1,0 +1,110 @@
+namespace fmtp
+
+/// generic builds a description that uses the generic rule.
+priv fn generic(mime: str, clock: u32, channels: u16, line: str) -> Fmtp {
+    Fmtp.parse(mime, clock, channels, line)
+}
+
+/// video builds a video description with an explicit clock rate.
+priv fn video(mime: str, line: str) -> Fmtp {
+    Fmtp.parse(mime, 90000, 0, line)
+}
+
+/// both_ways asserts that matching gives the expected answer in either order.
+priv fn both_ways(a: Fmtp, b: Fmtp, expected: bool) -> bool {
+    a.matches(b) == expected && b.matches(a) == expected
+}
+
+test "parameters split, trim and lowercase their keys" {
+    assert Parameters.parse("key-name=value").get("key-name") == .Some("value")
+    assert Parameters.parse("\tkey-name=value ").get("key-name") == .Some("value")
+    assert Parameters.parse("Key=Value").get("key") == .Some("Value")
+    let two = Parameters.parse("key-name=value;  \n\tkey2=value2 ")
+    assert two.len() == 2
+    assert two.get("key-name") == .Some("value")
+    assert two.get("key2") == .Some("value2")
+    assert two.get("key3").is_none()
+}
+
+test "parameters keep the last value of a repeated key" {
+    let p = Parameters.parse("b=1;a=1;b=2;a=2;c;b=3=4")
+    assert p.len() == 3
+    assert p.get("a") == .Some("2")
+    assert p.get("b") == .Some("3=4")
+    assert p.get("c") == .Some("")
+}
+
+test "the MIME type selects the rule" {
+    assert Kind.of_mime_type("generic") is .Generic
+    assert Kind.of_mime_type("video/H264") is .H264
+    assert Kind.of_mime_type("video/h265") is .H265
+    assert Kind.of_mime_type("VIDEO/vp9") is .Vp9
+    assert Kind.of_mime_type("video/AV1") is .Av1
+    let f = generic("generic", 90000, 2, "key-name=value")
+    assert f.mime_type == "generic" && f.clock_rate == 90000 && f.channels == 2
+    assert f.parameter("key-name") == .Some("value")
+}
+
+test "generic formats compare shared parameters" {
+    let base = generic("generic", 0, 0, "key1=value1;key2=value2;key3=value3")
+    assert both_ways(base, base, true)
+    assert both_ways(base, generic("generic", 0, 0, "key1=value1;key2=value2;key3=value3;key4=value4"), true)
+    assert both_ways(base, generic("generic", 0, 1, "key1=value1;key2=value2;key3=VALUE3"), true)
+    assert both_ways(base, video("video/h264", ""), false)
+    assert both_ways(base, generic("generic2", 0, 0, "key1=value1"), false)
+    assert both_ways(base, generic("generic", 0, 0, "key1=value1;key2=different_value;key3=value3"), false)
+}
+
+test "generic formats compare clock rate and channels" {
+    assert both_ways(generic("generic", 90000, 0, "k=v"), generic("generic", 48000, 0, "k=v"), false)
+    assert both_ways(generic("generic", 90000, 2, "k=v"), generic("generic", 90000, 1, "k=v"), false)
+    assert both_ways(generic("audio/pcmu", 8000, 0, "k=v"), generic("audio/pcmu", 8000, 1, "k=v"), true)
+    assert both_ways(generic("audio/pcmu", 8000, 0, "k=v"), generic("audio/pcmu", 8000, 2, "k=v"), false)
+    assert both_ways(generic("audio/pcmu", 0, 0, "k=v"), generic("audio/pcmu", 8000, 0, "k=v"), true)
+    assert both_ways(generic("audio/pcmu", 0, 0, "k=v"), generic("audio/pcmu", 16000, 0, "k=v"), false)
+    assert both_ways(generic("audio/opus", 0, 0, "k=v"), generic("audio/opus", 48000, 2, "k=v"), true)
+}
+
+test "h264 needs one packetization mode and one profile" {
+    let base = video("video/h264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f")
+    assert both_ways(base, base, true)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=42e01f"), true)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=42e029"), true)
+    assert both_ways(base, generic("generic", 0, 0, ""), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=0;profile-level-id=42e01f"), false)
+    assert both_ways(base, video("video/h264", "profile-level-id=42e01f"), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=1"), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=41e029"), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=42e01"), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=42e01fff"), false)
+    assert both_ways(base, video("video/h264", "packetization-mode=1;profile-level-id=42e0zz"), false)
+}
+
+test "h265 ignores the level and infers its defaults" {
+    let high = video("video/h265", "level-id=186;profile-id=1;tier-flag=0;tx-mode=SRST")
+    assert both_ways(high, video("video/h265", "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST"), true)
+    assert both_ways(video("video/h265", ""), video("video/h265", "profile-id=1;tier-flag=0;tx-mode=srst;sprop-vps=ignored"), true)
+    assert both_ways(video("video/h265", ""), generic("generic", 0, 0, ""), false)
+    assert both_ways(high, video("video/h265", "profile-id=2"), false)
+    assert both_ways(high, video("video/h265", "tier-flag=1"), false)
+    assert both_ways(high, video("video/h265", "tx-mode=MRST"), false)
+}
+
+test "vp9 and av1 infer profile zero" {
+    assert both_ways(video("video/vp9", "profile-id=1"), video("video/vp9", "profile-id=1"), true)
+    assert both_ways(video("video/vp9", ""), video("video/vp9", "profile-id=0"), true)
+    assert both_ways(video("video/vp9", ""), video("video/vp9", "profile-id=1"), false)
+    assert both_ways(video("video/vp9", "profile-id=0"), generic("generic", 0, 0, ""), false)
+    assert both_ways(video("video/av1", "profile=1"), video("video/av1", "profile=1"), true)
+    assert both_ways(video("video/av1", ""), video("video/av1", "profile=0"), true)
+    assert both_ways(video("video/av1", ""), video("video/av1", "profile=1"), false)
+    assert both_ways(video("video/av1", "profile=0"), generic("generic", 0, 0, ""), false)
+}
+
+test "omitted clock rates and channels follow the codec" {
+    assert default_clock_rate("audio/OPUS") == 48000 && default_channels("audio/OPUS") == 2
+    assert default_clock_rate("audio/PCMA") == 8000 && default_channels("audio/PCMA") == 1
+    assert default_clock_rate("audio/pcmu") == 8000 && default_channels("audio/pcmu") == 1
+    assert default_clock_rate("audio/multiopus") == 90000 && default_channels("audio/multiopus") == 1
+    assert default_clock_rate("video/vp8") == 90000 && default_channels("video/vp8") == 0
+}

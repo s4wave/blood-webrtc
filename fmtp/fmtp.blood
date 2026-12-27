@@ -1,0 +1,146 @@
+/// Fmtp compares codec format descriptions under the matching rule of each codec.
+namespace fmtp
+
+/// Kind selects the matching rule of a media format.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Generic compares the MIME type, clock rate, channels and shared parameters.
+    Generic
+    /// H264 compares packetization-mode and the profile bytes of profile-level-id.
+    H264
+    /// H265 compares profile-id, tier-flag and tx-mode, and ignores level-id.
+    H265
+    /// Vp9 compares profile-id.
+    Vp9
+    /// Av1 compares profile.
+    Av1
+}
+
+/// Fmtp is one parsed media format description.
+@derive(Eq, Show)
+pub struct Fmtp {
+    /// kind is the matching rule that the MIME type selects.
+    pub kind: Kind
+    /// mime_type is the media type and codec name, such as video/h264.
+    pub mime_type: str
+    /// clock_rate is the RTP clock rate in hertz, or zero for the codec's default.
+    pub clock_rate: u32
+    /// channels is the audio channel count, or zero for the codec's default.
+    pub channels: u16
+    /// parameters holds the format specific parameters.
+    pub parameters: Parameters
+}
+
+/// parse reads the parameters of a format line for a MIME type.
+pub fn Fmtp.parse(mime_type: str, clock_rate: u32, channels: u16, line: str) -> Fmtp {
+    Fmtp {
+        kind: Kind.of_mime_type(mime_type)
+        mime_type: mime_type.clone()
+        clock_rate
+        channels
+        parameters: Parameters.parse(line)
+    }
+}
+
+/// parameter returns the value of a lowercase key, or none when the format line did not hold it.
+pub fn Fmtp.parameter(f: Fmtp, key: str) -> Option<str> {
+    f.parameters.get(key)
+}
+
+/// matches reports whether two descriptions name compatible media formats.
+pub fn Fmtp.matches(a: Fmtp, b: Fmtp) -> bool {
+    // Every rule needs the same kind of codec at the same clock rate.
+    if a.kind != b.kind || !clock_rates_equal(a.mime_type, a.clock_rate, b.clock_rate) { return false }
+
+    // Compare the parameters that identify a configuration of this codec.
+    match a.kind {
+        .Generic => {
+            std.text.eq_ignore_ascii_case(a.mime_type, b.mime_type) && channels_equal(a.mime_type, a.channels, b.channels) && a.parameters.agrees(b.parameters)
+        },
+        .H264 => h264_matches(a.parameters, b.parameters),
+        .H265 => {
+            same_or_default(a, b, "profile-id", "1") && same_or_default(a, b, "tier-flag", "0") && same_or_default(a, b, "tx-mode", "SRST")
+        },
+        .Vp9 => same_or_default(a, b, "profile-id", "0"),
+        .Av1 => same_or_default(a, b, "profile", "0"),
+    }
+}
+
+/// of_mime_type returns the matching rule for a MIME type, ignoring ASCII case.
+pub fn Kind.of_mime_type(mime_type: str) -> Kind {
+    match mime_type.ascii_lower_str() {
+        "video/h264" => .H264,
+        "video/h265" => .H265,
+        "video/vp9" => .Vp9,
+        "video/av1" => .Av1,
+        _ => .Generic,
+    }
+}
+
+/// default_clock_rate returns the clock rate in hertz that an omitted clock rate implies.
+pub fn default_clock_rate(mime_type: str) -> u32 {
+    match mime_type.ascii_lower_str() {
+        "audio/opus" => 48000,
+        "audio/pcmu" => 8000,
+        "audio/pcma" => 8000,
+        _ => 90000,
+    }
+}
+
+/// default_channels returns the channel count that an omitted encoding parameter implies.
+///
+/// RFC 8866 gives audio one channel, RFC 7587 fixes Opus at two, and video has no channel count.
+pub fn default_channels(mime_type: str) -> u16 {
+    let lower = mime_type.ascii_lower_str()
+    if lower == "audio/opus" { 2 } else if lower.starts_with("audio/") { 1 } else { 0 }
+}
+
+/// clock_rates_equal compares two clock rates after replacing zero with the codec's default.
+pub fn clock_rates_equal(mime_type: str, a: u32, b: u32) -> bool {
+    let implied = default_clock_rate(mime_type)
+    let left = if a == 0 { implied } else { a }
+    let right = if b == 0 { implied } else { b }
+    left == right
+}
+
+/// channels_equal compares two channel counts after replacing zero with the codec's default.
+pub fn channels_equal(mime_type: str, a: u16, b: u16) -> bool {
+    // RFC 8866 lets a description omit a channel count of one, even for an unknown codec.
+    let implied = std.num.max(default_channels(mime_type), 1)
+    let left = if a == 0 { implied } else { a }
+    let right = if b == 0 { implied } else { b }
+    left == right
+}
+
+/// same_or_default compares one parameter, ignoring ASCII case, where an absent key has the default value.
+priv fn same_or_default(a: Fmtp, b: Fmtp, key: str, fallback: str) -> bool {
+    let left = a.parameter(key) ?? fallback.clone()
+    let right = b.parameter(key) ?? fallback.clone()
+    std.text.eq_ignore_ascii_case(left, right)
+}
+
+/// h264_matches applies RFC 6184 section 8.2.2, which requires both parameters and leaves the level free.
+priv fn h264_matches(a: Parameters, b: Parameters) -> bool {
+    // Both sides must state the same packetization mode.
+    let .Some(mode_a) = a.get("packetization-mode") else { return false }
+    let .Some(mode_b) = b.get("packetization-mode") else { return false }
+    if mode_a != mode_b { return false }
+
+    // Compare profile_idc and profile-iop, the first two bytes of the identifier.
+    let .Some(id_a) = a.get("profile-level-id") else { return false }
+    let .Some(id_b) = b.get("profile-level-id") else { return false }
+    let .Some(profile_a) = profile_of(id_a) else { return false }
+    let .Some(profile_b) = profile_of(id_b) else { return false }
+    profile_a == profile_b
+}
+
+/// profile_of returns the profile_idc and profile-iop bytes of a hexadecimal profile-level-id.
+priv fn profile_of(id: str) -> Option<(u8, u8)> {
+    // An identifier is two or three whole bytes.
+    if id.len() != 4 && id.len() != 6 { return .None }
+
+    // Decode the whole identifier, so a malformed level also rejects it.
+    let decoded = try std.enc.hex_decode_vec(id)
+    let .Ok(bytes) = decoded else { return .None }
+    .Some((bytes[0], bytes[1]))
+}

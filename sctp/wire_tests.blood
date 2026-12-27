@@ -127,3 +127,45 @@ test "gap blocks that overlap acknowledge each chunk once" {
     assert l.a.side.outbound.flying == 5000 && l.a.side.buffered(1) == 5000
     assert_consistent(l.a.side)
 }
+
+/// push_abort appends an ABORT without a cause, whose flag says that it carries the tag of its receiver's peer.
+priv fn push_abort(mut packet: Vec<u8>) {
+    let at = begin_chunk(mut packet, ABORT, 1)
+    end_chunk(mut packet, at)
+}
+
+test "an ABORT without a tag cannot end an association that knows no peer" {
+    for started in [false, true] {
+        let l = link()
+        if started { l.a.side.connect(l.now) }
+        let packet = new_packet(l.a.side.config, 0)
+        push_abort(mut packet)
+        seal_packet(mut packet)
+        l.a.side.receive(packet, l.now)
+
+        // The handshake goes on, and the tag of the peer still counts afterwards.
+        connect_a(mut l)
+        assert l.a.closed.is_empty()
+        let known = new_packet(l.a.side.config, l.a.side.peer_tag)
+        push_abort(mut known)
+        seal_packet(mut known)
+        l.a.side.receive(known, l.now)
+        let _ = file(mut l.a)
+        assert l.a.closed == [.PeerAborted { cause: 0 }]
+    }
+}
+
+test "nothing behind an INIT counts" {
+    // The packet has no tag, so an ABORT in it proves nothing.
+    let l = link()
+    l.a.side.connect(l.now)
+    let packets = file(mut l.a)
+    assert packets.len() == 1 && packets[0][HEADER_SIZE] == INIT
+    let packet = packets[0].clone()
+    push_abort(mut packet)
+    packet.put_u32_le(8, 0)
+    seal_packet(mut packet)
+    l.b.side.receive(packet, l.now)
+    run(mut l, l.now + SECOND)
+    assert l.b.closed.is_empty() && l.a.connected == 1 && l.b.connected == 1
+}

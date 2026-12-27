@@ -184,8 +184,8 @@ pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
     let first = packet[HEADER_SIZE]
     let tag = std.bytes.load_u32_be(packet, 4)
 
-    // INIT comes before the peer knows the tag. A last packet may carry the peer's own tag instead, with a flag.
-    let reflected = (first == ABORT || first == SHUTDOWN_COMPLETE) && packet[HEADER_SIZE + 1] & 1 != 0
+    // INIT comes before the peer knows the tag. A last packet may carry the peer's own tag instead, with a flag, once it named one.
+    let reflected = a.peer_tag != 0 && (first == ABORT || first == SHUTDOWN_COMPLETE) && packet[HEADER_SIZE + 1] & 1 != 0
     let expected = if first == INIT { 0 } else if reflected { a.peer_tag } else { a.tag }
     if tag != expected { return }
 
@@ -210,7 +210,11 @@ priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now:
         SACK => receive_sack(mut a, value, now),
         FORWARD_TSN => receive_forward(mut a, value),
         RE_CONFIG => receive_reconfig(mut a, value, now),
-        INIT => receive_init(mut a, value, now),
+        INIT => {
+            // INIT travels alone, and its packet has no tag that would vouch for more.
+            receive_init(mut a, value, now)
+            return false
+        }
         INIT_ACK => receive_init_ack(mut a, value, now),
         COOKIE_ECHO => receive_cookie(mut a, value, now),
         COOKIE_ACK => { if a.phase == .CookieSent { establish(mut a, now) } }

@@ -1,0 +1,17 @@
+/// Vp8Depacketizer returns the partition behind the descriptor of a VP8 payload, as RFC 7741 describes.
+namespace media.samplebuilder
+
+/// Vp8Depacketizer reads VP8 payloads.
+@derive(Copy)
+pub struct Vp8Depacketizer {}
+
+impl Depacketizer for Vp8Depacketizer {
+    /// depacketize returns the partition behind the VP8 descriptor and fails when the descriptor is bad.
+    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+        payload[rtp.codecs.parse_vp8(payload)?.size..].to_vec()
+    }
+    /// starts_partition reports whether the descriptor marks the payload as the start of a partition.
+    fn starts_partition(_d: Self, payload: [u8]) -> bool { !payload.is_empty() && payload[0] & 0x10 != 0 }
+    /// ends_partition reports whether the marker bit ends the frame.
+    fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
+}

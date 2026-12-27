@@ -1,0 +1,27 @@
+/// ChannelMapping states which decoded channel each output channel of an Opus stream comes from, as RFC 7845 section 5.1 describes.
+namespace media
+
+/// ChannelMapping states how the channels of a stream are coded.
+@derive(Eq, Show)
+pub struct ChannelMapping {
+    /// family names the meaning of the channels, and family 0 is mono or stereo without a table.
+    pub family: u8
+    /// channels is the number of output channels.
+    pub channels: u8
+    /// streams is the number of Opus streams in each packet.
+    pub streams: u8
+    /// coupled is the number of those streams that carry two channels.
+    pub coupled: u8
+    /// table names the decoded channel for each output channel, or 255 for silence.
+    pub table: Vec<u8>
+}
+
+/// mono returns the mapping of one channel.
+pub fn ChannelMapping.mono() -> ChannelMapping {
+    ChannelMapping { family: 0, channels: 1, streams: 1, coupled: 0, table: [] }
+}
+
+/// stereo returns the mapping of a left and a right channel.
+pub fn ChannelMapping.stereo() -> ChannelMapping {
+    ChannelMapping { family: 0, channels: 2, streams: 1, coupled: 1, table: [] }
+}

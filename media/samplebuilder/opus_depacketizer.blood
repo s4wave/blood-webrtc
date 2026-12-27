@@ -1,0 +1,18 @@
+/// OpusDepacketizer hands each payload to the sample builder as a whole sample, as RFC 6716 section 3 describes.
+namespace media.samplebuilder
+
+/// OpusDepacketizer reads Opus payloads, which are whole packets.
+@derive(Copy)
+pub struct OpusDepacketizer {}
+
+impl Depacketizer for OpusDepacketizer {
+    /// depacketize returns the payload as it is, because one payload is a whole Opus packet.
+    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+        if payload.is_empty() { fail .UnexpectedEnd }
+        payload.to_vec()
+    }
+    /// starts_partition reports that every payload can start a frame.
+    fn starts_partition(_d: Self, _payload: [u8]) -> bool { true }
+    /// ends_partition reports that every payload can end a frame.
+    fn ends_partition(_d: Self, _has_marker: bool, _payload: [u8]) -> bool { true }
+}

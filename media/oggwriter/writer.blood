@@ -81,6 +81,7 @@ pub fn Writer.finish_in_place(move w: Writer) -> Ending {
 
 /// start returns the pages that start the tracks, or nothing after the first call.
 priv fn Writer.start(mut w: Writer) -> Vec<u8> {
+    // Return the pages that start the file once, and nothing after that.
     let out: Vec<u8> = []
     if w.has_started { return out }
     w.has_started = true

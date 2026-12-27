@@ -1,0 +1,82 @@
+/// OpusHead is the identification header of an Opus stream, with the functions that read and write it, as RFC 7845 section 5.1 describes.
+namespace media
+
+/// OPUS_HEAD_SIGNATURE starts the identification header.
+priv const OPUS_HEAD_SIGNATURE: str = "OpusHead"
+
+/// OPUS_HEAD_SIZE is the size of an identification header without a channel table.
+priv const OPUS_HEAD_SIZE: u64 = 19
+
+/// OpusHead is the identification header of a stream.
+@derive(Eq, Show)
+pub struct OpusHead {
+    /// version is the version of the encapsulation.
+    pub version: u8 = 1
+    /// pre_skip is the number of samples at 48 kHz to discard from the start of the decoded stream.
+    pub pre_skip: u16
+    /// sample_rate is the rate of the original input in hertz.
+    pub sample_rate: u32
+    /// output_gain is the gain for the decoder in 1/256 decibel, as a two's complement number.
+    pub output_gain: u16 = 0
+    /// mapping states how the channels are coded.
+    pub mapping: ChannelMapping
+}
+
+/// is_opus_head reports whether a page payload starts an identification header.
+pub fn is_opus_head(payload: [u8]) -> bool {
+    std.bytes.starts_with(payload, OPUS_HEAD_SIGNATURE)
+}
+
+/// unmarshal reads an identification header.
+pub fn OpusHead.unmarshal(payload: [u8]) -> OpusHead fails { Error } {
+    // Check the fixed part.
+    if payload.len() < OPUS_HEAD_SIZE { fail .UnexpectedEnd }
+    if !is_opus_head(payload) { fail .InvalidSignature }
+
+    // Read the fields around the channel mapping.
+    OpusHead {
+        version: payload[8],
+        pre_skip: std.bytes.load_u16_le(payload, 10),
+        sample_rate: std.bytes.load_u32_le(payload, 12),
+        output_gain: std.bytes.load_u16_le(payload, 16),
+        mapping: read_mapping(payload)?,
+    }
+}
+
+/// marshal returns the identification header.
+pub fn OpusHead.marshal(h: OpusHead) -> Vec<u8> {
+    // Write the fixed part.
+    let out = std.bytes.Bytes.with_capacity(OPUS_HEAD_SIZE + 2 + h.mapping.table.len())
+    out.push_str(OPUS_HEAD_SIGNATURE)
+    out.push_byte(h.version)
+    out.push_byte(h.mapping.channels)
+    out.push_u16_le(h.pre_skip)
+    out.push_u32_le(h.sample_rate)
+    out.push_u16_le(h.output_gain)
+    out.push_byte(h.mapping.family)
+
+    // Every family but the first has a table.
+    if h.mapping.family != 0 {
+        out.push_byte(h.mapping.streams)
+        out.push_byte(h.mapping.coupled)
+        out.push_bytes(h.mapping.table)
+    }
+    out.into_vec()
+}
+
+/// read_mapping reads the channel mapping of an identification header whose fixed part is present.
+/// RFC 7845 defines families 0, 1 and 255, and RFC 8486 defines family 2.
+priv fn read_mapping(payload: [u8]) -> ChannelMapping fails { Error } {
+    // The first family has no table, because its layout follows from the number of channels.
+    let family = payload[18]
+    let channels = payload[9]
+    if family == 0 {
+        if payload.len() != OPUS_HEAD_SIZE { fail .InvalidHeader }
+        return ChannelMapping { family, channels, streams: 1, coupled: if channels == 2 { 1 } else { 0 }, table: [] }
+    }
+
+    // The table has one byte for each channel.
+    if family != 1 && family != 2 && family != 255 { fail .InvalidChannelMapping { family } }
+    if payload.len() != OPUS_HEAD_SIZE + 2 + channels.to_u64() { fail .InvalidHeader }
+    ChannelMapping { family, channels, streams: payload[19], coupled: payload[20], table: payload[21..].to_vec() }
+}

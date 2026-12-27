@@ -23,8 +23,11 @@ pub fn Writer.new() -> Writer {
 /// push reads the next packet in sequence order and returns the bytes to append to the output, which may be none.
 /// After a failure, such as a lost fragment, the writer accepts the next packet.
 pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
+    // Drop a packet without a payload, and every packet before the first parameter set or key frame.
     if packet.payload.is_empty() { return [] }
     if !w.has_key_frame && !starts_key_frame(packet.payload) { return [] }
+
+    // Join the fragments of the unit and keep every packet from then on.
     let out = w.depacketizer.push(packet.payload)?
     w.has_key_frame = true
     out

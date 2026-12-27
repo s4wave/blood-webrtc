@@ -11,57 +11,29 @@ pub trait Depacketizer {
     fn ends_partition(d: Self, has_marker: bool, payload: [u8]) -> bool
 }
 
-/// OpusDepacketizer reads Opus payloads, which are whole packets.
-@derive(Copy)
-pub struct OpusDepacketizer {}
-
-/// Vp8Depacketizer reads VP8 payloads.
-@derive(Copy)
-pub struct Vp8Depacketizer {}
-
-/// Vp9Depacketizer reads VP9 payloads.
-@derive(Copy)
-pub struct Vp9Depacketizer {}
-
-impl Depacketizer for OpusDepacketizer {
-    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
-        if payload.is_empty() { fail .UnexpectedEnd }
-        payload.to_vec()
-    }
-    fn starts_partition(_d: Self, _payload: [u8]) -> bool { true }
-    fn ends_partition(_d: Self, _has_marker: bool, _payload: [u8]) -> bool { true }
-}
-
-impl Depacketizer for Vp8Depacketizer {
-    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
-        payload[rtp.codecs.parse_vp8(payload)?.size..].to_vec()
-    }
-    fn starts_partition(_d: Self, payload: [u8]) -> bool { !payload.is_empty() && payload[0] & 0x10 != 0 }
-    fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
-}
-
-impl Depacketizer for Vp9Depacketizer {
-    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
-        payload[rtp.codecs.parse_vp9(payload)?.size..].to_vec()
-    }
-    fn starts_partition(_d: Self, payload: [u8]) -> bool { !payload.is_empty() && payload[0] & 0x08 != 0 }
-    fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
-}
-
 impl Depacketizer for rtp.codecs.H264Depacketizer {
+    /// depacketize returns the units that the H.264 depacketizer completes from this payload.
     fn depacketize(mut d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } { d.push(payload)? }
+    /// starts_partition reports whether the payload begins a unit.
     fn starts_partition(_d: Self, payload: [u8]) -> bool { rtp.codecs.starts_h264_unit(payload) }
+    /// ends_partition reports whether the marker bit ends the frame.
     fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
 }
 
 impl Depacketizer for rtp.codecs.H265Depacketizer {
+    /// depacketize returns the units that the H.265 depacketizer completes from this payload.
     fn depacketize(mut d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } { d.push(payload)? }
+    /// starts_partition reports whether the payload begins a unit.
     fn starts_partition(_d: Self, payload: [u8]) -> bool { rtp.codecs.starts_h265_unit(payload) }
+    /// ends_partition reports whether the marker bit ends the frame.
     fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
 }
 
 impl Depacketizer for rtp.codecs.Av1Depacketizer {
+    /// depacketize returns the units that the AV1 depacketizer completes from this payload.
     fn depacketize(mut d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } { d.push(payload)? }
+    /// starts_partition reports whether the payload begins a unit.
     fn starts_partition(_d: Self, payload: [u8]) -> bool { rtp.codecs.starts_av1_unit(payload) }
+    /// ends_partition reports whether the marker bit ends the frame.
     fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
 }

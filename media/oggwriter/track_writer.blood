@@ -94,8 +94,11 @@ pub fn TrackWriter.last_page_size(t: TrackWriter) -> u64 {
 
 /// last_page_as_end returns the last page again as the end of the stream, for an output that can seek.
 pub fn TrackWriter.last_page_as_end(t: TrackWriter) -> Vec<u8> {
+    // Copy the page, so that the writer still holds it as it was.
     let page = t.last_page.clone()
     if page.is_empty() { return page }
+
+    // Flag the end of the stream and seal the page again under its new checksum.
     page[5] = page[5] | ENDS_STREAM
     seal(mut page)
     page

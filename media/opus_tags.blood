@@ -1,0 +1,91 @@
+/// OpusTags describes an Opus stream for people, with the functions that read and write it, as RFC 7845 section 5.2 describes.
+namespace media
+
+/// OPUS_TAGS_SIGNATURE starts the tags.
+priv const OPUS_TAGS_SIGNATURE: str = "OpusTags"
+
+/// is_opus_tags reports whether a page payload starts tags.
+pub fn is_opus_tags(payload: [u8]) -> bool {
+    std.bytes.starts_with(payload, OPUS_TAGS_SIGNATURE)
+}
+
+/// UserComment is one named text of the tags.
+@derive(Eq, Show)
+pub struct UserComment {
+    /// name is the kind of text, such as title.
+    pub name: str
+    /// value is the text.
+    pub value: str
+}
+
+/// OpusTags describes a stream for people.
+@derive(Eq, Show)
+pub struct OpusTags {
+    /// vendor names the encoder.
+    pub vendor: str
+    /// comments lists the named texts in order.
+    pub comments: Vec<UserComment> = []
+}
+
+/// unmarshal reads tags and ignores the padding behind them.
+pub fn OpusTags.unmarshal(payload: [u8]) -> OpusTags fails { Error } {
+    // Read the vendor behind the signature.
+    if !is_opus_tags(payload) { fail .InvalidSignature }
+    let r = std.bytes.Reader.new(payload[OPUS_TAGS_SIGNATURE.len()..])
+    let vendor = read_text(mut r)?
+
+    // Refuse a count that the payload cannot hold before reading that many comments.
+    let count = (r.u32_le() ?? fail .InvalidTags).to_u64()
+    if count > r.remaining() / 4 { fail .InvalidTags }
+    let comments: Vec<UserComment> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let text = read_text(mut r)?
+        let equals = std.text.find_byte_in(text, 0, text.len(), '=')
+        if equals == text.len() { fail .InvalidTags }
+        let name = text[..equals].clone()
+        let value = text[equals + 1..].clone()
+        comments.push(UserComment { name, value })
+    }
+    OpusTags { vendor, comments: move comments }
+}
+
+/// marshal returns the tags, or fails for a comment name that is empty or has characters that Vorbis comments forbid.
+pub fn OpusTags.marshal(t: OpusTags) -> Vec<u8> fails { Error } {
+    // Write the vendor.
+    let out = std.bytes.Bytes.new()
+    out.push_str(OPUS_TAGS_SIGNATURE)
+    push_length(mut out, t.vendor.len())?
+    out.push_str(t.vendor)
+
+    // Write each comment behind its length.
+    push_length(mut out, t.comments.len())?
+    for comment in t.comments {
+        if !is_comment_name(comment.name) { fail .InvalidTags }
+        push_length(mut out, comment.name.len() + 1 + comment.value.len())?
+        out.push_str(comment.name)
+        out.push_byte('=')
+        out.push_str(comment.value)
+    }
+    out.into_vec()
+}
+
+/// read_text reads text behind its length.
+priv fn read_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let size = (r.u32_le() ?? fail .InvalidTags).to_u64()
+    let text = r.take(size) ?? fail .InvalidTags
+    std.text.from_utf8_slice(text) ?? fail .InvalidTags
+}
+
+/// push_length appends a 32-bit length.
+priv fn push_length(mut out: std.bytes.Bytes, size: u64) fails { Error } {
+    if size > 0xffff_ffff { fail .TooLong }
+    out.push_u32_le(size.to_u32())
+}
+
+/// is_comment_name reports whether a name has only printable ASCII characters other than the tilde and the equals sign.
+priv fn is_comment_name(name: str) -> bool {
+    for byte in std.bytes.of_str(name) {
+        if byte < 0x20 || byte > 0x7d || byte == '=' { return false }
+    }
+    !name.is_empty()
+}

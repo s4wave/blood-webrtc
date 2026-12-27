@@ -1,0 +1,17 @@
+/// Vp9Depacketizer returns the frame data behind the descriptor of a VP9 payload, as RFC 9628 describes.
+namespace media.samplebuilder
+
+/// Vp9Depacketizer reads VP9 payloads.
+@derive(Copy)
+pub struct Vp9Depacketizer {}
+
+impl Depacketizer for Vp9Depacketizer {
+    /// depacketize returns the frame data behind the VP9 descriptor and fails when the descriptor is bad.
+    fn depacketize(mut _d: Self, payload: [u8]) -> Vec<u8> fails { rtp.Error } {
+        payload[rtp.codecs.parse_vp9(payload)?.size..].to_vec()
+    }
+    /// starts_partition reports whether the descriptor marks the payload as the start of a frame.
+    fn starts_partition(_d: Self, payload: [u8]) -> bool { !payload.is_empty() && payload[0] & 0x08 != 0 }
+    /// ends_partition reports whether the marker bit ends the frame.
+    fn ends_partition(_d: Self, has_marker: bool, _payload: [u8]) -> bool { has_marker }
+}

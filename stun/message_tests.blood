@@ -1,0 +1,126 @@
+namespace stun
+
+/// ID is a transaction identifier for messages that the tests build.
+priv const ID: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+/// binding returns an empty Binding request.
+priv fn binding() -> Message {
+    Message.new(MessageType { method: METHOD_BINDING, class: .Request }, ID)
+}
+
+test "message types interleave the class and method bits" {
+    assert MessageType { method: METHOD_BINDING, class: .Request }.value() == 0x0001
+    assert MessageType { method: METHOD_BINDING, class: .Success }.value() == 0x0101
+    assert MessageType { method: METHOD_BINDING, class: .Failure }.value() == 0x0111
+    assert MessageType { method: 0xb6d, class: .Failure }.value() == 0x2ddd
+    for value in 0..0x4000u64 {
+        assert MessageType.from_value(value.to_u16()).value() == value.to_u16()
+    }
+}
+
+test "message types and attributes have registered names" {
+    let refused = MessageType { method: METHOD_CREATE_PERMISSION, class: .Failure }
+    assert "$refused" == "CreatePermission error response"
+    let unknown = MessageType { method: 0x616, class: .Indication }
+    assert "$unknown" == "Method 1558 indication"
+    assert attribute_name(ATTR_XOR_MAPPED_ADDRESS) == .Some("XOR-MAPPED-ADDRESS")
+    assert attribute_name(0x512).is_none()
+    assert is_required(ATTR_USERNAME) && !is_required(ATTR_SOFTWARE)
+}
+
+test "a built message decodes to the same attributes" {
+    let m = binding()
+    m.add(ATTR_ERROR_CODE, [0xff, 0xfe, 0xfa])?
+    m.add(ATTR_USE_CANDIDATE, [])?
+    m.add(ATTR_PRIORITY, [1, 2, 3, 4])?
+    assert m.bytes()[20..28] == [0, 9, 0, 3, 0xff, 0xfe, 0xfa, 0]
+    let decoded = Message.decode(m.bytes())?
+    assert decoded.kind() == MessageType { method: METHOD_BINDING, class: .Request }
+    assert decoded.transaction_id() == ID
+    assert decoded.attribute_types() == [ATTR_ERROR_CODE, ATTR_USE_CANDIDATE, ATTR_PRIORITY]
+    assert decoded.get(ATTR_ERROR_CODE)? == [0xff, 0xfe, 0xfa]
+    assert decoded.get(ATTR_USE_CANDIDATE)?.len() == 0
+    assert decoded.contains(ATTR_PRIORITY) && !decoded.contains(ATTR_SOFTWARE)
+    assert (try decoded.get(ATTR_SOFTWARE)).err() == .Some(.MissingAttribute { kind: ATTR_SOFTWARE })
+}
+
+test "is_message checks the leading bits and the cookie" {
+    let m = binding()
+    assert is_message(m.bytes())
+    assert !is_message([]) && !is_message([1, 2, 3]) && !is_message(m.bytes()[0..19])
+    let bytes = m.into_vec()
+    bytes[0] = 0x80
+    assert !is_message(bytes)
+    bytes[0] = 0
+    bytes[4] = 0
+    assert !is_message(bytes)
+}
+
+test "every truncated message fails" {
+    let m = binding()
+    m.add_text(ATTR_SOFTWARE, "software")?
+    m.add(ATTR_PRIORITY, [1, 2, 3, 4])?
+    for end in 0..m.bytes().len() {
+        assert (try Message.decode(m.bytes()[0..end])).is_err()
+    }
+}
+
+test "a length that splits an attribute fails" {
+    let m = binding()
+    m.add(ATTR_MAPPED_ADDRESS, [1, 2])?
+    let bytes = m.into_vec()
+    bytes[23] = 10
+    assert (try Message.decode(bytes)).err() == .Some(.UnexpectedEnd)
+    bytes[23] = 2
+    for length in 1..8u64 {
+        bytes[3] = length.to_u8()
+        assert (try Message.decode(bytes)).err() == .Some(.UnexpectedEnd)
+    }
+}
+
+test "decode stops at the stated length" {
+    let packet = binding().into_vec()
+    packet.push(7)
+    assert Message.decode(packet)?.bytes().len() == HEADER_SIZE
+}
+
+test "decode renames the draft XOR-MAPPED-ADDRESS" {
+    let m = binding()
+    m.add(0x8020, [0, 1, 2, 3])?
+    assert Message.decode(m.bytes())?.attribute_types() == [ATTR_XOR_MAPPED_ADDRESS]
+}
+
+test "an oversized attribute is refused and leaves the message unchanged" {
+    let m = binding()
+    assert (try m.add(ATTR_DATA, Vec.filled<u8>(65529, 0))).err() == .Some(.TooLong { kind: ATTR_DATA })
+    assert m.bytes().len() == HEADER_SIZE
+    m.add(ATTR_DATA, Vec.filled<u8>(65528, 7))?
+    assert m.bytes().len() == HEADER_SIZE + MAX_BODY_SIZE
+    assert (try m.add(ATTR_USE_CANDIDATE, [])).err() == .Some(.TooLong { kind: ATTR_USE_CANDIDATE })
+    assert (try m.add_fingerprint()).err() == .Some(.TooLong { kind: ATTR_FINGERPRINT })
+    assert Message.decode(m.bytes())?.get(ATTR_DATA)?.len() == 65528
+}
+
+test "a message full of empty attributes decodes in order" {
+    let raw = binding().into_vec()
+    let count = MAX_BODY_SIZE / ATTRIBUTE_HEADER_SIZE
+    for _ in 0..count { raw.append_cloned([0x7f, 0xff, 0, 0]) }
+    raw[2] = 0xff
+    raw[3] = 0xfc
+    let m = Message.decode(raw)?
+    assert m.attribute_types().len() == count && m.bytes() == raw
+}
+
+test "packets captured from browsers decode" {
+    let packets: Vec<str> = [
+        "000100082112a442ffa8b247b8329ce4fb06821380280004aa037e19",
+        "000100082112a44201d856e4b590c4887374cf48802800042b655e5c",
+        "000100182112a4426b68447654497a6962756468802f001168747470733a2f2f63796465762e72752f000000",
+        "0001001c2112a44264744968693676426f393366802f0016687474703a2f2f6c6f63616c686f73743a333030302f0000",
+    ]
+    for i in 0..2u64 {
+        Message.decode(std.enc.hex_decode_vec(packets[i])?)?.check_fingerprint()?
+    }
+    assert Message.decode(std.enc.hex_decode_vec(packets[2])?)?.text(0x802f)? == "https://cydev.ru/"
+    assert Message.decode(std.enc.hex_decode_vec(packets[3])?)?.text(0x802f)? == "http://localhost:3000/"
+}

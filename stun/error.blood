@@ -1,0 +1,25 @@
+/// Error reports why a STUN message or one of its attributes was rejected.
+namespace stun
+
+/// Error is a failure to read, build or authenticate a STUN message.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// NotStun reports bytes without the STUN header bits or magic cookie.
+    NotStun
+    /// UnexpectedEnd reports a message or attribute that is shorter than its stated length.
+    UnexpectedEnd
+    /// MissingAttribute reports that the message does not carry the attribute, with its type.
+    MissingAttribute { kind: u16 }
+    /// InvalidAttribute reports an attribute whose value breaks its format, with its type.
+    InvalidAttribute { kind: u16 }
+    /// TooLong reports a value over the limit of its attribute or of the message, with the attribute type.
+    TooLong { kind: u16 }
+    /// OutOfOrder reports an attribute added where a receiver would ignore it, with its type.
+    OutOfOrder { kind: u16 }
+    /// FingerprintMismatch reports a FINGERPRINT that is not the checksum of the message.
+    FingerprintMismatch
+    /// IntegrityMismatch reports a MESSAGE-INTEGRITY that the key did not produce.
+    IntegrityMismatch
+    /// IntegrityUnavailable reports that the Integrity provider could not compute a code.
+    IntegrityUnavailable
+}

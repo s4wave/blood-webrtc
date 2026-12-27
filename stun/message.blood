@@ -1,0 +1,170 @@
+/// Message holds one STUN message in its wire form with an index of its attributes.
+namespace stun
+
+/// MAGIC_COOKIE marks a packet as STUN in bytes 4 through 7.
+pub const MAGIC_COOKIE: u32 = 0x2112_a442
+
+/// HEADER_SIZE is the size of the fixed message header.
+pub const HEADER_SIZE: u64 = 20
+
+/// ATTRIBUTE_HEADER_SIZE is the size of an attribute's type and length.
+pub const ATTRIBUTE_HEADER_SIZE: u64 = 4
+
+/// MAX_BODY_SIZE is the largest attribute total that the 16-bit length holds in whole words.
+pub const MAX_BODY_SIZE: u64 = 65532
+
+/// DRAFT_XOR_MAPPED_ADDRESS is the type that XOR-MAPPED-ADDRESS had in early drafts and that some servers still send.
+priv const DRAFT_XOR_MAPPED_ADDRESS: u16 = 0x8020
+
+/// Slot locates one attribute in the wire form.
+@derive(Copy)
+priv struct Slot {
+    /// kind is the attribute type.
+    priv kind: u16
+    /// at is the offset of the attribute header.
+    priv at: u64
+    /// len is the value length without padding.
+    priv len: u64
+}
+
+/// Message owns the bytes of one well formed STUN message.
+pub struct Message {
+    /// raw is the wire form, whose header states the real length.
+    priv raw: std.bytes.Bytes
+    /// slots lists the attributes that a receiver may use, in wire order.
+    priv slots: Vec<Slot>
+}
+
+/// is_message reports whether a packet has the header of a STUN message, without checking its attributes.
+pub fn is_message(packet: [u8]) -> bool {
+    packet.len() >= HEADER_SIZE && packet[0] < 64 && std.bytes.load_u32_be(packet, 4) == MAGIC_COOKIE
+}
+
+/// new returns a message without attributes, which the caller gives a fresh random transaction identifier.
+pub fn Message.new(kind: MessageType, transaction_id: [u8; 12]) -> Message requires kind.method <= MAX_METHOD {
+    // Write a header that counts no attributes yet.
+    let raw = std.bytes.Bytes.with_capacity(128)
+    raw.push_u16_be(kind.value())
+    raw.push_u16_be(0)
+    raw.push_u32_be(MAGIC_COOKIE)
+    raw.push_bytes(transaction_id)
+    Message { raw: move raw, slots: [] }
+}
+
+/// decode reads the message at the start of a packet and ignores bytes after it.
+pub fn Message.decode(packet: [u8]) -> Message fails { Error } {
+    // Check the header before trusting the length.
+    if packet.len() < HEADER_SIZE { fail .UnexpectedEnd }
+    if !is_message(packet) { fail .NotStun }
+    let end = HEADER_SIZE + std.bytes.load_u16_be(packet, 2).to_u64()
+    if packet.len() < end { fail .UnexpectedEnd }
+
+    // Index the attributes, which start on 4-byte boundaries.
+    let slots: Vec<Slot> = []
+    let at = HEADER_SIZE
+    while at < end {
+        // Read the attribute header and check that its padded value fits.
+        if end - at < ATTRIBUTE_HEADER_SIZE { fail .UnexpectedEnd }
+        let wire_kind = std.bytes.load_u16_be(packet, at)
+        let kind = if wire_kind == DRAFT_XOR_MAPPED_ADDRESS { ATTR_XOR_MAPPED_ADDRESS } else { wire_kind }
+        let len = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        let next = at + ATTRIBUTE_HEADER_SIZE + padded(len)
+        if next > end { fail .UnexpectedEnd }
+
+        // Leave out the attributes that an attacker could append behind the integrity code.
+        if may_follow(slots, kind) { slots.push(Slot { kind, at, len }) }
+        at = next
+    }
+
+    // Keep the message alone, so that the checksums cover exactly its bytes.
+    let raw = std.bytes.Bytes.with_capacity(end)
+    raw.push_bytes(packet[0..end])
+    Message { raw: move raw, slots: move slots }
+}
+
+/// kind returns the method and class.
+pub fn Message.kind(m: Message) -> MessageType {
+    MessageType.from_value(std.bytes.load_u16_be(m.raw.view_of(), 0))
+}
+
+/// transaction_id returns the 12 bytes that match a response to its request.
+pub fn Message.transaction_id(m: Message) -> [u8] {
+    m.raw.view_range(8, HEADER_SIZE)
+}
+
+/// bytes returns the wire form.
+pub fn Message.bytes(m: Message) -> [u8] {
+    m.raw.view_of()
+}
+
+/// into_vec returns the wire form and consumes the message.
+pub fn Message.into_vec(move m: Message) -> Vec<u8> {
+    let Message { raw, .. } = move m
+    raw.into_vec()
+}
+
+/// attribute_types returns the attribute types in wire order.
+pub fn Message.attribute_types(m: Message) -> Vec<u16> {
+    m.slots.map { slot => slot.kind }
+}
+
+/// contains reports whether the message carries an attribute of this type.
+pub fn Message.contains(m: Message, kind: u16) -> bool {
+    m.slots.any { slot => slot.kind == kind }
+}
+
+/// get returns the value of the first attribute of this type.
+pub fn Message.get(m: Message, kind: u16) -> [u8] fails { Error } {
+    let slot = find(m.slots, kind)?
+    let start = slot.at + ATTRIBUTE_HEADER_SIZE
+    m.raw.view_range(start, start + slot.len)
+}
+
+/// add appends an attribute and pads its value with zeros to a 4-byte boundary.
+pub fn Message.add(mut m: Message, kind: u16, value: [u8]) fails { Error } {
+    // Refuse an attribute that receivers would ignore or that the length cannot count.
+    if !may_follow(m.slots, kind) { fail .OutOfOrder { kind } }
+    let at = m.raw.len()
+    let body = at - HEADER_SIZE + ATTRIBUTE_HEADER_SIZE
+    if value.len() > MAX_BODY_SIZE - ATTRIBUTE_HEADER_SIZE || body + padded(value.len()) > MAX_BODY_SIZE { fail .TooLong { kind } }
+
+    // Append the attribute and its padding.
+    m.raw.push_u16_be(kind)
+    m.raw.push_u16_be(value.len().to_u16())
+    m.raw.push_bytes(value)
+    for _ in value.len()..padded(value.len()) { m.raw.push_byte(0) }
+
+    // Count it in the header.
+    m.raw.put_u16_be(2, (m.raw.len() - HEADER_SIZE).to_u16())
+    m.slots.push(Slot { kind, at, len: value.len() })
+}
+
+/// attribute_start returns the offset of the first attribute of this type, for the checks that cover the bytes before it.
+priv fn attribute_start(m: Message, kind: u16) -> u64 fails { Error } {
+    find(m.slots, kind)?.at
+}
+
+/// find returns the first slot of an attribute type.
+priv fn find(slots: Vec<Slot>, kind: u16) -> Slot fails { Error } {
+    for slot in slots {
+        if slot.kind == kind { return slot }
+    }
+    fail .MissingAttribute { kind }
+}
+
+/// may_follow applies the ordering rules of RFC 8489 sections 14.5 through 14.7 to the next attribute.
+priv fn may_follow(slots: Vec<Slot>, kind: u16) -> bool {
+    // The last slot decides alone, because nothing but a stronger protection ever follows a protecting attribute.
+    if slots.is_empty() { return true }
+    match slots[slots.len() - 1].kind {
+        ATTR_FINGERPRINT => false,
+        ATTR_MESSAGE_INTEGRITY_SHA256 => kind == ATTR_FINGERPRINT,
+        ATTR_MESSAGE_INTEGRITY => kind == ATTR_FINGERPRINT || kind == ATTR_MESSAGE_INTEGRITY_SHA256,
+        _ => true,
+    }
+}
+
+/// padded rounds a value length up to a whole number of 4-byte words.
+priv fn padded(len: u64) -> u64 {
+    (len + 3) & ~3u64
+}

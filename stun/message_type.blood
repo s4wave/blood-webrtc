@@ -1,0 +1,110 @@
+/// MessageType packs a STUN method and class into the first two bytes of a message.
+namespace stun
+
+/// METHOD_BINDING asks a server for the client's address.
+pub const METHOD_BINDING: u16 = 0x001
+
+/// METHOD_ALLOCATE creates a TURN allocation.
+pub const METHOD_ALLOCATE: u16 = 0x003
+
+/// METHOD_REFRESH extends or deletes a TURN allocation.
+pub const METHOD_REFRESH: u16 = 0x004
+
+/// METHOD_SEND carries data from a TURN client to a peer.
+pub const METHOD_SEND: u16 = 0x006
+
+/// METHOD_DATA carries data from a peer to a TURN client.
+pub const METHOD_DATA: u16 = 0x007
+
+/// METHOD_CREATE_PERMISSION lets a peer send through a TURN allocation.
+pub const METHOD_CREATE_PERMISSION: u16 = 0x008
+
+/// METHOD_CHANNEL_BIND binds a TURN channel to a peer.
+pub const METHOD_CHANNEL_BIND: u16 = 0x009
+
+/// METHOD_CONNECT opens a TCP connection to a peer, as RFC 6062 describes.
+pub const METHOD_CONNECT: u16 = 0x00a
+
+/// METHOD_CONNECTION_BIND binds a client connection to a peer connection.
+pub const METHOD_CONNECTION_BIND: u16 = 0x00b
+
+/// METHOD_CONNECTION_ATTEMPT reports a connection from a peer.
+pub const METHOD_CONNECTION_ATTEMPT: u16 = 0x00c
+
+/// MAX_METHOD is the largest value that the 12 method bits hold.
+pub const MAX_METHOD: u16 = 0xfff
+
+/// Class is the role of a message in its transaction.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    /// Request expects a response.
+    Request
+    /// Indication expects no response.
+    Indication
+    /// Success answers a request that succeeded.
+    Success
+    /// Failure answers a request that failed, with an ERROR-CODE attribute.
+    Failure
+}
+
+/// MessageType is the method and class of a message.
+@derive(Copy, Eq)
+pub struct MessageType {
+    /// method is the operation, at most MAX_METHOD.
+    pub method: u16
+    /// class is the role in the transaction.
+    pub class: Class
+}
+
+/// value returns the wire form, which interleaves the class bits with the method bits.
+pub fn MessageType.value(t: MessageType) -> u16 requires t.method <= MAX_METHOD {
+    let class: u16 = match t.class {
+        .Request => 0x000,
+        .Indication => 0x010,
+        .Success => 0x100,
+        .Failure => 0x110,
+    }
+    (t.method & 0x00f) | ((t.method & 0x070) << 1) | ((t.method & 0xf80) << 2) | class
+}
+
+/// from_value reads the wire form and ignores the two leading bits, which are zero in every STUN message.
+pub fn MessageType.from_value(value: u16) -> MessageType {
+    let class: Class = match value & 0x110 {
+        0x000 => .Request,
+        0x010 => .Indication,
+        0x100 => .Success,
+        _ => .Failure,
+    }
+    let method = (value & 0x00f) | ((value >> 1) & 0x070) | ((value >> 2) & 0xf80)
+    MessageType { method, class }
+}
+
+/// method_name returns the registered name of a method.
+pub fn method_name(method: u16) -> Option<str> {
+    match method {
+        0x001 => .Some("Binding"),
+        0x003 => .Some("Allocate"),
+        0x004 => .Some("Refresh"),
+        0x006 => .Some("Send"),
+        0x007 => .Some("Data"),
+        0x008 => .Some("CreatePermission"),
+        0x009 => .Some("ChannelBind"),
+        0x00a => .Some("Connect"),
+        0x00b => .Some("ConnectionBind"),
+        0x00c => .Some("ConnectionAttempt"),
+        _ => .None,
+    }
+}
+
+impl std.Show for MessageType {
+    /// show writes the method name, or its number when unregistered, and the class.
+    fn show(x: Self, mut out: str) {
+        out.push(method_name(x.method) ?? "Method ${x.method}")
+        out.push(match x.class {
+            .Request => " request",
+            .Indication => " indication",
+            .Success => " success response",
+            .Failure => " error response",
+        })
+    }
+}

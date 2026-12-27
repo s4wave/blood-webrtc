@@ -1,0 +1,82 @@
+/// Address attributes carry a transport address, in the clear or masked with the transaction identifier.
+namespace stun
+
+/// FAMILY_V4 marks an IPv4 address.
+priv const FAMILY_V4: u8 = 1
+
+/// FAMILY_V6 marks an IPv6 address.
+priv const FAMILY_V6: u8 = 2
+
+/// add_address appends an attribute with the address in the clear, such as MAPPED-ADDRESS.
+pub fn Message.add_address(mut m: Message, kind: u16, address: std.sys.SocketAddr) fails { Error } {
+    m.add(kind, encode_address(address))?
+}
+
+/// address reads an attribute with the address in the clear.
+pub fn Message.address(m: Message, kind: u16) -> std.sys.SocketAddr fails { Error } {
+    decode_address(kind, m.get(kind)?)?
+}
+
+/// add_xor_address appends an attribute with the masked address, such as XOR-MAPPED-ADDRESS.
+pub fn Message.add_xor_address(mut m: Message, kind: u16, address: std.sys.SocketAddr) fails { Error } {
+    let value = encode_address(address)
+    mask(mut value, m.bytes())
+    m.add(kind, value)?
+}
+
+/// xor_address reads an attribute with the masked address.
+pub fn Message.xor_address(m: Message, kind: u16) -> std.sys.SocketAddr fails { Error } {
+    let value = m.get(kind)?.to_vec()
+    mask(mut value, m.bytes())
+    decode_address(kind, value)?
+}
+
+/// encode_address returns the unmasked value and writes an IPv4 address that is mapped into IPv6 as IPv4.
+priv fn encode_address(address: std.sys.SocketAddr) -> Vec<u8> {
+    // Write the reserved byte, the family and the port.
+    let value = std.bytes.Bytes.with_capacity(20)
+    let mapped = mapped_v4(address)
+    value.push_byte(0)
+    value.push_byte(if address.is_v4() || mapped { FAMILY_V4 } else { FAMILY_V6 })
+    value.push_u16_be(address.port())
+
+    // Write the address in network order.
+    match address.ip() {
+        .V4(ip) => value.push_bytes(ip.octets()),
+        .V6(ip) => {
+            let octets = ip.octets()
+            value.push_bytes(if mapped { octets[12..16] } else { octets[0..16] })
+        }
+    }
+    value.into_vec()
+}
+
+/// decode_address reads an unmasked value and ignores its first byte, as RFC 8489 section 14.1 requires.
+priv fn decode_address(kind: u16, value: [u8]) -> std.sys.SocketAddr fails { Error } {
+    // The family fixes the size.
+    if value.len() < 4 { fail .InvalidAttribute { kind } }
+    let port = std.bytes.load_u16_be(value, 2)
+    if value[1] == FAMILY_V4 && value.len() == 8 {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(value, 4)), port)
+    }
+    if value[1] != FAMILY_V6 || value.len() != 20 { fail .InvalidAttribute { kind } }
+
+    // Copy the 16 octets of an IPv6 address.
+    let octets: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { octets[i] = value[i + 4] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+}
+
+/// mask applies the XOR of RFC 8489 section 14.2 to the port and address, and undoes it when applied again.
+priv fn mask(mut value: Vec<u8>, message: [u8]) {
+    // The port and the address both start at the magic cookie, which the transaction identifier follows.
+    for i in 2..std.num.min(value.len(), 4) { value[i] = value[i] ^ message[i + 2] }
+    for i in 4..std.num.min(value.len(), 20) { value[i] = value[i] ^ message[i] }
+}
+
+/// mapped_v4 reports whether an IPv6 address stands for an IPv4 address.
+priv fn mapped_v4(address: std.sys.SocketAddr) -> bool {
+    let .V6(ip) = address.ip() else { return false }
+    let octets = ip.octets()
+    std.bytes.load_u64_be(octets[0..16], 0) == 0 && std.bytes.load_u32_be(octets[0..16], 8) == 0xffff
+}

@@ -1,0 +1,21 @@
+/// Text attributes carry the credentials and the software description.
+namespace stun
+
+/// MAX_USERNAME_BYTES is the longest USERNAME, which RFC 8489 section 14.3 keeps under 509 bytes and RFC 5389 under 513.
+pub const MAX_USERNAME_BYTES: u64 = 512
+
+/// MAX_TEXT_BYTES is the longest REALM, NONCE, SOFTWARE or error reason.
+pub const MAX_TEXT_BYTES: u64 = 763
+
+/// add_text appends a text attribute and rejects text over the limit of its type.
+pub fn Message.add_text(mut m: Message, kind: u16, text: str) fails { Error } {
+    let limit = if kind == ATTR_USERNAME { MAX_USERNAME_BYTES } else { MAX_TEXT_BYTES }
+    if text.len() > limit { fail .TooLong { kind } }
+    m.add(kind, std.bytes.of_str(text))?
+}
+
+/// text reads a text attribute of any length and rejects bytes that are not UTF-8.
+pub fn Message.text(m: Message, kind: u16) -> str fails { Error } {
+    let value = m.get(kind)?
+    std.text.from_utf8_slice(value) ?? fail .InvalidAttribute { kind }
+}

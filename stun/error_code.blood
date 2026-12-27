@@ -1,0 +1,117 @@
+/// ErrorCode explains why a server refused a request.
+namespace stun
+
+/// CODE_TRY_ALTERNATE asks the client to use the server in ALTERNATE-SERVER.
+pub const CODE_TRY_ALTERNATE: u64 = 300
+
+/// CODE_BAD_REQUEST reports a malformed request.
+pub const CODE_BAD_REQUEST: u64 = 400
+
+/// CODE_UNAUTHORIZED reports missing or wrong credentials.
+pub const CODE_UNAUTHORIZED: u64 = 401
+
+/// CODE_FORBIDDEN reports a request that the server's policy refuses.
+pub const CODE_FORBIDDEN: u64 = 403
+
+/// CODE_UNKNOWN_ATTRIBUTE reports a required attribute that the server does not understand.
+pub const CODE_UNKNOWN_ATTRIBUTE: u64 = 420
+
+/// CODE_ALLOCATION_MISMATCH reports a request for a missing or existing allocation.
+pub const CODE_ALLOCATION_MISMATCH: u64 = 437
+
+/// CODE_STALE_NONCE asks the client to retry with the new nonce.
+pub const CODE_STALE_NONCE: u64 = 438
+
+/// CODE_ROLE_CONFLICT reports that both ICE agents claim the same role.
+pub const CODE_ROLE_CONFLICT: u64 = 487
+
+/// CODE_SERVER_ERROR reports a temporary failure of the server.
+pub const CODE_SERVER_ERROR: u64 = 500
+
+/// ErrorCode is the value of an ERROR-CODE attribute.
+@derive(Eq, Show)
+pub struct ErrorCode {
+    /// code is the number, from 300 through 699.
+    pub code: u64
+    /// reason explains the code to a person.
+    pub reason: str
+}
+
+/// from_code returns the code with the reason phrase that its specification gives it.
+pub fn ErrorCode.from_code(code: u64) -> Option<ErrorCode> {
+    let .Some(reason) = reason_phrase(code) else { return .None }
+    .Some(ErrorCode { code, reason: move reason })
+}
+
+/// reason_phrase returns the registered phrase of an error code.
+pub fn reason_phrase(code: u64) -> Option<str> {
+    match code {
+        300 => .Some("Try Alternate"),
+        400 => .Some("Bad Request"),
+        401 => .Some("Unauthorized"),
+        403 => .Some("Forbidden"),
+        420 => .Some("Unknown Attribute"),
+        437 => .Some("Allocation Mismatch"),
+        438 => .Some("Stale Nonce"),
+        440 => .Some("Address Family not Supported"),
+        441 => .Some("Wrong Credentials"),
+        442 => .Some("Unsupported Transport Protocol"),
+        443 => .Some("Peer Address Family Mismatch"),
+        446 => .Some("Connection Already Exists"),
+        447 => .Some("Connection Timeout or Failure"),
+        486 => .Some("Allocation Quota Reached"),
+        487 => .Some("Role Conflict"),
+        500 => .Some("Server Error"),
+        508 => .Some("Insufficient Capacity"),
+        _ => .None,
+    }
+}
+
+/// add_error_code appends an ERROR-CODE attribute.
+pub fn Message.add_error_code(mut m: Message, error: ErrorCode) fails { Error } {
+    // Check the ranges of RFC 8489 section 14.8.
+    if error.code < 300 || error.code > 699 { fail .InvalidAttribute { kind: ATTR_ERROR_CODE } }
+    if error.reason.len() > MAX_TEXT_BYTES { fail .TooLong { kind: ATTR_ERROR_CODE } }
+
+    // Split the code into its hundreds and the rest.
+    let value = std.bytes.Bytes.with_capacity(4 + error.reason.len())
+    value.push_u16_be(0)
+    value.push_byte((error.code / 100).to_u8())
+    value.push_byte((error.code % 100).to_u8())
+    value.push_str(error.reason)
+    m.add(ATTR_ERROR_CODE, value.view_of())?
+}
+
+/// error_code reads the ERROR-CODE attribute and replaces bytes of the reason that are not UTF-8.
+pub fn Message.error_code(m: Message) -> ErrorCode fails { Error } {
+    // Ignore the reserved bits above the class.
+    let value = m.get(ATTR_ERROR_CODE)?
+    if value.len() < 4 { fail .InvalidAttribute { kind: ATTR_ERROR_CODE } }
+    let class = (value[2] & 7).to_u64()
+    let number = value[3].to_u64()
+    if class < 3 || class > 6 || number > 99 { fail .InvalidAttribute { kind: ATTR_ERROR_CODE } }
+
+    // A garbled reason must not hide the code.
+    let reason = std.bytes.Bytes.with_capacity(value.len())
+    reason.push_bytes(value[4..])
+    ErrorCode { code: class * 100 + number, reason: reason.into_str_lossy() }
+}
+
+/// add_unknown_attributes appends an UNKNOWN-ATTRIBUTES attribute that lists the types.
+pub fn Message.add_unknown_attributes(mut m: Message, kinds: Vec<u16>) fails { Error } {
+    let value = std.bytes.Bytes.with_capacity(kinds.len() * 2)
+    for kind in kinds { value.push_u16_be(kind) }
+    m.add(ATTR_UNKNOWN_ATTRIBUTES, value.view_of())?
+}
+
+/// unknown_attributes reads the types that the UNKNOWN-ATTRIBUTES attribute lists.
+pub fn Message.unknown_attributes(m: Message) -> Vec<u16> fails { Error } {
+    // Each type takes two bytes.
+    let value = m.get(ATTR_UNKNOWN_ATTRIBUTES)?
+    if value.len() % 2 != 0 { fail .InvalidAttribute { kind: ATTR_UNKNOWN_ATTRIBUTES } }
+
+    // Read the types in order.
+    let kinds: Vec<u16> = []
+    for i in 0..value.len() / 2 { kinds.push(std.bytes.load_u16_be(value, i * 2)) }
+    kinds
+}

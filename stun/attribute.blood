@@ -1,0 +1,146 @@
+/// Attribute types name the values that a STUN message carries.
+namespace stun
+
+/// ATTR_MAPPED_ADDRESS states the client's address in the clear.
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001
+
+/// ATTR_USERNAME names the credential of the integrity check.
+pub const ATTR_USERNAME: u16 = 0x0006
+
+/// ATTR_MESSAGE_INTEGRITY carries an HMAC-SHA1 of the message.
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+
+/// ATTR_ERROR_CODE states why a request failed.
+pub const ATTR_ERROR_CODE: u16 = 0x0009
+
+/// ATTR_UNKNOWN_ATTRIBUTES lists the attributes that a server did not understand.
+pub const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000a
+
+/// ATTR_CHANNEL_NUMBER names a TURN channel.
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000c
+
+/// ATTR_LIFETIME states the seconds until a TURN allocation expires.
+pub const ATTR_LIFETIME: u16 = 0x000d
+
+/// ATTR_XOR_PEER_ADDRESS states the address of a TURN peer.
+pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012
+
+/// ATTR_DATA carries TURN application data.
+pub const ATTR_DATA: u16 = 0x0013
+
+/// ATTR_REALM names the realm of a long term credential.
+pub const ATTR_REALM: u16 = 0x0014
+
+/// ATTR_NONCE carries the server's nonce.
+pub const ATTR_NONCE: u16 = 0x0015
+
+/// ATTR_XOR_RELAYED_ADDRESS states the address that a TURN server allocated.
+pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016
+
+/// ATTR_REQUESTED_ADDRESS_FAMILY asks a TURN server for an address family.
+pub const ATTR_REQUESTED_ADDRESS_FAMILY: u16 = 0x0017
+
+/// ATTR_EVEN_PORT asks a TURN server for an even port.
+pub const ATTR_EVEN_PORT: u16 = 0x0018
+
+/// ATTR_REQUESTED_TRANSPORT names the transport of a TURN allocation.
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019
+
+/// ATTR_DONT_FRAGMENT asks a TURN server to set the DF bit.
+pub const ATTR_DONT_FRAGMENT: u16 = 0x001a
+
+/// ATTR_MESSAGE_INTEGRITY_SHA256 carries an HMAC-SHA256 of the message.
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001c
+
+/// ATTR_PASSWORD_ALGORITHM names the algorithm that derived the key.
+pub const ATTR_PASSWORD_ALGORITHM: u16 = 0x001d
+
+/// ATTR_USERHASH carries a hash in place of the username.
+pub const ATTR_USERHASH: u16 = 0x001e
+
+/// ATTR_XOR_MAPPED_ADDRESS states the client's address, masked against rewriting by NATs.
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+
+/// ATTR_RESERVATION_TOKEN claims a reserved TURN port.
+pub const ATTR_RESERVATION_TOKEN: u16 = 0x0022
+
+/// ATTR_PRIORITY states the priority of an ICE candidate.
+pub const ATTR_PRIORITY: u16 = 0x0024
+
+/// ATTR_USE_CANDIDATE nominates an ICE candidate pair.
+pub const ATTR_USE_CANDIDATE: u16 = 0x0025
+
+/// ATTR_CONNECTION_ID names a TURN peer connection.
+pub const ATTR_CONNECTION_ID: u16 = 0x002a
+
+/// ATTR_PASSWORD_ALGORITHMS lists the algorithms that a server accepts.
+pub const ATTR_PASSWORD_ALGORITHMS: u16 = 0x8002
+
+/// ATTR_ALTERNATE_DOMAIN names the domain of an alternate server.
+pub const ATTR_ALTERNATE_DOMAIN: u16 = 0x8003
+
+/// ATTR_SOFTWARE describes the sender's software.
+pub const ATTR_SOFTWARE: u16 = 0x8022
+
+/// ATTR_ALTERNATE_SERVER states the address of another server to try.
+pub const ATTR_ALTERNATE_SERVER: u16 = 0x8023
+
+/// ATTR_FINGERPRINT carries a checksum that marks the packet as STUN.
+pub const ATTR_FINGERPRINT: u16 = 0x8028
+
+/// ATTR_ICE_CONTROLLED states the tie breaker of a controlled ICE agent.
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029
+
+/// ATTR_ICE_CONTROLLING states the tie breaker of a controlling ICE agent.
+pub const ATTR_ICE_CONTROLLING: u16 = 0x802a
+
+/// ATTR_RESPONSE_ORIGIN states the address that sent the response.
+pub const ATTR_RESPONSE_ORIGIN: u16 = 0x802b
+
+/// ATTR_OTHER_ADDRESS states the alternate address of a server.
+pub const ATTR_OTHER_ADDRESS: u16 = 0x802c
+
+/// attribute_name returns the registered name of an attribute type.
+pub fn attribute_name(kind: u16) -> Option<str> {
+    match kind {
+        0x0001 => .Some("MAPPED-ADDRESS"),
+        0x0006 => .Some("USERNAME"),
+        0x0008 => .Some("MESSAGE-INTEGRITY"),
+        0x0009 => .Some("ERROR-CODE"),
+        0x000a => .Some("UNKNOWN-ATTRIBUTES"),
+        0x000c => .Some("CHANNEL-NUMBER"),
+        0x000d => .Some("LIFETIME"),
+        0x0012 => .Some("XOR-PEER-ADDRESS"),
+        0x0013 => .Some("DATA"),
+        0x0014 => .Some("REALM"),
+        0x0015 => .Some("NONCE"),
+        0x0016 => .Some("XOR-RELAYED-ADDRESS"),
+        0x0017 => .Some("REQUESTED-ADDRESS-FAMILY"),
+        0x0018 => .Some("EVEN-PORT"),
+        0x0019 => .Some("REQUESTED-TRANSPORT"),
+        0x001a => .Some("DONT-FRAGMENT"),
+        0x001c => .Some("MESSAGE-INTEGRITY-SHA256"),
+        0x001d => .Some("PASSWORD-ALGORITHM"),
+        0x001e => .Some("USERHASH"),
+        0x0020 => .Some("XOR-MAPPED-ADDRESS"),
+        0x0022 => .Some("RESERVATION-TOKEN"),
+        0x0024 => .Some("PRIORITY"),
+        0x0025 => .Some("USE-CANDIDATE"),
+        0x002a => .Some("CONNECTION-ID"),
+        0x8002 => .Some("PASSWORD-ALGORITHMS"),
+        0x8003 => .Some("ALTERNATE-DOMAIN"),
+        0x8022 => .Some("SOFTWARE"),
+        0x8023 => .Some("ALTERNATE-SERVER"),
+        0x8028 => .Some("FINGERPRINT"),
+        0x8029 => .Some("ICE-CONTROLLED"),
+        0x802a => .Some("ICE-CONTROLLING"),
+        0x802b => .Some("RESPONSE-ORIGIN"),
+        0x802c => .Some("OTHER-ADDRESS"),
+        _ => .None,
+    }
+}
+
+/// is_required reports whether a receiver that does not understand the attribute must reject the message.
+pub fn is_required(kind: u16) -> bool {
+    kind < 0x8000
+}

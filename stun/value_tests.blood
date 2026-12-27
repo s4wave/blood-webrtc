@@ -1,0 +1,95 @@
+namespace stun
+
+/// response returns an empty Binding success response with a fixed transaction identifier.
+priv fn response() -> Message {
+    let id: [u8; 12] = [0x8f, 0x18, 0x41, 0x01, 0x16, 0x70, 0x5f, 0xea, 0xec, 0x0b, 0xa7, 0xab]
+    Message.new(MessageType { method: METHOD_BINDING, class: .Success }, id)
+}
+
+test "addresses survive both encodings" {
+    let texts: Vec<str> = ["213.141.156.236:48583", "[fe80::dc2b:44ff:fe20:6009]:21254", "[::]:0", "255.255.255.255:65535"]
+    for text in texts {
+        let m = response()
+        let address = std.sys.SocketAddr.parse(text)?
+        m.add_xor_address(ATTR_XOR_MAPPED_ADDRESS, address)?
+        m.add_address(ATTR_MAPPED_ADDRESS, address)?
+        let decoded = Message.decode(m.bytes())?
+        assert decoded.xor_address(ATTR_XOR_MAPPED_ADDRESS)? == address
+        assert decoded.address(ATTR_MAPPED_ADDRESS)? == address
+    }
+}
+
+test "a masked address reads as Pion reads it" {
+    let m = response()
+    m.add(ATTR_XOR_MAPPED_ADDRESS, [0, 1, 0x9c, 0xd5, 0xf4, 0x9f, 0x38, 0xae])?
+    assert m.xor_address(ATTR_XOR_MAPPED_ADDRESS)?.text() == "213.141.156.236:48583"
+}
+
+test "an IPv4 address mapped into IPv6 travels as IPv4" {
+    let m = response()
+    m.add_address(ATTR_MAPPED_ADDRESS, std.sys.SocketAddr.parse("[::ffff:192.0.2.1]:80")?)?
+    assert m.get(ATTR_MAPPED_ADDRESS)? == [0, 1, 0, 80, 192, 0, 2, 1]
+}
+
+test "an address must have the size of its family" {
+    let bad: Error = .InvalidAttribute { kind: ATTR_MAPPED_ADDRESS }
+    for length in 0..24u64 {
+        for family in 0..4u64 {
+            // Only 8 bytes of IPv4 and 20 bytes of IPv6 are addresses.
+            let value: Vec<u8> = Vec.filled(length, 9)
+            if length > 1 { value[1] = family.to_u8() }
+            let m = response()
+            m.add(ATTR_MAPPED_ADDRESS, value)?
+            let valid = (family == 1 && length == 8) || (family == 2 && length == 20)
+            let read = try m.address(ATTR_MAPPED_ADDRESS)
+            assert read.is_ok() == valid
+            if !valid { assert read.err() == .Some(bad) }
+        }
+    }
+}
+
+test "text attributes keep their limits" {
+    let m = response()
+    m.add_text(ATTR_USERNAME, "user:name")?
+    m.add_text(ATTR_REALM, "x".repeat(763))?
+    assert m.text(ATTR_USERNAME)? == "user:name"
+    assert (try m.add_text(ATTR_USERNAME, "x".repeat(513))).err() == .Some(.TooLong { kind: ATTR_USERNAME })
+    assert (try m.add_text(ATTR_NONCE, "x".repeat(764))).err() == .Some(.TooLong { kind: ATTR_NONCE })
+    m.add(ATTR_SOFTWARE, [0xff])?
+    assert (try m.text(ATTR_SOFTWARE)).err() == .Some(.InvalidAttribute { kind: ATTR_SOFTWARE })
+}
+
+test "error codes round trip" {
+    let m = response()
+    let .Some(stale) = ErrorCode.from_code(CODE_STALE_NONCE) else { assert false; return }
+    m.add_error_code(stale)?
+    assert m.get(ATTR_ERROR_CODE)?[0..4] == [0, 0, 4, 38]
+    assert Message.decode(m.bytes())?.error_code()? == ErrorCode { code: 438, reason: "Stale Nonce" }
+    assert ErrorCode.from_code(666).is_none()
+}
+
+test "error codes ignore reserved bits and reject bad ranges" {
+    let reserved = response()
+    reserved.add(ATTR_ERROR_CODE, [0, 0, 0xe4, 20, 0xff])?
+    assert reserved.error_code()?.code == CODE_UNKNOWN_ATTRIBUTE
+    let values: Vec<Vec<u8>> = [[1], [0, 0, 2, 0], [0, 0, 7, 0], [0, 0, 4, 100]]
+    for value in values {
+        let m = response()
+        m.add(ATTR_ERROR_CODE, value)?
+        assert (try m.error_code()).err() == .Some(.InvalidAttribute { kind: ATTR_ERROR_CODE })
+    }
+    let m = response()
+    assert (try m.add_error_code(ErrorCode { code: 299, reason: "" })).is_err()
+    assert (try m.add_error_code(ErrorCode { code: 700, reason: "" })).is_err()
+    assert (try m.add_error_code(ErrorCode { code: 400, reason: "x".repeat(764) })).err() == .Some(.TooLong { kind: ATTR_ERROR_CODE })
+}
+
+test "unknown attributes round trip" {
+    let m = response()
+    m.add_unknown_attributes([ATTR_DONT_FRAGMENT, ATTR_CHANNEL_NUMBER])?
+    assert m.get(ATTR_UNKNOWN_ATTRIBUTES)? == [0, 0x1a, 0, 0x0c]
+    assert m.unknown_attributes()? == [ATTR_DONT_FRAGMENT, ATTR_CHANNEL_NUMBER]
+    let odd = response()
+    odd.add(ATTR_UNKNOWN_ATTRIBUTES, [1, 2, 3])?
+    assert (try odd.unknown_attributes()).err() == .Some(.InvalidAttribute { kind: ATTR_UNKNOWN_ATTRIBUTES })
+}

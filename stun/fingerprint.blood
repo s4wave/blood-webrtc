@@ -1,0 +1,30 @@
+/// FINGERPRINT lets a receiver tell STUN from other packets on the same socket.
+namespace stun
+
+/// FINGERPRINT_XOR separates the checksum from a CRC-32 that the application puts in its own packets.
+priv const FINGERPRINT_XOR: u32 = 0x5354_554e
+
+/// FINGERPRINT_SIZE is the size of the whole attribute.
+priv const FINGERPRINT_SIZE: u64 = 8
+
+/// add_fingerprint appends the FINGERPRINT attribute, which must be the last.
+pub fn Message.add_fingerprint(mut m: Message) fails { Error } {
+    // The checksum covers a header that already counts the attribute.
+    let covered = covered_bytes(m, ATTR_FINGERPRINT, m.bytes().len(), FINGERPRINT_SIZE)?
+    let value = std.bytes.Bytes.with_capacity(4)
+    value.push_u32_be(std.hash.crc32(covered) ^ FINGERPRINT_XOR)
+    m.add(ATTR_FINGERPRINT, value.view_of())?
+}
+
+/// check_fingerprint fails unless the last attribute is the FINGERPRINT of the message.
+pub fn Message.check_fingerprint(m: Message) fails { Error } {
+    // Only a final FINGERPRINT covers the whole message.
+    let value = m.get(ATTR_FINGERPRINT)?
+    if value.len() != 4 { fail .InvalidAttribute { kind: ATTR_FINGERPRINT } }
+    let start = attribute_start(m, ATTR_FINGERPRINT)?
+    if start + FINGERPRINT_SIZE != m.bytes().len() { fail .FingerprintMismatch }
+
+    // The header already counts the attribute.
+    let expected = std.hash.crc32(m.bytes()[0..start]) ^ FINGERPRINT_XOR
+    if std.bytes.load_u32_be(value, 0) != expected { fail .FingerprintMismatch }
+}

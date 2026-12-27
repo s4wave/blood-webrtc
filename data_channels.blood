@@ -1,0 +1,40 @@
+/// The functions in this file use the data channels of a connection. Each channel has a number that never changes.
+namespace blood_webrtc
+
+/// create_data_channel makes a channel and returns its number. Without an exchange so far, NegotiationNeeded follows.
+///
+/// Give an id for a channel that the remote application makes under the same id. Otherwise the remote peer learns of the channel by itself.
+pub fn PeerConnection.create_data_channel(pc: PeerConnection, options: datachannel.Options, negotiated: Option<u16>) -> u64
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.create_data_channel(options, negotiated, std.sys.Clock.now()) }?
+}
+
+/// data_channel returns a snapshot of a channel, or none if it never was or closed long ago.
+pub fn PeerConnection.data_channel(pc: PeerConnection, channel: u64) -> Option<peer.DataChannel> {
+    pc.core.with_mutex { mut c => c.connection.data_channel(channel) }
+}
+
+/// send_text queues a text on an open channel.
+pub fn PeerConnection.send_text(pc: PeerConnection, channel: u64, text: str) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.send_data(channel, true, std.bytes.of_str(text), std.sys.Clock.now()) }?
+}
+
+/// send queues bytes on an open channel.
+pub fn PeerConnection.send(pc: PeerConnection, channel: u64, data: [u8]) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.send_data(channel, false, data.to_vec(), std.sys.Clock.now()) }?
+}
+
+/// buffered_amount returns the bytes of a channel that the remote peer has not acknowledged.
+pub fn PeerConnection.buffered_amount(pc: PeerConnection, channel: u64) -> u64 { pc.core.with_mutex { mut c => c.connection.buffered_amount(channel) } }
+
+/// set_buffered_amount_low_threshold chooses the queue size in bytes at which BufferedAmountLow comes. It starts at zero.
+pub fn PeerConnection.set_buffered_amount_low_threshold(pc: PeerConnection, channel: u64, threshold: u64) fails { rtcerr.Error } {
+    let changed = pc.core.with_mutex { mut c => try c.connection.set_low_threshold(channel, threshold) }
+    changed?
+}
+
+/// close_data_channel closes a channel after its queued messages. Another call does nothing.
+pub fn PeerConnection.close_data_channel(pc: PeerConnection, channel: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.close_data_channel(channel, std.sys.Clock.now()) }?
+}
+

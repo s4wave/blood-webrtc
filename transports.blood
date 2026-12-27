@@ -1,0 +1,71 @@
+/// The types in this file are snapshots of the transports below a connection. There is one of each, because all media shares them.
+namespace blood_webrtc
+
+/// IceGatherer is the search for local candidates.
+@derive(Eq, Show)
+pub struct IceGatherer {
+    /// state is its progress.
+    pub state: peer.IceGatheringState
+    /// candidates lists what it found so far.
+    pub candidates: Vec<ice.Candidate>
+}
+
+/// IceTransport is the path to the remote peer.
+@derive(Eq, Show)
+pub struct IceTransport {
+    /// state is its progress.
+    pub state: ice.State
+    /// is_controlling reports whether this peer selects the pair, or none before the checks have started.
+    pub is_controlling: Option<bool>
+    /// selected is the pair that carries the datagrams.
+    pub selected: Option<peer.CandidatePair>
+}
+
+/// DtlsTransport is the protection of the path.
+@derive(Copy, Eq, Show)
+pub struct DtlsTransport {
+    /// state is its progress.
+    pub state: peer.DtlsState
+    /// role is the side of this peer in the handshake, once the peers have settled it.
+    pub role: Option<dtls.Role>
+}
+
+/// SctpTransport is the association that carries the data channels.
+@derive(Copy, Eq, Show)
+pub struct SctpTransport {
+    /// state is its progress.
+    pub state: peer.SctpState
+    /// max_message_size is the largest message that the remote peer takes.
+    pub max_message_size: u64
+    /// max_channels is the number of channels that can be open at once.
+    pub max_channels: u16
+}
+
+/// ice_gatherer returns the search for local candidates.
+pub fn PeerConnection.ice_gatherer(pc: PeerConnection) -> IceGatherer {
+    pc.core.with_mutex { mut c =>
+        let transport = c.connection.ice_transport()
+        IceGatherer { state: transport.gathering_state(), candidates: transport.local_candidates().to_vec() }
+    }
+}
+
+/// ice_transport returns the path to the remote peer.
+pub fn PeerConnection.ice_transport(pc: PeerConnection) -> IceTransport {
+    pc.core.with_mutex { mut c =>
+        let transport = c.connection.ice_transport()
+        IceTransport { state: transport.state(), is_controlling: transport.is_controlling(), selected: transport.selected_pair().to_owned() }
+    }
+}
+
+/// dtls_transport returns the protection of the path.
+pub fn PeerConnection.dtls_transport(pc: PeerConnection) -> DtlsTransport {
+    pc.core.with_mutex { mut c => DtlsTransport { state: c.connection.dtls_state(), role: c.connection.dtls_role() } }
+}
+
+/// sctp_transport returns the association that carries the data channels.
+pub fn PeerConnection.sctp_transport(pc: PeerConnection) -> SctpTransport {
+    pc.core.with_mutex { mut c =>
+        SctpTransport { state: c.connection.sctp_state(), max_message_size: c.connection.max_message_size(), max_channels: sctp.MAX_STREAMS }
+    }
+}
+

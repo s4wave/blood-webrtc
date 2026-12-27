@@ -1,0 +1,149 @@
+/// Core is what the tasks of an application and the task of a connection share behind one lock.
+namespace blood_webrtc
+
+/// MAX_UNREAD is how many events an application may leave unread. Beyond it media is lost and the connection takes no more datagrams.
+priv const MAX_UNREAD: u64 = 4096
+
+/// NEVER is the time of a timer that is off.
+priv const NEVER: u64 = std.u64.MAX
+
+/// Core joins the state machine of a connection with its ICE agent.
+priv linear struct Core {
+    /// connection is the state machine.
+    priv connection: peer.Connection
+    /// configuration holds the wishes of the application.
+    priv configuration: Configuration
+    /// agent is the configuration of the ICE agent.
+    priv agent: ice_net.Config
+    /// unresolved lists the servers without an address.
+    priv unresolved: Vec<str>
+    /// network holds the ICE agent while it runs, so it has at most one item.
+    priv network: Vec<ice_net.Endpoint>
+    /// handles counts the handles of the application.
+    priv handles: u64
+    /// has_task reports that a task serves the connection.
+    priv has_task: bool
+    /// has_agent reports that the ICE agent has not told its end.
+    priv has_agent: bool
+    /// is_closing reports that the application no longer waits for data.
+    priv is_closing: bool
+    /// is_over reports that nothing more happens.
+    priv is_over: bool
+    /// wakes_at is the time until which the task sleeps.
+    priv wakes_at: u64
+    /// events holds what the application has not read.
+    priv events: std.sync.Shared<std.sync.Channel<peer.Event>>
+    /// reports is the way into it.
+    priv reports: std.sync.Sink<peer.Event>
+    /// room gets an item when the application has read enough events, or when the task has to look at its timer.
+    priv room: std.sync.Shared<std.sync.Channel<()>>
+    /// ended opens when nothing more happens.
+    priv ended: std.sync.Shared<std.sync.Latch>
+}
+
+/// new_core joins a state machine that has not negotiated with the configuration of its ICE agent.
+priv fn new_core(move connection: peer.Connection, move configuration: Configuration, move agent: ice_net.Config, unresolved: [str]) -> Core {
+    let events: std.sync.Channel<peer.Event> = std.sync.Channel.unbounded()
+    let reports = events.sink()
+    Core {
+        connection: move connection, configuration: move configuration, agent: move agent, unresolved: unresolved.to_vec(), network: Vec.new_linear(),
+        handles: 1, has_task: false, has_agent: false, is_closing: false, is_over: false, wakes_at: NEVER, events: std.sync.Shared.new(move events),
+        reports: move reports, room: std.sync.Shared.new(std.sync.Channel.new(1)), ended: std.sync.Shared.new(std.sync.Latch.new(1)),
+    }
+}
+
+/// free_core releases what a connection owns.
+priv fn free_core(move c: Core) needs { blood_crypto.Native } {
+    // The agent ends by itself once nobody holds its handle.
+    let Core { connection, network, events, reports, room, ended, .. } = move c
+    network.drain_with { move endpoint => endpoint.close() }
+    connection.free()
+    reports.release()
+    release_queue(move events)
+    release_queue(move room)
+    ended.release()
+}
+
+/// release_queue gives up one use of a queue.
+priv fn release_queue<T: std.Portable>(move queue: std.sync.Shared<std.sync.Channel<T>>) { queue.release_with { move last => last.release() } }
+
+/// carry_out does what the state machine asks for, tells the application, and wakes the task if a timer comes earlier than it knows.
+priv fn carry_out(mut c: Core, now: u64) needs { blood_crypto.Native } {
+    // An agent that has ended takes the connection with it.
+    loop {
+        let effects = c.connection.take_effects()
+        if effects.is_empty() { break }
+        let is_lost = false
+        for effect in move effects { if (try pass_effect(mut c, move effect)).is_err() { is_lost = true } }
+        if is_lost { c.connection.close(now) }
+    }
+    publish(mut c)
+    if c.connection.state() == .Closed && !c.has_task { end(mut c) }
+
+    // A sleeping task learns of an earlier timer.
+    let next = c.connection.next_deadline(now) ?? NEVER
+    if next < c.wakes_at { wake(mut c, next) }
+}
+
+/// wake makes the task look at its timer.
+priv fn wake(mut c: Core, next: u64) {
+    c.wakes_at = next
+    if c.network.len_linear() > 0 { c.network[0].wake() }
+    note_room(c.room)
+}
+
+/// note_room lets a task go on that waits for the application. One note is enough.
+priv fn note_room(room: std.sync.Shared<std.sync.Channel<()>>) {
+    let _ = room.with { queue => queue.try_send(()) }
+}
+
+/// pass_effect hands one effect to the ICE agent.
+priv fn pass_effect(mut c: Core, move effect: peer.Effect) fails { ice_net.Error } {
+    // Without an agent there is nobody to tell.
+    if c.network.len_linear() == 0 { return }
+    match move effect {
+        .Transmit(packet) => c.network[0].send(move packet)?,
+        .Gather => c.network[0].gather()?,
+        .StartIce { controlling, remote } => c.network[0].start(controlling, move remote)?,
+        .RestartIce(local) => c.network[0].restart_with(move local)?,
+        .AddCandidate(candidate) => c.network[0].add_remote(move candidate)?,
+        .CloseIce => {
+            let last = std.mem.replace(mut c.network, Vec.new_linear())
+            last.drain_with { move endpoint => endpoint.close() }
+        }
+    }
+}
+
+/// publish passes the events to the application in their order. Only media may get lost.
+priv fn publish(mut c: Core) {
+    for event in move c.connection.take_events() {
+        let is_media = event is .Media { .. } || event is .Control(_)
+        let is_full = is_media && c.events.with { queue => queue.len() >= MAX_UNREAD }
+        if !is_full { let _ = c.reports.try_send(move event) }
+    }
+}
+
+/// end lets everybody go who waits for the connection.
+priv fn end(mut c: Core) {
+    if c.is_over { return }
+    c.is_over = true
+    c.reports.close()
+    c.ended.with { latch => latch.count_down() }
+}
+
+/// take_event passes an event of the ICE agent to the state machine.
+priv fn take_event(mut c: Core, move event: ice_net.Event, now: u64) needs { blood_crypto.Native } {
+    match move event {
+        .Candidate(candidate) => c.connection.local_candidate(move candidate),
+        .GatheringDone => c.connection.gathering_done(),
+        .State(.Closed) => {
+            c.has_agent = false
+            c.connection.close(now)
+        }
+        .State(state) => c.connection.ice_state(state),
+        .Selected { local, remote } => c.connection.selected(move local, move remote, now),
+        .Data(packet) => c.connection.receive(move packet, now),
+        .Woken => {}
+    }
+}
+

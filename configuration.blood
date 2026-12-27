@@ -1,0 +1,84 @@
+/// Configuration describes one connection, with the names of the WebRTC specification.
+namespace blood_webrtc
+
+/// CERTIFICATE_DAYS is how long a generated certificate is valid, as the WebRTC specification defines.
+priv const CERTIFICATE_DAYS: u32 = 30
+
+/// IceTransportPolicy limits the candidates of a connection.
+@derive(Copy, Eq, Show)
+pub enum IceTransportPolicy {
+    /// All uses every candidate.
+    All
+    /// Relay uses nothing but TURN servers, which hides the addresses of this machine from the remote peer.
+    Relay
+}
+
+/// RtcpMuxPolicy says whether RTP and RTCP share a port.
+@derive(Copy, Eq, Show)
+pub enum RtcpMuxPolicy {
+    /// Require refuses a remote peer that wants two ports.
+    Require
+    /// Negotiate would open a second port if the remote peer wants one. This implementation does not support it.
+    Negotiate
+}
+
+/// IceServer is a STUN or TURN server.
+@derive(Eq)
+pub struct IceServer {
+    /// urls lists the ways to reach it, such as "stun:stun.example.org:3478" and "turn:turn.example.org?transport=tcp".
+    pub urls: Vec<str>
+    /// username names the account on a TURN server.
+    pub username: str = ""
+    /// credential is the password of the account.
+    pub credential: str = ""
+}
+
+/// Certificate identifies this peer to the remote one.
+@derive(Eq)
+pub struct Certificate {
+    /// certificate_pem is the certificate.
+    pub certificate_pem: Vec<u8>
+    /// key_pem is its private key.
+    pub key_pem: Vec<u8>
+}
+
+/// Configuration holds the wishes of an application for one connection.
+@derive(Eq)
+pub struct Configuration {
+    /// ice_servers lists the servers that find or relay a path.
+    pub ice_servers: Vec<IceServer> = []
+    /// ice_transport_policy limits the candidates.
+    pub ice_transport_policy: IceTransportPolicy = IceTransportPolicy.All
+    /// bundle_policy says how a first offer treats a remote peer that cannot share one transport.
+    pub bundle_policy: peer.BundlePolicy = peer.BundlePolicy.Balanced
+    /// rtcp_mux_policy says whether RTP and RTCP share a port.
+    pub rtcp_mux_policy: RtcpMuxPolicy = RtcpMuxPolicy.Require
+    /// certificates holds the certificate of this peer. Without one the connection generates its own.
+    pub certificates: Vec<Certificate> = []
+    /// always_negotiates_data offers data channels before the application makes one.
+    pub always_negotiates_data: bool = false
+}
+
+/// generate_certificate returns a new certificate for several connections, which lets the remote peer recognize this one.
+pub fn generate_certificate() -> Certificate needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let made = try blood_crypto.ecdsa_self_signed(CERTIFICATE_DAYS)
+    match move made {
+        .Ok(pair) => Certificate { certificate_pem: pair.certificate_pem.clone(), key_pem: pair.key_pem.clone() },
+        .Err(_) => { fail .Operation("no certificate could be generated") },
+    }
+}
+
+/// check_configuration refuses what this implementation cannot do.
+priv fn check_configuration(c: Configuration) fails { rtcerr.Error } {
+    if c.rtcp_mux_policy == .Negotiate { fail .NotSupported("RTP and RTCP always share a port") }
+    if c.certificates.len() > 1 { fail .NotSupported("a connection has one certificate") }
+    for server in c.ice_servers { for url in server.urls { let _ = read_server_url(server, url)? } }
+}
+
+/// check_change refuses new values for what stays the same for the life of a connection.
+priv fn check_change(old: Configuration, new: Configuration) fails { rtcerr.Error } {
+    check_configuration(new)?
+    if !new.certificates.is_empty() && new.certificates != old.certificates { fail .InvalidModification("the certificate cannot change") }
+    if new.bundle_policy != old.bundle_policy { fail .InvalidModification("the bundle policy cannot change") }
+}
+

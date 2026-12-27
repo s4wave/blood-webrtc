@@ -1,0 +1,109 @@
+/// The functions in this file send and receive media. Each transceiver has a number that never changes.
+namespace blood_webrtc
+
+/// add_track sends a track over a transceiver that has none, or over a new one, and returns the number of the transceiver.
+///
+/// The track sends after the next exchange. Then bind it.
+pub fn PeerConnection.add_track(pc: PeerConnection, info: media_pipeline.track.TrackInfo) -> u64
+    needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    let random = random_bytes(peer.TRACK_RANDOM_BYTES)?
+    act(pc) { mut c => try c.connection.add_track(info.clone(), random) }?
+}
+
+/// add_layer sends a track over a certain transceiver, or adds a simulcast layer to it.
+pub fn PeerConnection.add_layer(pc: PeerConnection, transceiver: u64, info: media_pipeline.track.TrackInfo)
+    needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    let random = random_bytes(peer.TRACK_RANDOM_BYTES)?
+    act(pc) { mut c => try c.connection.add_layer(transceiver, info.clone(), random) }?
+}
+
+/// remove_track stops sending over a transceiver. Unbind its track first.
+pub fn PeerConnection.remove_track(pc: PeerConnection, transceiver: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.remove_track(transceiver) }?
+}
+
+/// add_transceiver prepares to send or receive media of a kind and returns the number of the transceiver.
+pub fn PeerConnection.add_transceiver(pc: PeerConnection, kind: media_engine.MediaKind, direction: sdp.Direction) -> u64
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.add_transceiver(kind, direction) }?
+}
+
+/// set_direction changes what this peer wants from the next exchange on.
+pub fn PeerConnection.set_direction(pc: PeerConnection, transceiver: u64, direction: sdp.Direction)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.set_direction(transceiver, direction) }?
+}
+
+/// set_codec_preferences orders and limits the codecs of a transceiver, and an empty list allows all of them.
+pub fn PeerConnection.set_codec_preferences(pc: PeerConnection, transceiver: u64, codecs: Vec<media_engine.Codec>)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.set_codec_preferences(transceiver, codecs.clone()) }?
+}
+
+/// stop_transceiver ends a transceiver for good.
+pub fn PeerConnection.stop_transceiver(pc: PeerConnection, transceiver: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.stop_transceiver(transceiver) }?
+}
+
+/// transceivers returns a snapshot of all transceivers with their senders and receivers.
+pub fn PeerConnection.transceivers(pc: PeerConnection) -> Vec<media_pipeline.Transceiver> {
+    pc.core.with_mutex { mut c => c.connection.transceivers().to_vec() }
+}
+
+/// bind_track lets a track send a layer that the peers have settled.
+pub fn PeerConnection.bind_track<T: media_pipeline.track.TrackLocal>(pc: PeerConnection, transceiver: u64, layer: u64, mut source: T) fails { rtcerr.Error } {
+    let found = pc.core.with_mutex { mut c => try c.connection.binding(transceiver, layer) }
+    let bound = try source.bind(found?)
+    if bound is .Err(e) { fail from_track(e) }
+}
+
+/// unbind_track ends what bind_track began and reports whether the track was bound.
+pub fn PeerConnection.unbind_track<T: media_pipeline.track.TrackLocal>(pc: PeerConnection, transceiver: u64, layer: u64, mut source: T) -> bool {
+    let transceivers = pc.transceivers()
+    if transceiver >= transceivers.len() || layer >= transceivers[transceiver].sender().encodings().len() { return false }
+    source.unbind(pc.number, transceivers[transceiver].sender().encodings()[layer].numbers.ssrc)
+}
+
+/// write_sample sends a frame of a track over this connection. Other connections of the track miss it, so use write_packets for several.
+pub fn PeerConnection.write_sample(pc: PeerConnection, mut source: media_pipeline.track.StaticSample, sample: media_pipeline.track.Sample)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    let packets = media_pipeline.track.PacketBuffer.new()
+    let split: Option<()> = try source.write_sample(sample, mut packets, 0)
+    if split.is_none() { fail .Operation("the frame does not fit its codec") }
+    pc.write_packets(packets)?
+}
+
+/// write_rtp sends a packet of a track over this connection.
+pub fn PeerConnection.write_rtp(pc: PeerConnection, source: media_pipeline.track.StaticRtp, packet: rtp.Packet)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    let packets = media_pipeline.track.PacketBuffer.new()
+    let copied: Option<()> = try source.write_rtp(packet.clone(), mut packets, 0)
+    if copied.is_none() { fail .Operation("the packet could not be copied") }
+    pc.write_packets(packets)?
+}
+
+/// write_packets sends what tracks have written for this connection. Give the same buffer to every connection of a track.
+pub fn PeerConnection.write_packets(pc: PeerConnection, packets: media_pipeline.track.PacketBuffer)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.write_packets(packets, std.sys.Clock.now()) }?
+}
+
+/// from_track translates an error of a track.
+priv fn from_track(e: media_pipeline.track.Error) -> rtcerr.Error {
+    match e {
+        .UnsupportedCodec => .InvalidAccess("the track has another codec than the transceiver"),
+        .NoPayloader => .NotSupported("the codec has no payloader"),
+        .NotBound => .InvalidState("the layer does not send"),
+    }
+}
+
+/// write_rtcp sends control packets in one datagram.
+pub fn PeerConnection.write_rtcp(pc: PeerConnection, packets: [rtcp.Packet]) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.write_rtcp(packets, std.sys.Clock.now()) }?
+}
+
+/// request_key_frame asks the remote peer for a picture that does not depend on lost ones.
+pub fn PeerConnection.request_key_frame(pc: PeerConnection, transceiver: u64, track: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.request_key_frame(transceiver, track, std.sys.Clock.now()) }?
+}
+

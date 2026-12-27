@@ -1,0 +1,273 @@
+/// The tests in this file connect two connections of this package over real sockets.
+namespace blood_webrtc
+
+/// TestHash computes the key of a TURN account, which these tests do not have.
+priv layer TestHash: turn.PasswordHash {
+    fn md5(_text: [u8]) -> Vec<u8> { [] }
+}
+
+/// PATIENCE bounds each wait, in nanoseconds.
+priv const PATIENCE: u64 = 20_000_000_000
+
+/// Party is one side of a test with everything that it learned.
+priv linear struct Party {
+    /// pc is the connection.
+    priv pc: PeerConnection
+    /// events lists what it reported.
+    priv events: Vec<peer.Event>
+}
+
+/// listen notes the events of one side and passes its candidates to the other one.
+priv fn listen(mut p: Party, other: Party) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    // Take what is there, and then let the other side have its turn.
+    let wait: u64 = 1_000_000
+    while (try p.pc.recv(wait)) is .Ok(event) {
+        wait = 0
+        if event is .CandidateFound { candidate } { if other.pc.signaling_state() != .Closed { other.pc.add_ice_candidate(candidate)? } }
+        p.events.push(move event)
+    }
+}
+
+/// until runs both sides until a condition holds.
+priv fn until(mut a: Party, mut b: Party, condition: (Party, Party) -> bool) -> bool needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while !condition(a, b) {
+        if std.sys.Clock.now() > end { return false }
+        listen(mut a, b)?
+        listen(mut b, a)?
+    }
+    true
+}
+
+/// exchange lets the first side offer and the second one answer. The descriptions leave without candidates.
+priv fn exchange(a: Party, b: Party, options: peer.OfferOptions)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    // Candidates follow only when both sides have both descriptions.
+    let offer = a.pc.create_offer(options)?
+    b.pc.set_remote_description(offer)?
+    let answer = b.pc.create_answer()?
+    a.pc.set_local_description(offer)?
+    b.pc.set_local_description(answer)?
+    a.pc.set_remote_description(answer)?
+}
+
+/// is_connected reports whether both sides are connected.
+priv fn is_connected(a: Party, b: Party) -> bool { a.pc.connection_state() == .Connected && b.pc.connection_state() == .Connected }
+
+/// messages counts the messages of a channel.
+priv fn messages(p: Party, number: u64) -> u64 { p.events.count { e => e is .DataChannelMessage { channel, .. } && channel == number } }
+
+/// open_api opens an Api on the loopback.
+priv fn open_api() -> std.sync.Mutex<Api> needs { std.sys.Net } fails { std.sys.IoError } {
+    let settings = SettingEngine { udp_addresses: [std.sys.SocketAddr.localhost(0)], queries_mdns: false }
+    open(ApiConfig { settings: move settings })?
+}
+
+/// free_party releases a side.
+priv fn free_party(move p: Party) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    let Party { pc, .. } = move p
+    pc.free()
+}
+
+/// with_parties runs a conversation between two connections, each of which has sockets of its own.
+@inline
+priv fn with_parties<E>(talk: (mut Party, mut Party) -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    fails { E, rtcerr.Error, std.sys.IoError } {
+    // The sockets close after the tasks that use them.
+    let left = open_api()?
+    defer close(move left)
+    let right = open_api()?
+    defer close(move right)
+    scope {
+        let serving_left = fork { serve(left) }
+        let serving_right = fork { serve(right) }
+        defer std.tasks.Task.join_ok(move serving_left)
+        defer std.tasks.Task.join_ok(move serving_right)
+        defer stop(left)
+        defer stop(right)
+        let a = Party { pc: new_peer_connection(left, Configuration {})?, events: [] }
+        defer free_party(move a)
+        let b = Party { pc: new_peer_connection(right, Configuration {})?, events: [] }
+        defer free_party(move b)
+        talk(mut a, mut b)?
+    }
+}
+
+test "data channels work over real sockets and end on both sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<rtcerr.Error> { mut a, mut b =>
+            // The candidates follow the descriptions.
+            let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+            assert a.pc.signaling_state() == .Stable && a.pc.local_description() == .None
+            exchange(a, b, peer.OfferOptions {})?
+            assert until(mut a, mut b) { a, b => is_connected(a, b) && b.events.contains(.DataChannelAnnounced { channel: 0 }) }?
+            assert a.pc.data_channel(chat).map({ move c => c.state() }) == .Some(.Open) && a.pc.data_channel(7).is_none()
+            assert b.pc.data_channel(0).map({ move c => c.options().label.clone() }) == .Some("chat") && a.pc.can_trickle_ice_candidates() == .Some(true)
+
+            // A burst in both directions arrives in full.
+            for i in 0..200u64 {
+                a.pc.send(chat, Vec.filled(5000, i.to_u8()))?
+                b.pc.send_text(0, "text $i")?
+            }
+            assert until(mut a, mut b) { a, b => messages(a, 0) == 200 && messages(b, 0) == 200 }?
+            assert b.events.contains(.DataChannelMessage { channel: 0, is_text: false, data: Vec.filled(5000, 199u8) })
+
+            // Every transport shows its state.
+            let path = a.pc.ice_transport()
+            assert path.state == .Connected && path.is_controlling == .Some(true) && path.selected.is_some() && a.pc.ice_gatherer().state == .Complete
+            assert a.pc.dtls_transport() == DtlsTransport { state: .Connected, role: .Some(.Server) } && a.pc.sctp_transport().state == .Connected
+            let report = a.pc.get_stats()
+            assert report.of_kind("candidate-pair").len() == 1 && report.of_kind("data-channel").len() == 1 && report.at > 1_700_000_000_000_000_000
+
+            // The remote side learns of the end.
+            a.pc.close()
+            a.pc.close()
+            assert until(mut a, mut b) { _, b => b.pc.connection_state() == .Closed }?
+            assert b.events.contains(.DataChannelClosed { channel: 0 }) || (try b.pc.recv(PATIENCE)).is_ok()
+        }?
+    }
+}
+
+test "a graceful close waits for the queue and ends the task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<rtcerr.Error> { mut a, mut b =>
+            let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+            exchange(a, b, peer.OfferOptions {})?
+            assert until(mut a, mut b) { a, _ => a.events.contains(.DataChannelOpened { channel: 0 }) }?
+            for i in 0..100u64 { a.pc.send(chat, Vec.filled(10000, i.to_u8()))? }
+            assert a.pc.graceful_close() && a.pc.connection_state() == .Closed
+
+            // Everything was delivered, and both queues end.
+            assert until(mut a, mut b) { _, b => messages(b, 0) == 100 && b.pc.connection_state() == .Closed }?
+            assert (try a.pc.recv(PATIENCE)) == .Err(.Closed) && b.pc.graceful_close() && (try a.pc.send(chat, [1])).is_err()
+            let more = try a.pc.create_offer(peer.OfferOptions {})
+            assert more.is_err()
+        }?
+
+        // A connection that never negotiated has nothing to wait for.
+        with_parties<rtcerr.Error> { mut a, mut b =>
+            assert a.pc.graceful_close() && (try a.pc.recv(0)) == .Ok(.ConnectionStateChanged { state: .Closed }) && (try a.pc.recv(0)) == .Err(.Closed)
+            let _ = b.pc.create_offer(peer.OfferOptions {})?
+        }?
+    }
+}
+
+/// fill_queue waits until the second side has as many unread events as it may.
+priv fn fill_queue(a: Party, b: Party) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while b.pc.events.with({ queue => queue.len() < MAX_UNREAD }) && std.sys.Clock.now() < end { let _ = try a.pc.recv(1_000_000) }
+}
+
+test "an application that does not read makes the sender wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<rtcerr.Error> { mut a, mut b =>
+            // The unread events stop at the limit, although much more is on the way.
+            let chat = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+            exchange(a, b, peer.OfferOptions {})?
+            assert until(mut a, mut b) { a, _ => a.events.contains(.DataChannelOpened { channel: 0 }) }?
+            for i in 0..20_000u64 { a.pc.send(chat, [(i >> 8).to_u8(), (i & 255).to_u8()])? }
+            fill_queue(a, b)
+            let unread = b.pc.events.with { queue => queue.len() }
+            assert unread >= MAX_UNREAD && unread < 20_000
+
+            // Everything arrives in order once it reads again.
+            b.events.clear()
+            assert until(mut a, mut b) { _, b => messages(b, 0) == 20_000 }?
+            assert b.events[b.events.len() - 1] == .DataChannelMessage { channel: 0, is_text: false, data: [78, 31] }
+
+            // A close does not depend on the reader either.
+            for _ in 0..20_000 { a.pc.send(chat, [1])? }
+            fill_queue(a, b)
+            assert b.pc.graceful_close()
+        }?
+    }
+}
+
+/// camera returns the name of a video track.
+priv fn camera() -> media_pipeline.track.TrackInfo {
+    media_pipeline.track.TrackInfo { id: "camera", stream_id: "home", codec: media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 } }
+}
+
+test "media, a renegotiation, a rollback and an ICE restart work over real sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<media_pipeline.track.Error> { mut a, mut b =>
+            // Connect with data first and add a camera later.
+            let _ = a.pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+            exchange(a, b, peer.OfferOptions {})?
+            assert until(mut a, mut b) { a, b => is_connected(a, b) }?
+            let sender = b.pc.add_track(camera())?
+            assert until(mut a, mut b) { _, b => b.events.contains(.NegotiationNeeded) }?
+
+            // The first offer goes back.
+            b.pc.set_local_description(b.pc.create_offer(peer.OfferOptions { ice_restart: true })?)?
+            assert b.pc.pending_local_description().is_some() && b.pc.current_local_description().is_some()
+            b.pc.set_local_description(jsep.SessionDescription { kind: .Rollback })?
+            assert b.pc.pending_local_description().is_none() && b.pc.signaling_state() == .Stable
+            exchange(b, a, peer.OfferOptions {})?
+            let source = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 65530, timestamp: 1 })?
+            b.pc.bind_track(sender, 0, mut source)?
+            for i in 0..50u8 {
+                b.pc.write_sample(mut source, media_pipeline.track.Sample { data: [16, i, 1, 2], duration: 20_000_000 })?
+                listen(mut a, b)?
+            }
+            assert until(mut a, mut b) { a, _ => (a.events.count { e => e is .Media { .. } }) == 50 }?
+            assert a.pc.transceivers()[0].receiver().tracks()[0].id == "camera" && a.events.contains(.TrackStarted { transceiver: 0, track: 0 })
+            a.pc.request_key_frame(0, 0)?
+            assert until(mut a, mut b) { _, b => b.events.any { e => e is .Control(_) } }?
+
+            // Media goes on after a restart over a new session.
+            let old = a.pc.current_local_description()
+            exchange(a, b, peer.OfferOptions { ice_restart: true })?
+            assert a.pc.current_local_description() != old
+            a.events.clear()
+            assert until(mut a, mut b) { a, b => a.pc.ice_transport().state == .Connected && b.pc.ice_transport().state == .Connected }?
+            for i in 0..50u8 {
+                b.pc.write_sample(mut source, media_pipeline.track.Sample { data: [16, i, 1, 2], duration: 20_000_000 })?
+                listen(mut a, b)?
+            }
+            assert until(mut a, mut b) { a, _ => (a.events.count { e => e is .Media { .. } }) == 50 }?
+            assert b.pc.unbind_track(sender, 0, mut source) && !b.pc.unbind_track(sender, 0, mut source)
+        }?
+    }
+}
+
+test "a configuration names servers and refuses what cannot work" {
+    // Every way to write a server.
+    let account = IceServer { urls: [], username: "user", credential: "secret" }
+    assert read_server_url(account, "stun:example.org")? == ServerUrl { is_turn: false, host: "example.org", port: 3478, transport: .Udp }
+    assert read_server_url(account, "TURN:[2001:db8::1]:99?transport=tcp")? == ServerUrl { is_turn: true, host: "2001:db8::1", port: 99, transport: .Tcp }
+    for (text, name) in [
+        ("example.org", "SyntaxError"), ("http://example.org", "SyntaxError"), ("stun:", "SyntaxError"), ("stun:host:0", "SyntaxError"),
+        ("stun:host:70000", "SyntaxError"), ("stun:[::1", "SyntaxError"), ("stun:[::1]x", "SyntaxError"), ("stun:host?transport=udp", "SyntaxError"),
+        ("turn:host?transport=sctp", "SyntaxError"), ("turns:host", "NotSupportedError"),
+    ] {
+        let read = try read_server_url(account, text)
+        assert if read is .Err(e) { e.name() == name } else { false }
+    }
+    let nobody = try read_server_url(IceServer { urls: [] }, "turn:host")
+    assert if nobody is .Err(e) { e.name() == "InvalidAccessError" } else { false }
+
+    // The configuration itself.
+    let negotiate = try check_configuration(Configuration { rtcp_mux_policy: .Negotiate })
+    assert if negotiate is .Err(e) { e.name() == "NotSupportedError" } else { false }
+    let bundled = try check_change(Configuration {}, Configuration { bundle_policy: .MaxBundle })
+    assert if bundled is .Err(e) { e.name() == "InvalidModificationError" } else { false }
+}
+
+test "servers change until the first description" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, TestHash } {
+        with_parties<rtcerr.Error> { mut a, mut b =>
+            // An unknown name only leaves its server out.
+            let servers = Configuration { ice_servers: [IceServer { urls: ["stun:127.0.0.1:9", "stun:name.invalid"] }] }
+            a.pc.set_configuration(servers)?
+            assert a.pc.unresolved_servers() == ["stun:name.invalid"] && a.pc.configuration().certificates.len() == 1
+            let _ = a.pc.create_data_channel(datachannel.Options {}, .None)?
+            exchange(a, b, peer.OfferOptions {})?
+            assert (try a.pc.set_configuration(Configuration {})).is_err()
+            a.pc.set_configuration(servers)?
+            assert until(mut a, mut b) { a, b => is_connected(a, b) }?
+        }?
+    }
+}
+

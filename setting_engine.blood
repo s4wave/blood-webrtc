@@ -1,0 +1,60 @@
+/// SettingEngine tunes what the WebRTC specification leaves to the implementation.
+namespace blood_webrtc
+
+/// SettingEngine holds the settings that all connections of an Api share. The defaults suit most applications.
+pub struct SettingEngine {
+    /// udp_addresses lists the addresses for UDP, where port 0 picks a free one. Without any, every IPv4 interface gets a socket.
+    pub udp_addresses: Vec<std.sys.SocketAddr> = []
+    /// tcp_addresses lists the addresses for passive ICE over TCP. Without any, connections use UDP alone.
+    pub tcp_addresses: Vec<std.sys.SocketAddr> = []
+    /// includes_loopback adds the loopback to the interfaces, which connects programs on one machine without a network.
+    pub includes_loopback: bool = false
+    /// ice holds the timing of the connectivity checks and the kind of nomination.
+    pub ice: ice.Config = ice.Config {}
+    /// queries_mdns allows questions to the local network for the .local names of a remote peer.
+    pub queries_mdns: bool = true
+    /// opens_tcp allows connections to the TCP candidates of a remote peer, if there are addresses for TCP.
+    pub opens_tcp: bool = true
+    /// srtp_profiles lists the protections of media in order of preference.
+    pub srtp_profiles: Vec<blood_crypto.SrtpProfile> = [.AeadAes256Gcm, .AeadAes128Gcm, .Aes128CmHmacSha1_80]
+    /// answering_role is the DTLS role in answers, or none to leave the choice to the offer.
+    pub answering_role: Option<dtls.Role> = .None
+    /// repeats_fingerprint writes the fingerprint into every media section instead of the session.
+    pub repeats_fingerprint: bool = false
+    /// mtu bounds the DTLS datagrams.
+    pub mtu: u32 = 1232
+    /// sctp tunes the data channels, for example their largest message.
+    pub sctp: sctp.Config = sctp.Config {}
+    /// interceptors tunes retransmissions and reports. Each connection picks its own ssrc.
+    pub interceptors: interceptor.standard.Config = interceptor.standard.Config { ssrc: 0 }
+    /// close_timeout bounds the wait for the remote peer in a graceful close, in nanoseconds.
+    pub close_timeout: u64 = 5_000_000_000
+}
+
+/// port_config returns the sockets for the settings.
+priv fn port_config(s: SettingEngine) -> ice_net.PortsConfig needs { std.sys.Net } fails { std.sys.IoError } {
+    let udp = s.udp_addresses.clone()
+    if udp.is_empty() && s.tcp_addresses.is_empty() {
+        udp = ice_net.host_addresses()?
+        if s.includes_loopback { udp.push(std.sys.SocketAddr.localhost(0)) }
+    }
+    ice_net.PortsConfig { udp: move udp, tcp: s.tcp_addresses.clone() }
+}
+
+/// connection_config returns the settings of one connection.
+priv fn connection_config(s: SettingEngine, c: Configuration, number: u64) -> peer.Config {
+    peer.Config {
+        connection: number, bundle_policy: c.bundle_policy, always_negotiates_data: c.always_negotiates_data, answering_role: s.answering_role,
+        repeats_fingerprint: s.repeats_fingerprint, srtp_profiles: s.srtp_profiles.clone(), mtu: s.mtu, sctp: s.sctp.clone(),
+        interceptors: s.interceptors, close_timeout: s.close_timeout,
+    }
+}
+
+/// agent_config returns the settings of the ICE agent of one connection.
+priv fn agent_config(s: SettingEngine, policy: IceTransportPolicy, servers: Servers, credentials: ice.Credentials) -> ice_net.Config {
+    ice_net.Config {
+        agent: s.ice.clone(), stun_servers: servers.stun.clone(), turn_servers: servers.turn.clone(), relay_only: policy == .Relay,
+        mdns: s.queries_mdns, active_tcp: s.opens_tcp, credentials: .Some(credentials.clone()), waits_to_gather: true,
+    }
+}
+

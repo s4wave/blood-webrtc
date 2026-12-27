@@ -1,0 +1,94 @@
+/// Api owns the sockets and the settings that connections share.
+namespace blood_webrtc
+
+/// ApiConfig is what an Api starts with.
+pub struct ApiConfig {
+    /// settings tunes the transports.
+    pub settings: SettingEngine = SettingEngine {}
+    /// media holds the codecs and header extensions that connections offer.
+    pub media: media_engine.MediaEngine = media_engine.MediaEngine.with_defaults()
+}
+
+/// Api makes connections. Run serve in a task of its own while they live, and free all of them before the Api closes.
+pub linear struct Api {
+    /// settings tunes the transports.
+    priv settings: SettingEngine
+    /// media holds the codecs and header extensions.
+    priv media: media_engine.MediaEngine
+    /// ports holds the sockets.
+    priv ports: std.sync.Shared<std.sync.Mutex<ice_net.Ports>>
+    /// jobs takes the connections that need a task.
+    priv jobs: std.sync.Shared<std.sync.Channel<Job>>
+    /// made counts the connections.
+    priv made: u64
+}
+
+/// open binds the sockets. The lock lets several tasks make connections.
+pub fn open(move config: ApiConfig) -> std.sync.Mutex<Api> needs { std.sys.Net } fails { std.sys.IoError } {
+    let ApiConfig { settings, media } = move config
+    let ports = ice_net.open(port_config(settings)?)?
+    std.sync.Mutex.new(Api {
+        settings: move settings, media: move media, ports: std.sync.Shared.new(move ports), jobs: std.sync.Shared.new(std.sync.Channel.unbounded()), made: 0,
+    })
+}
+
+/// close closes the sockets. Call it after serve has returned.
+pub fn close(move api: std.sync.Mutex<Api>) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    let Api { settings: _, media: _, ports, jobs, made: _ } = api.into_inner()
+    jobs.release_with { move queue => queue.close_drain { move job => discard_job(move job) } }
+    release_ports(move ports)
+}
+
+/// udp_addresses returns the addresses of the UDP sockets with their real ports.
+pub fn udp_addresses(api: std.sync.Mutex<Api>) -> Vec<std.sys.SocketAddr> {
+    api.with { mut a => a.ports.with { ports => ice_net.udp_addresses(ports) } }
+}
+
+/// tcp_addresses returns the addresses of the TCP listeners with their real ports.
+pub fn tcp_addresses(api: std.sync.Mutex<Api>) -> Vec<std.sys.SocketAddr> {
+    api.with { mut a => a.ports.with { ports => ice_net.tcp_addresses(ports) } }
+}
+
+/// new_peer_connection returns a connection that has not negotiated. It waits for the addresses of the ICE servers.
+pub fn new_peer_connection(api: std.sync.Mutex<Api>, configuration: Configuration) -> PeerConnection
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    // Other tasks can use the Api while this one waits.
+    check_configuration(configuration)?
+    let servers = resolve_servers(configuration.ice_servers)?
+    let kept = configuration.clone()
+    if kept.certificates.is_empty() { kept.certificates.push(generate_certificate()?) }
+    let (settings, media, number) = api.with { mut a =>
+        a.made += 1
+        (a.settings.clone(), a.media.renewed(), a.made)
+    }
+
+    // The state machine gets its secrets and its clocks.
+    let credentials: Option<ice.Credentials> = try ice_net.new_credentials()
+    let own = move credentials ?? fail no_random()
+    let certificate = kept.certificates[0].clone()
+    let identity = peer.Identity { certificate_pem: certificate.certificate_pem.clone(), key_pem: certificate.key_pem.clone(), credentials: own.clone() }
+    let seed = random_bytes(peer.SEED_SIZE)?
+    let start = peer.Start { now: std.sys.Clock.now(), unix: std.num.max(std.time.wall_ns(), 0).to_u64() }
+    let connection = peer.Connection.new(connection_config(settings, kept, number), move media, identity, seed, start)?
+
+    // Nothing can fail from here on.
+    let agent = agent_config(settings, kept.ice_transport_policy, servers, own)
+    let core = new_core(move connection, move kept, move agent, servers.unresolved)
+    api.with { mut a => new_handle(move core, number, settings.close_timeout, a.ports, a.jobs) }
+}
+
+/// random_bytes returns bytes of the secure random source.
+priv fn random_bytes(size: u64) -> Vec<u8> needs { std.sys.Random } fails { rtcerr.Error } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(size)
+    let bytes = move drawn ?? fail no_random()
+    if bytes.len() == size { bytes } else { fail no_random() }
+}
+
+/// no_random says that the system gave no random bytes.
+priv fn no_random() -> rtcerr.Error { .Operation("the system gave no random bytes") }
+
+/// release_ports gives up one use of the sockets and closes them after the last one.
+priv fn release_ports(move ports: std.sync.Shared<std.sync.Mutex<ice_net.Ports>>) needs { std.sys.Net } {
+    ports.release_with { move last => ice_net.close(move last) }
+}
+

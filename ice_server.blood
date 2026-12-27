@@ -1,0 +1,110 @@
+/// The functions in this file read the addresses of STUN and TURN servers.
+namespace blood_webrtc
+
+/// DEFAULT_PORT is the port of a server whose address names none.
+priv const DEFAULT_PORT: u16 = 3478
+
+/// ServerUrl is one way to reach a server, as RFC 7064 and RFC 7065 describe.
+@derive(Eq, Show)
+priv struct ServerUrl {
+    /// is_turn reports a server that relays.
+    priv is_turn: bool
+    /// host is its name or address.
+    priv host: str
+    /// port is where it listens.
+    priv port: u16
+    /// transport is how packets travel to it.
+    priv transport: ice.Transport
+}
+
+/// Servers holds the addresses for the ICE agent.
+priv struct Servers {
+    /// stun lists the STUN servers.
+    priv stun: Vec<std.sys.SocketAddr> = []
+    /// turn lists the TURN servers with their accounts.
+    priv turn: Vec<ice_net.TurnServer> = []
+    /// unresolved lists the URLs whose host has no address.
+    priv unresolved: Vec<str> = []
+}
+
+/// read_server_url reads one URL of a server and checks its account.
+priv fn read_server_url(server: IceServer, text: str) -> ServerUrl fails { rtcerr.Error } {
+    // The scheme comes before the first colon, and there are no slashes.
+    let colon = text.find(":") ?? fail .Syntax("the server URL has no scheme: $text")
+    let scheme = text[..colon].clone().ascii_lower_str().clone()
+    let is_turn = scheme == "turn" || scheme == "turns"
+    if !is_turn && scheme != "stun" && scheme != "stuns" { fail .Syntax("the server URL has an unknown scheme: $text") }
+    if scheme.ends_with("s") { fail .NotSupported("the server URL needs TLS: $text") }
+
+    // Only TURN has a choice of transports.
+    let rest = text[colon + 1..].clone()
+    let mark = rest.find("?") ?? rest.len()
+    let transport: ice.Transport = .Udp
+    if mark < rest.len() {
+        let option = rest[mark + 1..].clone().ascii_lower_str().clone()
+        match option {
+            "transport=udp" if is_turn => {}
+            "transport=tcp" if is_turn => transport = .Tcp,
+            _ => { fail .Syntax("the server URL has an unknown option: $text") }
+        }
+    }
+    let (host, port) = split_host(rest[..mark]) ?? fail .Syntax("the server URL has no valid host and port: $text")
+    if is_turn && (server.username.is_empty() || server.credential.is_empty()) { fail .InvalidAccess("the TURN server needs an account: $text") }
+    ServerUrl { is_turn, host: move host, port, transport }
+}
+
+/// split_host separates a host from its port. Brackets enclose an IPv6 address.
+priv fn split_host(text: str) -> Option<(str, u16)> {
+    // A colon belongs to the port, unless brackets enclose it.
+    let end = text.len()
+    let first: u64 = 0
+    if text.starts_with("[") {
+        first = 1
+        end = text.find("]") ?? return .None
+    } else {
+        end = text.find(":") ?? end
+    }
+    let after = if first == 1 { end + 1 } else { end }
+    if end <= first { return .None }
+    let host = text[first..end].clone()
+    if after == text.len() { return .Some((move host, DEFAULT_PORT)) }
+
+    // Port zero reaches nobody.
+    if text.byte(after) != ':' { return .None }
+    let port: Option<u16> = try std.num.parse_u16(text[after + 1..])
+    let known = port ?? return .None
+    if known == 0 { .None } else { .Some((move host, known)) }
+}
+
+/// resolve_servers finds the addresses of all servers. A server without an address is no reason to give up on the others.
+priv fn resolve_servers(servers: [IceServer]) -> Servers needs { std.sys.Dns } fails { rtcerr.Error } {
+    let found = Servers {}
+    for server in servers {
+        for text in server.urls {
+            // A name may stand for several machines, and one of them is enough.
+            let url = read_server_url(server, text)?
+            let addresses: Option<Vec<std.sys.SocketAddr>> = try {
+                let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(url.host, url.port)
+                if parsed is .Some(address) { [address] } else { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(url.host)?, url.port)? }
+            }
+            let known = move addresses ?? []
+            if known.is_empty() {
+                found.unresolved.push(text.clone())
+            } else if url.is_turn {
+                let (username, password) = (server.username.clone(), server.credential.clone())
+                found.turn.push(ice_net.TurnServer { address: known[0], transport: url.transport, username: move username, password: move password })
+            } else {
+                for address in one_per_family(known) { found.stun.push(address) }
+            }
+        }
+    }
+    found
+}
+
+/// one_per_family returns the first address of each family, because a socket reaches only its own.
+priv fn one_per_family(addresses: [std.sys.SocketAddr]) -> Vec<std.sys.SocketAddr> {
+    let kept: Vec<std.sys.SocketAddr> = []
+    for address in addresses { if !kept.any({ other => other.family() == address.family() }) { kept.push(address) } }
+    kept
+}
+

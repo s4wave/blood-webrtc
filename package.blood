@@ -3,11 +3,28 @@
 Package {
     name: "blood_webrtc"
     deps: [
+        Dep { name: "datachannel", source: .Path { path: "./datachannel" } }
+        Dep { name: "dtls", source: .Path { path: "./dtls" }, allow_ffi: true }
+        Dep { name: "ice", source: .Path { path: "./ice" }, allow_ffi: true }
+        Dep { name: "ice_net", source: .Path { path: "./ice_net" }, allow_ffi: true, caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "interceptor.standard", source: .Path { path: "./interceptor/standard" } }
+        Dep { name: "jsep", source: .Path { path: "./jsep" }, allow_ffi: true }
+        Dep { name: "media_engine", source: .Path { path: "./media_engine" } }
+        Dep { name: "media_pipeline", source: .Path { path: "./media_pipeline" } }
+        Dep { name: "media_pipeline.track", source: .Path { path: "./media_pipeline/track" } }
+        Dep { name: "peer", source: .Path { path: "./peer" }, allow_ffi: true }
+        Dep { name: "rtcerr", source: .Path { path: "./rtcerr" } }
+        Dep { name: "rtcp", source: .Path { path: "./rtcp" } }
+        Dep { name: "rtp", source: .Path { path: "./rtp" } }
+        Dep { name: "sctp", source: .Path { path: "./sctp" } }
+        Dep { name: "sdp", source: .Path { path: "./sdp" } }
+        Dep { name: "stats", source: .Path { path: "./stats" } }
+        Dep { name: "turn", source: .Path { path: "./turn" }, allow_ffi: true }
         Dep {
             name: "blood_crypto",
             source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "d08c75fb19e45b163a4dba0eb0bf19d4728c0147" },
             allow_ffi: true,
         }
     ]
-    caps: []
+    caps: [.Clock, .Net, .Random, .Scheduler]
 }

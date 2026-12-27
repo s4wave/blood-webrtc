@@ -1,0 +1,241 @@
+/// PeerConnection is the handle that an application holds on one connection.
+namespace blood_webrtc
+
+/// PeerConnection exchanges data and media with one remote peer. Several tasks may use it at once, each through a handle of its own.
+///
+/// Its methods take a short time. What happens later comes out of recv.
+pub linear struct PeerConnection {
+    /// core holds the state that the task of the connection shares.
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    /// events holds what the application has not read.
+    priv events: std.sync.Shared<std.sync.Channel<peer.Event>>
+    /// room tells the task that the application has read events.
+    priv room: std.sync.Shared<std.sync.Channel<()>>
+    /// ended opens when nothing more happens.
+    priv ended: std.sync.Shared<std.sync.Latch>
+    /// ports holds the sockets for the ICE agent.
+    priv ports: std.sync.Shared<std.sync.Mutex<ice_net.Ports>>
+    /// jobs takes the connection when it needs a task.
+    priv jobs: std.sync.Sink<Job>
+    /// number is the number of the connection in the bindings of its tracks.
+    priv number: u64
+    /// close_timeout bounds the wait of graceful_close.
+    priv close_timeout: u64
+}
+
+/// new_handle returns the first handle on a connection.
+priv fn new_handle(
+    move core: Core, number: u64, close_timeout: u64, ports: std.sync.Shared<std.sync.Mutex<ice_net.Ports>>, jobs: std.sync.Shared<std.sync.Channel<Job>>,
+) -> PeerConnection {
+    let (events, room, ended) = (core.events.share(), core.room.share(), core.ended.share())
+    PeerConnection {
+        core: std.sync.Shared.new_mutex(move core), events: move events, room: move room, ended: move ended, ports: ports.share(),
+        jobs: jobs.with { queue => queue.sink() }, number, close_timeout,
+    }
+}
+
+/// share returns another handle, which a task can get through a channel. Each event goes to one of the handles.
+pub fn PeerConnection.share(pc: PeerConnection) -> PeerConnection {
+    pc.core.with_mutex { mut c => c.handles += 1 }
+    PeerConnection {
+        core: pc.core.share(), events: pc.events.share(), room: pc.room.share(), ended: pc.ended.share(), ports: pc.ports.share(), jobs: pc.jobs.share(),
+        number: pc.number, close_timeout: pc.close_timeout,
+    }
+}
+
+/// free gives up a handle. The last one closes the connection, if it is not closed yet.
+pub fn PeerConnection.free(move pc: PeerConnection) needs { std.sys.Net, std.sys.Clock, blood_crypto.Native } {
+    // The task of the connection may still need the rest.
+    let PeerConnection { core, events, room, ended, ports, jobs, number: _, close_timeout: _ } = move pc
+    core.with_mutex { mut c =>
+        c.handles -= 1
+        if c.handles == 0 { close_core(mut c) }
+    }
+    release_queue(move events)
+    release_queue(move room)
+    ended.release()
+    release_core(move core)
+    jobs.release()
+    release_ports(move ports)
+}
+
+/// recv waits for the next event for a limited time in nanoseconds. It fails with Closed after the last event of a closed connection.
+///
+/// An application that stops reading makes the remote peer wait, and loses media.
+pub fn PeerConnection.recv(pc: PeerConnection, timeout: u64) -> peer.Event fails { std.sync.RecvTimeoutError } {
+    // The task of the connection may wait for a shorter queue.
+    let event = pc.events.with { queue => queue.recv_timeout(timeout) }
+    if pc.events.with({ queue => queue.len() <= MAX_UNREAD / 2 }) { note_room(pc.room) }
+    event?
+}
+
+/// close ends the connection at once and tells the remote peer. Another call does nothing.
+pub fn PeerConnection.close(pc: PeerConnection) needs { std.sys.Clock, blood_crypto.Native } {
+    pc.core.with_mutex { mut c => close_core(mut c) }
+}
+
+/// graceful_close delivers what is queued, ends the connection, and waits until its task and its ICE agent have ended.
+///
+/// It reports whether they ended in time. The settings bound the wait for the remote peer.
+pub fn PeerConnection.graceful_close(pc: PeerConnection) -> bool needs { std.sys.Clock, blood_crypto.Native } {
+    pc.core.with_mutex { mut c =>
+        // The task has to go on even if nobody reads the events.
+        let now = std.sys.Clock.now()
+        c.is_closing = true
+        c.connection.shutdown(now)
+        carry_out(mut c, now)
+        wake(mut c, 0)
+    }
+    pc.ended.with { latch => latch.wait_timeout(std.time.nanos(pc.close_timeout + 2 * FAREWELL)) }
+}
+
+/// create_offer describes what this peer wants. It changes nothing until set_local_description.
+pub fn PeerConnection.create_offer(pc: PeerConnection, options: peer.OfferOptions) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    let random = random_bytes(ice.RANDOM_BYTES)?
+    act(pc) { mut c => try c.connection.create_offer(options, random) }?
+}
+
+/// create_answer describes what this peer accepts of the open offer. It changes nothing until set_local_description.
+pub fn PeerConnection.create_answer(pc: PeerConnection) -> jsep.SessionDescription
+    needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    let random = random_bytes(ice.RANDOM_BYTES)?
+    act(pc) { mut c => try c.connection.create_answer(random) }?
+}
+
+/// set_local_description applies the newest offer or answer of this peer, or takes the open offer back. An empty text stands for the newest one.
+///
+/// The first call starts the search for candidates.
+pub fn PeerConnection.set_local_description(pc: PeerConnection, d: jsep.SessionDescription)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    start(pc)?
+    act(pc) { mut c => try c.connection.set_local_description(d, std.sys.Clock.now()) }?
+}
+
+/// set_remote_description applies a description of the remote peer. A failed call changes nothing.
+pub fn PeerConnection.set_remote_description(pc: PeerConnection, d: jsep.SessionDescription)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    start(pc)?
+    act(pc) { mut c => try c.connection.set_remote_description(d, std.sys.Clock.now()) }?
+}
+
+/// add_ice_candidate offers a candidate of the remote peer. An empty one says that no more follow.
+pub fn PeerConnection.add_ice_candidate(pc: PeerConnection, candidate: peer.IceCandidate)
+    needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    act(pc) { mut c => try c.connection.add_ice_candidate(candidate) }?
+}
+
+/// configuration returns the configuration with the certificate that the connection uses.
+pub fn PeerConnection.configuration(pc: PeerConnection) -> Configuration { pc.core.with_mutex { mut c => c.configuration.clone() } }
+
+/// set_configuration changes the ICE servers and the transport policy, as long as no description has been set.
+///
+/// It waits for the addresses of the servers. The certificate and the bundle policy never change.
+pub fn PeerConnection.set_configuration(pc: PeerConnection, configuration: Configuration) needs { std.sys.Dns } fails { rtcerr.Error } {
+    // Other tasks go on while the names are looked up.
+    let servers = resolve_servers(configuration.ice_servers)?
+    let changed = pc.core.with_mutex { mut c => try reconfigure(mut c, configuration, servers) }
+    changed?
+}
+
+/// reconfigure takes over a changed configuration.
+priv fn reconfigure(mut c: Core, configuration: Configuration, servers: Servers) fails { rtcerr.Error } {
+    // The ICE agent keeps its servers for life.
+    if c.connection.state() == .Closed { fail .InvalidState("the connection is closed") }
+    check_change(c.configuration, configuration)?
+    let is_same = c.configuration.ice_servers == configuration.ice_servers && c.configuration.ice_transport_policy == configuration.ice_transport_policy
+    if c.has_task && !is_same { fail .InvalidModification("the ICE agent already uses its servers") }
+
+    // An absent certificate means the known one.
+    let certificates = c.configuration.certificates.clone()
+    c.configuration = Configuration { certificates: move certificates, ..configuration.clone() }
+    c.agent.stun_servers = servers.stun.clone()
+    c.agent.turn_servers = servers.turn.clone()
+    c.agent.relay_only = configuration.ice_transport_policy == .Relay
+    c.unresolved = servers.unresolved.clone()
+}
+
+/// unresolved_servers returns the URLs of the ICE servers whose host has no address. The connection goes on without them.
+pub fn PeerConnection.unresolved_servers(pc: PeerConnection) -> Vec<str> { pc.core.with_mutex { mut c => c.unresolved.clone() } }
+
+/// signaling_state returns the position between an offer and its answer.
+pub fn PeerConnection.signaling_state(pc: PeerConnection) -> jsep.SignalingState { pc.core.with_mutex { mut c => c.connection.signaling().state() } }
+
+/// connection_state sums up ICE and DTLS.
+pub fn PeerConnection.connection_state(pc: PeerConnection) -> peer.ConnectionState { pc.core.with_mutex { mut c => c.connection.state() } }
+
+/// local_description returns the newest local description with the candidates that are known by now.
+pub fn PeerConnection.local_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => c.connection.local_description() }
+}
+
+/// current_local_description returns the local description of the last finished exchange.
+pub fn PeerConnection.current_local_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => c.connection.with_candidates(c.connection.signaling().current_local()) }
+}
+
+/// pending_local_description returns the local description of the open exchange.
+pub fn PeerConnection.pending_local_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => c.connection.with_candidates(c.connection.signaling().pending_local()) }
+}
+
+/// remote_description returns the newest remote description.
+pub fn PeerConnection.remote_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => as_text(c.connection.signaling().remote()) }
+}
+
+/// current_remote_description returns the remote description of the last finished exchange.
+pub fn PeerConnection.current_remote_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => as_text(c.connection.signaling().current_remote()) }
+}
+
+/// pending_remote_description returns the remote description of the open exchange.
+pub fn PeerConnection.pending_remote_description(pc: PeerConnection) -> Option<jsep.SessionDescription> {
+    pc.core.with_mutex { mut c => as_text(c.connection.signaling().pending_remote()) }
+}
+
+/// can_trickle_ice_candidates reports whether the remote peer takes candidates after its description, or none before one.
+pub fn PeerConnection.can_trickle_ice_candidates(pc: PeerConnection) -> Option<bool> { pc.core.with_mutex { mut c => c.connection.can_trickle() } }
+
+/// get_stats counts what every part of the connection did so far.
+pub fn PeerConnection.get_stats(pc: PeerConnection) -> stats.StatsReport needs { std.sys.Clock } {
+    pc.core.with_mutex { mut c => c.connection.get_stats(std.sys.Clock.now()) }
+}
+
+/// as_text returns a description as signaling carries it.
+priv fn as_text(d: Option<jsep.Description>) -> Option<jsep.SessionDescription> {
+    let known = d.clone() ?? return .None
+    .Some(jsep.SessionDescription.of(known))
+}
+
+/// act runs one call on the state machine and carries out what follows from it, even if the call fails.
+///
+/// Another task may use the connection between the two, but the effects keep their order in its queue.
+priv fn act<R>(pc: PeerConnection, call: (mut Core) -> Result<R, rtcerr.Error>) -> R needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
+    let result = pc.core.with_mutex(call)
+    pc.core.with_mutex { mut c => carry_out(mut c, std.sys.Clock.now()) }
+    result?
+}
+
+/// start makes the ICE agent and the task of the connection before its first description.
+priv fn start(pc: PeerConnection) needs { std.sys.Net, std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    let made = pc.ports.with { ports => pc.core.with_mutex { mut c => try join_network(mut c, ports) } }
+    if move made? is .Some(inbox) { pass_job(pc.jobs, .Drive { core: pc.core.share(), inbox: move inbox }) }
+}
+
+/// join_network makes the ICE agent, unless there is one, and returns its events.
+priv fn join_network(mut c: Core, ports: std.sync.Mutex<ice_net.Ports>) -> Option<ice_net.Events>
+    needs { std.sys.Net, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
+    if c.has_task || c.connection.state() == .Closed { return .None }
+    let made = try ice_net.connect(ports, c.agent.clone())
+    match move made {
+        .Ok(endpoint) => {
+            let inbox = endpoint.events()
+            c.network.push_linear(move endpoint)
+            c.has_task = true
+            c.has_agent = true
+            .Some(move inbox)
+        }
+        .Err(e) => { fail .Operation("the ICE agent cannot start: $e") }
+    }
+}

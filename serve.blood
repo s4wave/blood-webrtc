@@ -1,0 +1,213 @@
+/// Serve runs one task for each connection, all inside one scope.
+namespace blood_webrtc
+
+/// FAREWELL bounds the wait for the end of an ICE agent, in nanoseconds.
+priv const FAREWELL: u64 = 2_000_000_000
+
+/// MAX_BATCH bounds the events that a task handles before it lets others use the connection.
+priv const MAX_BATCH: u64 = 64
+
+/// LONGEST bounds one wait without a timer, in nanoseconds.
+priv const LONGEST: u64 = 3600_000_000_000
+
+/// Job is work for a task of its own.
+priv linear enum Job {
+    /// Drive serves a connection.
+    Drive { core: std.sync.Shared<std.sync.Mutex<Core>>, inbox: ice_net.Events }
+    /// Done reports that a task has ended.
+    Done { task: u64 }
+    /// Stop ends all connections.
+    Stop
+}
+
+/// Running is a task that has not been joined.
+priv linear struct Running {
+    /// id names the task in Done.
+    priv id: u64
+    /// core is the connection.
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    /// task is the handle.
+    priv task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// serve runs the sockets and the connections until stop is called or the surrounding scope is cancelled.
+pub fn serve(api: std.sync.Mutex<Api>)
+    needs { std.sys.Net, std.sys.Clock, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash } {
+    // The sockets outlive the connections, which say goodbye over them.
+    let (ports, jobs) = api.with { mut a => (a.ports.share(), a.jobs.share()) }
+    let handoff: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    scope {
+        let network = fork { ports.with { sockets => ice_net.serve(sockets) } }
+        jobs.with { queue => supervise(queue, handoff) }
+        ports.with { sockets => ice_net.stop(sockets) }
+        std.tasks.Task.join_ok(move network)
+    }
+    handoff.close_drain { move job => discard_job(move job) }
+    jobs.release_with { move queue => queue.close_drain { move job => discard_job(move job) } }
+    release_ports(move ports)
+}
+
+/// stop closes every connection and makes serve return.
+pub fn stop(api: std.sync.Mutex<Api>) needs { std.sys.Clock, blood_crypto.Native } {
+    let jobs = api.with { mut a => a.jobs.with { queue => queue.sink() } }
+    pass_job(jobs, .Stop)
+    jobs.release()
+}
+
+/// supervise starts a task for each connection and joins the ones that have ended.
+priv fn supervise(jobs: std.sync.Channel<Job>, handoff: std.sync.Channel<Job>)
+    needs { std.sys.Clock, std.tasks.Tasks, blood_crypto.Native } {
+    scope {
+        let running: Vec<Running> = Vec.new_linear()
+        let next: u64 = 0
+        let sink = handoff.sink()
+        loop {
+            let .Ok(job) = try jobs.recv() else { break }
+            match move job {
+                .Stop => break,
+                .Done(task) => {
+                    // The order of the tasks does not matter.
+                    let at = running.find_index { entry => entry.id == task } ?? continue
+                    if (try running.swap_remove(at)) is .Ok(entry) { finish(move entry) }
+                }
+                .Drive { core, inbox } => {
+                    // A task cannot own a linear value from outside, so it takes its job from the handoff.
+                    let id = next
+                    next += 1
+                    let own = core.share()
+                    pass_job(sink, .Drive { core: move core, inbox: move inbox })
+                    running.push_linear(Running { id, core: move own, task: fork { run_job(jobs, handoff, id) } })
+                }
+            }
+        }
+
+        // Each connection tells its peer and then ends its task.
+        jobs.close()
+        sink.release()
+        for i in 0..running.len_linear() { running[i].core.with_mutex { mut c => close_core(mut c) } }
+        running.drain_with { move entry => finish(move entry) }
+    }
+}
+
+/// finish joins a task.
+priv fn finish(move entry: Running) needs { std.tasks.Tasks, blood_crypto.Native } {
+    let Running { id: _, core, task } = move entry
+    std.tasks.Task.join_ok(move task)
+    release_core(move core)
+}
+
+/// run_job serves the next connection and reports the end.
+priv fn run_job(jobs: std.sync.Channel<Job>, handoff: std.sync.Channel<Job>, id: u64) needs { std.sys.Clock, blood_crypto.Native } {
+    if move handoff.try_recv() is .Ok(job) {
+        match move job {
+            .Drive { core, inbox } => {
+                drive(core, inbox)
+                inbox.release()
+                release_core(move core)
+            }
+            .Done(_) | .Stop => {}
+        }
+    }
+    let done = jobs.sink()
+    pass_job(done, .Done { task: id })
+    done.release()
+}
+
+/// drive feeds a connection with the events of its ICE agent and with the time until it has ended.
+priv fn drive(core: std.sync.Shared<std.sync.Mutex<Core>>, inbox: ice_net.Events) needs { std.sys.Clock, blood_crypto.Native } {
+    // The queues do not need the lock of the connection.
+    let (events, room) = core.with_mutex { mut c => (c.events.share(), c.room.share()) }
+    defer release_queue(move events)
+    defer release_queue(move room)
+    loop {
+        // Everything that is due runs first, and then the time of the next timer is known.
+        let next = core.with_mutex { mut c => run_timers(mut c) }
+        let at = next ?? break
+        let wait = std.num.min(at.saturating_sub(std.sys.Clock.now()), LONGEST)
+
+        // An application that does not read makes the remote peer wait, while the timers go on.
+        if events.with({ queue => queue.len() >= MAX_UNREAD }) && core.with_mutex({ mut c => !c.is_closing }) {
+            let _ = room.with { queue => queue.recv_timeout(wait) }
+            continue
+        }
+        let received = try inbox.recv(wait)
+        match move received {
+            .Ok(event) => core.with_mutex { mut c => take_events(mut c, event, inbox) },
+            .Err(.Timeout) => {}
+            .Err(.Closed) => core.with_mutex { mut c => c.connection.close(std.sys.Clock.now()) },
+        }
+    }
+
+    // The agent sends what is queued before it reports its end.
+    let end_by = std.sys.Clock.now() + FAREWELL
+    while core.with_mutex({ mut c => c.has_agent }) {
+        let wait = end_by.saturating_sub(std.sys.Clock.now())
+        if wait == 0 { break }
+        let last = try inbox.recv(wait)
+        if last is .Ok(.State(.Closed)) || last.is_err() { break }
+    }
+    core.with_mutex { mut c => end(mut c) }
+}
+
+/// take_events handles an event and those that wait behind it, so that a burst of datagrams takes the lock once.
+priv fn take_events(mut c: Core, first: ice_net.Event, inbox: ice_net.Events) needs { std.sys.Clock, blood_crypto.Native } {
+    let now = std.sys.Clock.now()
+    take_event(mut c, first.clone(), now)
+    for _ in 1..MAX_BATCH {
+        // The end of the agent is for the task to see.
+        if c.connection.state() == .Closed { return }
+        let .Ok(event) = try inbox.recv(0) else { return }
+        take_event(mut c, move event, now)
+    }
+}
+
+/// run_timers does what is due and returns the time of the next timer, or none when the connection is closed.
+priv fn run_timers(mut c: Core) -> Option<u64> needs { std.sys.Clock, blood_crypto.Native } {
+    // The task does not need to wake itself.
+    let now = std.sys.Clock.now()
+    c.wakes_at = 0
+    if (c.connection.next_deadline(now) ?? NEVER) <= now { c.connection.tick(now) }
+    carry_out(mut c, now)
+    if c.connection.state() == .Closed { return .None }
+    c.wakes_at = c.connection.next_deadline(now) ?? NEVER
+    .Some(c.wakes_at)
+}
+
+/// close_core ends a connection at once.
+priv fn close_core(mut c: Core) needs { std.sys.Clock, blood_crypto.Native } {
+    // A task that waits for the application has to see the end too.
+    let now = std.sys.Clock.now()
+    c.is_closing = true
+    c.connection.close(now)
+    carry_out(mut c, now)
+    note_room(c.room)
+}
+
+/// pass_job queues a job, or discards it when the queue has been closed.
+priv fn pass_job(queue: std.sync.Sink<Job>, move job: Job) needs { std.sys.Clock, blood_crypto.Native } {
+    match move queue.try_send(move job) {
+        .Ok(_) => {}
+        .Err(.Full(item)) => discard_job(move item),
+        .Err(.Closed(item)) => discard_job(move item),
+    }
+}
+
+/// discard_job ends the connection of a job that no task will do.
+priv fn discard_job(move job: Job) needs { std.sys.Clock, blood_crypto.Native } {
+    match move job {
+        .Drive { core, inbox } => {
+            core.with_mutex { mut c =>
+                c.has_task = false
+                close_core(mut c)
+            }
+            inbox.release()
+            release_core(move core)
+        }
+        .Done(_) | .Stop => {}
+    }
+}
+
+/// release_core gives up one use of a connection and frees it after the last one.
+priv fn release_core(move core: std.sync.Shared<std.sync.Mutex<Core>>) needs { blood_crypto.Native } {
+    core.release_mutex_with { move last => free_core(move last) }
+}

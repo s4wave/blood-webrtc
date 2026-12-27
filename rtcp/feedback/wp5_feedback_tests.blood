@@ -1,0 +1,105 @@
+namespace rtcp
+
+test "a slice loss indication round trips" {
+    let packet = Packet.SliceLossIndication(SliceLossIndication {
+        sender_ssrc: 0x11223344,
+        media_ssrc: 0x55667788,
+        entries: [
+            SliEntry { first: 0x1555, number: 0x0aaa, picture_id: 0x2b },
+            SliEntry { first: 1, number: 12, picture_id: 63 },
+        ],
+    })
+    let bytes = marshal([packet.clone()])?
+    let decoded = unmarshal(bytes)?
+    assert decoded == [move packet]
+    assert decoded[0].destination_ssrcs() == [0x55667788]
+    assert bytes[0] == 0x82 && bytes[1] == KIND_PAYLOAD_FEEDBACK
+}
+
+test "damaged slice loss indications are refused" {
+    assert (try marshal([Packet.SliceLossIndication(SliceLossIndication { sender_ssrc: 1, media_ssrc: 2 })])).is_err()
+    assert (try marshal([Packet.SliceLossIndication(SliceLossIndication {
+        sender_ssrc: 1, media_ssrc: 2, entries: [SliEntry { first: 8192, number: 1, picture_id: 0 }],
+    })])).is_err()
+    assert (try unmarshal([0x82, KIND_PAYLOAD_FEEDBACK, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2])).is_err()
+    assert (try unmarshal([0x82, KIND_PAYLOAD_FEEDBACK, 0, 1, 0, 0, 0, 1])).is_err()
+}
+
+test "tmmbr and tmmbn round trip" {
+    let req = Packet.Tmmbr(Tmmbr {
+        sender_ssrc: 0x01020304,
+        entries: [
+            TmmbEntry { ssrc: 0xaabbccdd, bitrate: 1_000_000, overhead: 42 },
+            TmmbEntry { ssrc: 0x12345678, bitrate: 0, overhead: 0 },
+        ],
+    })
+    let req_bytes = marshal([req])?
+    let decoded_req = unmarshal(req_bytes)?
+    assert decoded_req[0].destination_ssrcs() == [0xaabbccdd, 0x12345678]
+    assert marshal(decoded_req)? == req_bytes
+    assert req_bytes[0] == 0x83 && req_bytes[1] == KIND_TRANSPORT_FEEDBACK
+
+    let empty_note = Packet.Tmmbn(Tmmbn { sender_ssrc: 0x01020304 })
+    let note_bytes = marshal([empty_note.clone()])?
+    assert unmarshal(note_bytes)? == [move empty_note]
+    assert note_bytes[0] == 0x84 && note_bytes[1] == KIND_TRANSPORT_FEEDBACK
+    assert (try marshal([Packet.Tmmbr(Tmmbr { sender_ssrc: 1 })])).is_err()
+    assert (try marshal([Packet.Tmmbn(Tmmbn { sender_ssrc: 1, entries: [TmmbEntry { ssrc: 2, bitrate: 100, overhead: 512 }] })])).is_err()
+}
+
+test "congestion control feedback round trips with odd and even blocks" {
+    let ccfb = Packet.CongestionControlFeedback(CongestionControlFeedback {
+        sender_ssrc: 0x10203040,
+        report_timestamp: 0xdeadbeef,
+        blocks: [
+            CcfbBlock {
+                media_ssrc: 0x11111111,
+                begin_seq: 65535,
+                metrics: [
+                    CcfbMetric { received: true, ecn: .Ect0, arrival_time_offset: 12 },
+                    CcfbMetric { received: false, ecn: .Ce, arrival_time_offset: 99 },
+                    CcfbMetric { received: true, ecn: .Ce, arrival_time_offset: MAX_CCFB_OFFSET },
+                ],
+            },
+            CcfbBlock {
+                media_ssrc: 0x22222222,
+                begin_seq: 100,
+                metrics: [],
+            },
+        ],
+    })
+    let bytes = marshal([ccfb])?
+    let decoded = unmarshal(bytes)?
+    assert decoded[0].destination_ssrcs() == [0x11111111, 0x22222222]
+    assert bytes[0] == 0x8b && bytes[1] == KIND_TRANSPORT_FEEDBACK
+    if decoded[0] is .CongestionControlFeedback(report) {
+        assert report.report_timestamp == 0xdeadbeef
+        assert report.blocks[0].metrics == [
+            CcfbMetric { received: true, ecn: .Ect0, arrival_time_offset: 12 },
+            CcfbMetric { received: false, ecn: .NonEct, arrival_time_offset: 0 },
+            CcfbMetric { received: true, ecn: .Ce, arrival_time_offset: MAX_CCFB_OFFSET },
+        ]
+        assert report.blocks[1].metrics.is_empty()
+    } else {
+        assert false
+    }
+    assert (try unmarshal([0x8b, KIND_TRANSPORT_FEEDBACK, 0, 1, 0, 0, 0, 1])).is_err()
+}
+
+test "extended reports round trip receiver reference time, dlrr, and raw blocks" {
+    let xr = Packet.ExtendedReport(ExtendedReport {
+        sender_ssrc: 0x55667788,
+        blocks: [
+            XrBlock.ReceiverReferenceTime { ntp_timestamp: 0x0102030405060708 },
+            XrBlock.Dlrr([DlrrItem { ssrc: 0x99aabbcc, last_rr: 0x03040506, delay: 0x00001000 }]),
+            XrBlock.Raw { block_type: XR_BLOCK_STATISTICS_SUMMARY, type_specific: 0x40, data: [1, 2, 3, 4] },
+        ],
+    })
+    let bytes = marshal([xr.clone()])?
+    let decoded = unmarshal(bytes)?
+    assert decoded == [move xr]
+    assert decoded[0].destination_ssrcs() == [0x99aabbcc]
+    assert (try marshal([Packet.ExtendedReport(ExtendedReport {
+        sender_ssrc: 1, blocks: [XrBlock.Raw { block_type: 99, type_specific: 0, data: [1, 2, 3] }],
+    })])).is_err()
+}

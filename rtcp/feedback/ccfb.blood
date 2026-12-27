@@ -1,0 +1,142 @@
+/// CongestionControlFeedback reports per-packet arrival time offsets and ECN markings, as RFC 8888 section 3.1 describes.
+namespace rtcp
+
+/// FORMAT_CCFB is the transport feedback format of RFC 8888 congestion control feedback.
+pub const FORMAT_CCFB: u8 = 11
+
+/// MAX_CCFB_METRICS is the largest number of packet metric blocks in one stream report block.
+pub const MAX_CCFB_METRICS: u64 = 16384
+
+/// MAX_CCFB_OFFSET is the largest 13-bit arrival time offset in units of 1/1024 second.
+pub const MAX_CCFB_OFFSET: u16 = 0x1fff
+
+/// Ecn holds the two-bit IP Explicit Congestion Notification codepoint of a received packet.
+@derive(Copy, Eq, Show)
+pub enum Ecn {
+    /// NonEct marks packets that are not ECN-capable (00).
+    NonEct
+    /// Ect1 marks ECN-capable transport codepoint ECT(1) (01).
+    Ect1
+    /// Ect0 marks ECN-capable transport codepoint ECT(0) (10).
+    Ect0
+    /// Ce marks congestion experienced (11).
+    Ce
+}
+
+/// CcfbMetric describes the receipt status, ECN marking, and arrival time offset of one RTP packet.
+@derive(Copy, Eq, Show)
+pub struct CcfbMetric {
+    /// received reports whether the packet arrived.
+    pub received: bool = false
+    /// ecn is the ECN codepoint observed on the packet; ignored when not received.
+    pub ecn: Ecn = .NonEct
+    /// arrival_time_offset is the time before report_timestamp in units of 1/1024 second (13 bits).
+    pub arrival_time_offset: u16 = 0
+}
+
+/// CcfbBlock reports packet metrics for a contiguous sequence range of one RTP stream.
+@derive(Eq, Show)
+pub struct CcfbBlock {
+    /// media_ssrc identifies the RTP stream reported by this block.
+    pub media_ssrc: u32
+    /// begin_seq is the sequence number of the first packet covered by this block.
+    pub begin_seq: u16
+    /// metrics lists one entry per sequence number starting at begin_seq.
+    pub metrics: Vec<CcfbMetric> = []
+}
+
+/// CongestionControlFeedback carries per-stream arrival and ECN reports anchored to a compact NTP timestamp.
+@derive(Eq, Show)
+pub struct CongestionControlFeedback {
+    /// sender_ssrc identifies the receiver sending the feedback packet.
+    pub sender_ssrc: u32
+    /// blocks lists the stream report blocks.
+    pub blocks: Vec<CcfbBlock> = []
+    /// report_timestamp is the compact 32-bit NTP timestamp that arrival_time_offset values are measured before.
+    pub report_timestamp: u32
+}
+
+/// ecn_from_bits decodes a 2-bit RFC 3168 ECN field.
+priv fn ecn_from_bits(bits: u16) -> Ecn {
+    match bits & 3 {
+        1 => .Ect1,
+        2 => .Ect0,
+        3 => .Ce,
+        _ => .NonEct,
+    }
+}
+
+/// ecn_to_bits encodes an ECN value as a 2-bit RFC 3168 field.
+priv fn ecn_to_bits(ecn: Ecn) -> u16 {
+    match ecn {
+        .NonEct => 0,
+        .Ect1 => 1,
+        .Ect0 => 2,
+        .Ce => 3,
+    }
+}
+
+/// read_ccfb reads the body of an RFC 8888 congestion control feedback packet.
+priv fn read_ccfb(body: [u8]) -> CongestionControlFeedback fails { Error } {
+    // The body starts with sender_ssrc and ends with the 4-byte report timestamp.
+    if body.len() < 8 { fail .UnexpectedEnd }
+    let end = body.len() - 4
+    let feedback = CongestionControlFeedback {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        report_timestamp: std.bytes.load_u32_be(body, end),
+    }
+
+    // Parse each word-aligned stream report block up to the report timestamp.
+    let at: u64 = 4
+    while at < end {
+        if end - at < 8 { fail .UnexpectedEnd }
+        let media_ssrc = std.bytes.load_u32_be(body, at)
+        let begin_seq = std.bytes.load_u16_be(body, at + 4)
+        let num_reports = std.bytes.load_u16_be(body, at + 6).to_u64()
+        if num_reports > MAX_CCFB_METRICS { fail .TooLong { kind: KIND_TRANSPORT_FEEDBACK } }
+        let padded = num_reports + (num_reports % 2)
+        if end - (at + 8) < padded * 2 { fail .UnexpectedEnd }
+
+        let metrics: Vec<CcfbMetric> = []
+        for i in 0..num_reports {
+            let word = std.bytes.load_u16_be(body, at + 8 + i * 2)
+            let received = (word & 0x8000) != 0
+            let ecn = if received { ecn_from_bits(word >> 13) } else { Ecn.NonEct }
+            let ato = if received { word & MAX_CCFB_OFFSET } else { 0 }
+            metrics.push(CcfbMetric { received, ecn, arrival_time_offset: ato })
+        }
+        feedback.blocks.push(CcfbBlock { media_ssrc, begin_seq, metrics: move metrics })
+        at += 8 + padded * 2
+    }
+    feedback
+}
+
+/// write_ccfb appends an RFC 8888 congestion control feedback packet.
+priv fn write_ccfb(f: CongestionControlFeedback, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the feedback header and sender SSRC.
+    let kind = KIND_TRANSPORT_FEEDBACK
+    let start = begin_packet(mut out, kind, FORMAT_CCFB.to_u64())?
+    out.push_u32_be(f.sender_ssrc)
+
+    // Write each stream report block padded to a 4-byte boundary.
+    for block in f.blocks {
+        if block.metrics.len() > MAX_CCFB_METRICS { fail .TooLong { kind } }
+        out.push_u32_be(block.media_ssrc)
+        out.push_u16_be(block.begin_seq)
+        out.push_u16_be(block.metrics.len().to_u16())
+        for metric in block.metrics {
+            if metric.arrival_time_offset > MAX_CCFB_OFFSET { fail .InvalidField { kind } }
+            let word: u16 = if metric.received {
+                0x8000 | (ecn_to_bits(metric.ecn) << 13) | metric.arrival_time_offset
+            } else {
+                0
+            }
+            out.push_u16_be(word)
+        }
+        if block.metrics.len() % 2 != 0 { out.push_u16_be(0) }
+    }
+
+    // Finish with the compact NTP report timestamp.
+    out.push_u32_be(f.report_timestamp)
+    end_packet(mut out, start)?
+}

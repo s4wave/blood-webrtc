@@ -94,6 +94,7 @@ priv fn Pipeline.release_media<I: interceptor.Interceptor>(mut p: Pipeline<I>, i
     let _ = p.incoming.remove(old)
     p.transceivers[index].receiver.tracks[track].ssrc = .None
     p.transceivers[index].receiver.tracks[track].format = .None
+    p.transceivers[index].receiver.tracks[track].started = false
 }
 
 /// release_repair forgets the retransmissions of a track.
@@ -106,12 +107,24 @@ priv fn Pipeline.release_repair<I: interceptor.Interceptor>(mut p: Pipeline<I>, 
     p.transceivers[index].receiver.tracks[track].restored = .None
 }
 
+/// start_receiving activates a receiver and emits TrackStarted early when configured.
+priv fn start_receiving<I>(mut p: Pipeline<I>, index: u64) {
+    p.transceivers[index].receiver.is_active = true
+    if !p.config.fire_on_track_before_first_rtp { return }
+    for track in 0..p.transceivers[index].receiver.tracks.len() {
+        if p.transceivers[index].receiver.tracks[track].started { continue }
+        p.transceivers[index].receiver.tracks[track].started = true
+        p.events.push(.TrackStarted { transceiver: index, track })
+    }
+}
+
 /// stop_receiving forgets the streams of all tracks and keeps the tracks for a later start.
 priv fn stop_receiving<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64) {
     p.transceivers[index].receiver.is_active = false
     for track in 0..p.transceivers[index].receiver.tracks.len() {
         p.release_media(index, track)
         p.release_repair(index, track)
+        p.transceivers[index].receiver.tracks[track].started = false
     }
 }
 
@@ -145,7 +158,10 @@ priv fn Pipeline.note_format<I: interceptor.Interceptor>(mut p: Pipeline<I>, rou
         p.interceptor.bind_remote(describe_stream(p, route.transceiver, packet.header.ssrc, format, .RecvOnly), now)
     }
     p.transceivers[route.transceiver].receiver.tracks[route.track].format = .Some(move format)
-    if old.is_none() { p.events.push(.TrackStarted { transceiver: route.transceiver, track: route.track }) }
+    if old.is_none() && !p.transceivers[route.transceiver].receiver.tracks[route.track].started {
+        p.transceivers[route.transceiver].receiver.tracks[route.track].started = true
+        p.events.push(.TrackStarted { transceiver: route.transceiver, track: route.track })
+    }
 }
 
 /// original_of returns the payload type of the packet inside a retransmission, and announces the first one.

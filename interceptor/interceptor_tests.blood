@@ -103,3 +103,30 @@ test "the round trip leaves out the delay at the peer" {
     assert round_trip(block, sent).is_none()
     assert round_trip(rtcp.ReceptionReport { ssrc: 1 }, sent).is_none()
 }
+
+test "chain, noop, and optional compose stages in order" {
+    let chain = Chain.empty().then_app(Tag { byte: 1, refused: 9 }).then_app(Optional.none<Tag>()).then_app(Optional.some(Tag { byte: 3, refused: 9 }))
+    let p = packet_of(1)
+    chain.write_rtp(mut p, 0)?
+    assert p.payload == [3, 1]
+    assert chain.next_deadline() == .Some(1)
+    let prepended = Chain.new(Tag { byte: 2, refused: 9 }).then_wire(Tag { byte: 9, refused: 9 })
+    let q = packet_of(1)
+    prepended.write_rtp(mut q, 0)?
+    assert q.payload == [2, 9]
+    assert Optional.none<Tag>().next_deadline().is_none()
+}
+
+test "group dispatches outgoing packets from app to wire and forwards outbox" {
+    let group = Group.new<Tag>()
+    group.add(Tag { byte: 1, refused: 2 })
+    group.add(Tag { byte: 2, refused: 9 })
+    assert group.len() == 2 && !group.is_empty()
+    let p = packet_of(1)
+    group.write_rtp(mut p, 0)?
+    assert p.payload == [2, 1]
+    let out = Outbox {}
+    group.on_deadline(0, mut out)
+    assert out.rtp.map({ item => item.header.ssrc }) == [1, 2, 3, 1, 3]
+    assert out.rtcp.len() == 2
+}

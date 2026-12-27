@@ -32,12 +32,17 @@ pub fn MediaEngine.with_defaults() -> MediaEngine {
     for f in default_audio() { let _ = engine.audio.add(f) }
     for f in default_video() { let _ = engine.video.add(f) }
 
-    // Transport feedback covers all media, and simulcast layers of video name themselves.
+    // Transport feedback covers all media, and default header extensions match Pion v4.
     let transport = interceptor.Feedback { kind: "transport-cc" }
     engine.audio.add_feedback(transport)
     engine.video.add_feedback(transport)
-    engine.extensions.register(sdp.URI_TRANSPORT_CC, .Audio, .SendRecv)
-    for uri in [sdp.URI_TRANSPORT_CC, sdp.URI_SDES_MID, sdp.URI_SDES_RTP_STREAM_ID, sdp.URI_SDES_REPAIRED_RTP_STREAM_ID] {
+    for uri in [sdp.URI_TRANSPORT_CC, sdp.URI_AUDIO_LEVEL, sdp.URI_ABS_SEND_TIME, sdp.URI_ABS_CAPTURE_TIME] {
+        engine.extensions.register(uri, .Audio, .SendRecv)
+    }
+    for uri in [
+        sdp.URI_TRANSPORT_CC, sdp.URI_SDES_MID, sdp.URI_SDES_RTP_STREAM_ID, sdp.URI_SDES_REPAIRED_RTP_STREAM_ID,
+        sdp.URI_ABS_SEND_TIME, sdp.URI_ABS_CAPTURE_TIME, sdp.URI_PLAYOUT_DELAY, sdp.URI_VIDEO_ORIENTATION,
+    ] {
         engine.extensions.register(uri, .Video, .SendRecv)
     }
     engine

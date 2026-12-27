@@ -28,6 +28,9 @@ pub const KIND_TRANSPORT_FEEDBACK: u8 = 205
 /// KIND_PAYLOAD_FEEDBACK is the packet type of the payload feedback in RFC 4585.
 pub const KIND_PAYLOAD_FEEDBACK: u8 = 206
 
+/// KIND_EXTENDED_REPORT is the packet type of extended reports in RFC 3611.
+pub const KIND_EXTENDED_REPORT: u8 = 207
+
 /// HEADER_SIZE is the size of the header.
 priv const HEADER_SIZE: u64 = 4
 

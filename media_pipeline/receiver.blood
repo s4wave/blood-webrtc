@@ -16,6 +16,8 @@ pub struct TrackRemote {
     pub repair_ssrc: Option<u32> = .None
     /// format is the codec of the latest packet, or none before the first.
     pub format: Option<media_engine.Format> = .None
+    /// started reports whether TrackStarted has been emitted for this track.
+    priv started: bool = false
     /// restored tells how to undo the latest retransmission, or none before the first.
     priv restored: Option<Restored> = .None
 }

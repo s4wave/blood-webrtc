@@ -1,0 +1,77 @@
+/// Optional runs a stage only when present, so callers can toggle interceptors at runtime.
+namespace interceptor
+
+/// Optional holds zero or one interceptor stage so it can be enabled or disabled at runtime.
+pub struct Optional<I> {
+    /// items holds the stage at index 0 when enabled.
+    priv items: Vec<I>
+}
+
+/// some wraps an enabled stage.
+pub fn Optional.some<I: Interceptor>(move stage: I) -> Optional<I> {
+    Optional { items: [move stage] }
+}
+
+/// none returns a disabled stage.
+pub fn Optional.none<I>() -> Optional<I> {
+    Optional { items: [] }
+}
+
+/// is_enabled reports whether the stage is present.
+pub fn Optional.is_enabled<I>(o: Optional<I>) -> bool {
+    !o.items.is_empty()
+}
+
+/// get borrows the stage when enabled.
+pub fn Optional.get<I>(o: Optional<I>) -> Option<view I> {
+    if o.items.is_empty() { return .None }
+    .Some(o.items[0])
+}
+
+impl<I: Interceptor> Interceptor for Optional<I> {
+    /// bind_local starts an outgoing stream when enabled.
+    fn bind_local(mut x: Self, stream: Stream, now: u64) {
+        if !x.items.is_empty() { x.items[0].bind_local(stream, now) }
+    }
+    /// unbind_local forgets an outgoing stream when enabled.
+    fn unbind_local(mut x: Self, ssrc: u32) {
+        if !x.items.is_empty() { x.items[0].unbind_local(ssrc) }
+    }
+    /// bind_remote starts an incoming stream when enabled.
+    fn bind_remote(mut x: Self, stream: Stream, now: u64) {
+        if !x.items.is_empty() { x.items[0].bind_remote(stream, now) }
+    }
+    /// unbind_remote forgets an incoming stream when enabled.
+    fn unbind_remote(mut x: Self, ssrc: u32) {
+        if !x.items.is_empty() { x.items[0].unbind_remote(ssrc) }
+    }
+    /// write_rtp passes an outgoing packet through the stage when enabled.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        if !x.items.is_empty() { x.items[0].write_rtp(mut packet, now)? }
+    }
+    /// write_rtcp passes outgoing control packets through the stage when enabled.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) {
+        if !x.items.is_empty() { x.items[0].write_rtcp(packets, now) }
+    }
+    /// read_rtp passes an incoming packet through the stage when enabled.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        if !x.items.is_empty() { x.items[0].read_rtp(packet, now) }
+    }
+    /// recover_rtp passes a restored packet through the stage when enabled.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
+        if !x.items.is_empty() { x.items[0].recover_rtp(packet, now) }
+    }
+    /// read_rtcp passes incoming control packets through the stage when enabled.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: Outbox) {
+        if !x.items.is_empty() { x.items[0].read_rtcp(packets, now, mut out) }
+    }
+    /// next_deadline returns the deadline of the stage when enabled.
+    fn next_deadline(x: Self) -> Option<u64> {
+        if x.items.is_empty() { return .None }
+        x.items[0].next_deadline()
+    }
+    /// on_deadline runs due work on the stage when enabled.
+    fn on_deadline(mut x: Self, now: u64, mut out: Outbox) {
+        if !x.items.is_empty() { x.items[0].on_deadline(now, mut out) }
+    }
+}

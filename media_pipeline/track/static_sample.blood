@@ -68,6 +68,11 @@ pub fn StaticSample.write_padding<W: TrackWriter>(mut t: StaticSample, count: u6
     for packet in move t.packetizer.pad(count) { t.packets.write_rtp(move packet, mut writer, now)? }
 }
 
+/// generate_padding sends padding-only packets, matching Pion's TrackLocalStaticSample method name.
+pub fn StaticSample.generate_padding<W: TrackWriter>(mut t: StaticSample, count: u64, mut writer: W, now: u64) fails { Error, rtp.Error } {
+    t.write_padding(count, mut writer, now)?
+}
+
 /// take_units converts a repeated duration to RTP clock units and keeps the rest, so that rounding never adds up.
 priv fn StaticSample.take_units(mut t: StaticSample, duration: u64, count: u64) -> u32 {
     // Whole seconds convert without a rest.

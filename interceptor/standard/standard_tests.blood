@@ -82,3 +82,33 @@ test "an idle chain has no deadline" {
     s.unbind_remote(9)
     assert s.next_deadline().is_none() && s.stats(9).is_none()
 }
+
+/// Marker appends one fixed byte to outgoing RTP payloads for testing custom interceptors.
+@derive(Copy)
+priv struct Marker {
+    /// value is appended to each outgoing packet payload.
+    priv value: u8
+}
+
+impl interceptor.Interceptor for Marker {
+    /// write_rtp appends the marker byte.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
+        packet.payload.push(x.value)
+    }
+}
+
+test "registry toggles standard stages and composes custom interceptors" {
+    // Disabling stats and feedback stages produces an idle chain.
+    let empty = Registry.empty().build(1)
+    empty.bind_local(stream(9), START)
+    assert empty.next_deadline().is_none() && empty.stats(9).is_none()
+
+    // Enabling stats with a custom app-side interceptor counts and transforms packets.
+    let custom = Registry { stats: true, twcc_interval: .None, nack: .None, history: 1024, report_interval: .None }.build_with_app(1, Marker { value: 0xab })
+    custom.bind_local(stream(9), START)
+    let p = media(1)
+    custom.write_rtp(mut p, START)?
+    assert p.payload.len() == 11 && p.payload[10] == 0xab
+    let .Some(stats) = custom.inner().wire.stats(9) else { assert false; return }
+    assert stats.outbound.packets_sent == 1 && custom.next_deadline().is_none()
+}

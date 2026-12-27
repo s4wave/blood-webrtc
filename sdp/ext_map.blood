@@ -22,6 +22,15 @@ pub const URI_SDES_REPAIRED_RTP_STREAM_ID: str = "urn:ietf:params:rtp-hdrext:sde
 /// URI_AUDIO_LEVEL names the client audio level extension.
 pub const URI_AUDIO_LEVEL: str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
 
+/// URI_ABS_CAPTURE_TIME names the absolute capture time extension.
+pub const URI_ABS_CAPTURE_TIME: str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
+
+/// URI_PLAYOUT_DELAY names the playout delay extension.
+pub const URI_PLAYOUT_DELAY: str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
+/// URI_VIDEO_ORIENTATION names the coordination of video orientation extension.
+pub const URI_VIDEO_ORIENTATION: str = "urn:3gpp:video-orientation"
+
 /// Direction states which way media flows.
 @derive(Copy, Eq, Show)
 pub enum Direction {

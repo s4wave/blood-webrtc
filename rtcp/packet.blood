@@ -20,8 +20,18 @@ pub enum Packet {
     FullIntraRequest(FullIntraRequest)
     /// BitrateEstimate limits the bitrate of streams.
     BitrateEstimate(BitrateEstimate)
+    /// SliceLossIndication reports lost macroblock ranges.
+    SliceLossIndication(SliceLossIndication)
+    /// Tmmbr requests a temporary maximum media stream bitrate.
+    Tmmbr(Tmmbr)
+    /// Tmmbn notifies participants of active temporary maximum media stream bitrates.
+    Tmmbn(Tmmbn)
+    /// CongestionControlFeedback reports per-packet arrival offsets and ECN markings.
+    CongestionControlFeedback(CongestionControlFeedback)
     /// TransportFeedback reports the arrival of each packet.
     TransportFeedback(TransportFeedback)
+    /// ExtendedReport carries RFC 3611 extended report blocks.
+    ExtendedReport(ExtendedReport)
     /// Raw holds a whole packet of another type with its header.
     Raw(Vec<u8>)
 }
@@ -60,10 +70,15 @@ priv fn read_packet(frame: Frame, whole: [u8], body: [u8]) -> Packet fails { Err
         (KIND_SOURCE_DESCRIPTION, count) => .SourceDescription(read_source_description(body, count)?),
         (KIND_GOODBYE, count) => .Goodbye(read_goodbye(body, count)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_NACK) => .Nack(read_nack(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBR) => .Tmmbr(read_tmmbr(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBN) => .Tmmbn(read_tmmbn(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_CCFB) => .CongestionControlFeedback(read_ccfb(body)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TRANSPORT_WIDE) => .TransportFeedback(read_transport_feedback(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_PICTURE_LOSS) => .PictureLoss(read_picture_loss(body)?),
+        (KIND_PAYLOAD_FEEDBACK, FORMAT_SLI) => .SliceLossIndication(read_slice_loss(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_FULL_INTRA) => .FullIntraRequest(read_full_intra_request(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_APPLICATION) if is_bitrate_estimate(body) => .BitrateEstimate(read_bitrate_estimate(body)?),
+        (KIND_EXTENDED_REPORT, _) => .ExtendedReport(read_extended_report(body)?),
         _ => .Raw(whole.to_vec()),
     }
 }
@@ -79,7 +94,12 @@ pub fn Packet.marshal_into(p: Packet, mut out: std.bytes.Bytes) fails { Error } 
         .PictureLoss(l) => write_picture_loss(l, mut out)?,
         .FullIntraRequest(r) => write_full_intra_request(r, mut out)?,
         .BitrateEstimate(e) => write_bitrate_estimate(e, mut out)?,
+        .SliceLossIndication(s) => write_slice_loss(s, mut out)?,
+        .Tmmbr(t) => write_tmmbr(t, mut out)?,
+        .Tmmbn(t) => write_tmmbn(t, mut out)?,
+        .CongestionControlFeedback(f) => write_ccfb(f, mut out)?,
         .TransportFeedback(f) => write_transport_feedback(f, mut out)?,
+        .ExtendedReport(r) => write_extended_report(r, mut out)?,
         .Raw(bytes) => {
             if read_frame(bytes, 0)?.end != bytes.len() { fail .InvalidPacket { kind: bytes[1] } }
             out.push_bytes(bytes)
@@ -102,7 +122,20 @@ pub fn Packet.destination_ssrcs(p: Packet) -> Vec<u32> {
         .PictureLoss(l) => [l.media_ssrc],
         .FullIntraRequest(r) => r.entries.map({ entry => entry.ssrc }),
         .BitrateEstimate(e) => e.ssrcs.clone(),
+        .SliceLossIndication(s) => [s.media_ssrc],
+        .Tmmbr(t) => t.entries.map({ entry => entry.ssrc }),
+        .Tmmbn(t) => t.entries.map({ entry => entry.ssrc }),
+        .CongestionControlFeedback(f) => f.blocks.map({ block => block.media_ssrc }),
         .TransportFeedback(f) => [f.media_ssrc],
+        .ExtendedReport(r) => {
+            let ssrcs: Vec<u32> = []
+            for block in r.blocks {
+                if block is .Dlrr(items) {
+                    for item in items { ssrcs.push(item.ssrc) }
+                }
+            }
+            ssrcs
+        },
         .Raw(_) => [],
     }
 }

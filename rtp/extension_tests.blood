@@ -71,6 +71,14 @@ test "capture times carry a signed clock offset" {
     assert (try AbsCaptureTime.decode([1])).is_err()
 }
 
+test "video orientation round trips" {
+    let cvo = VideoOrientation { camera_back: true, flipped: true, rotation: 2 }
+    assert cvo.encode()? == [0x0e]
+    assert VideoOrientation.decode([0x0e])? == cvo
+    assert (try VideoOrientation { rotation: 4 }.encode()).err() == .Some(.TooLong)
+    assert (try VideoOrientation.decode([])).err() == .Some(.UnexpectedEnd)
+}
+
 test "a block that outgrows its word count in two-byte form is refused" {
     // Values of one byte take two bytes in the one-byte form and three in the other.
     let data: Vec<u8> = []

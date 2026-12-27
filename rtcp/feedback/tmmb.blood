@@ -1,0 +1,111 @@
+/// Tmmbr and Tmmbn request and notify temporary maximum media stream bitrates, as RFC 5104 sections 4.2.1 and 4.2.2 describe.
+namespace rtcp
+
+/// FORMAT_TMMBR is the feedback format of a temporary maximum media stream bitrate request.
+pub const FORMAT_TMMBR: u8 = 3
+
+/// FORMAT_TMMBN is the feedback format of a temporary maximum media stream bitrate notification.
+pub const FORMAT_TMMBN: u8 = 4
+
+/// MAX_TMMB_MANTISSA is the largest 17-bit bitrate mantissa.
+priv const MAX_TMMB_MANTISSA: u64 = 0x1_ffff
+
+/// MAX_TMMB_OVERHEAD is the largest 9-bit measured overhead in bytes.
+priv const MAX_TMMB_OVERHEAD: u16 = 0x1ff
+
+/// TmmbEntry states a maximum bitrate and measured per-packet overhead for one media stream.
+@derive(Copy, Eq, Show)
+pub struct TmmbEntry {
+    /// ssrc identifies the media stream that the bitrate limit applies to.
+    pub ssrc: u32
+    /// bitrate is the maximum bitrate in bits per second, rounded down to 17 significant bits on the wire.
+    pub bitrate: u64
+    /// overhead is the measured lower-layer overhead in bytes (9 bits).
+    pub overhead: u16 = 0
+}
+
+/// Tmmbr requests a temporary maximum media stream bitrate from one or more senders.
+@derive(Eq, Show)
+pub struct Tmmbr {
+    /// sender_ssrc identifies the participant sending the request.
+    pub sender_ssrc: u32
+    /// media_ssrc is unused and zero per RFC 5104.
+    pub media_ssrc: u32 = 0
+    /// entries lists the requested limits and holds at least one entry on the wire.
+    pub entries: Vec<TmmbEntry> = []
+}
+
+/// Tmmbn notifies participants of active temporary maximum media stream bitrate limits.
+@derive(Eq, Show)
+pub struct Tmmbn {
+    /// sender_ssrc identifies the participant sending the notification.
+    pub sender_ssrc: u32
+    /// media_ssrc is unused and zero per RFC 5104.
+    pub media_ssrc: u32 = 0
+    /// entries lists the active limits; RFC 5104 allows an empty list to clear restrictions.
+    pub entries: Vec<TmmbEntry> = []
+}
+
+/// read_tmmbr reads the body of a TMMBR packet.
+priv fn read_tmmbr(body: [u8]) -> Tmmbr fails { Error } {
+    let entries = read_tmmb_entries(body, true)?
+    Tmmbr { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4), entries: move entries }
+}
+
+/// read_tmmbn reads the body of a TMMBN packet.
+priv fn read_tmmbn(body: [u8]) -> Tmmbn fails { Error } {
+    let entries = read_tmmb_entries(body, false)?
+    Tmmbn { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4), entries: move entries }
+}
+
+/// read_tmmb_entries parses the 8-byte FCI entries shared by TMMBR and TMMBN.
+priv fn read_tmmb_entries(body: [u8], require_non_empty: bool) -> Vec<TmmbEntry> fails { Error } {
+    // Entries are 8 bytes each after the two SSRCs.
+    if body.len() < 8 { fail .UnexpectedEnd }
+    if body.len() % 8 != 0 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
+    if require_non_empty && body.len() == 8 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
+
+    // Decode exponent (6 bits), mantissa (17 bits), and overhead (9 bits).
+    let entries: Vec<TmmbEntry> = []
+    for i in 1..body.len() / 8 {
+        let ssrc = std.bytes.load_u32_be(body, i * 8)
+        let word = std.bytes.load_u32_be(body, i * 8 + 4)
+        let exp = (word >> 26).to_u64()
+        let mantissa = (word >> 9).to_u64() & MAX_TMMB_MANTISSA
+        let fits = mantissa <= u64.MAX >> exp
+        let bitrate = if fits { mantissa << exp } else { u64.MAX }
+        entries.push(TmmbEntry { ssrc, bitrate, overhead: (word & MAX_TMMB_OVERHEAD.to_u32()).to_u16() })
+    }
+    entries
+}
+
+/// write_tmmbr appends a TMMBR packet.
+priv fn write_tmmbr(t: Tmmbr, mut out: std.bytes.Bytes) fails { Error } {
+    if t.entries.is_empty() { fail .InvalidField { kind: KIND_TRANSPORT_FEEDBACK } }
+    write_tmmb(FORMAT_TMMBR, t.sender_ssrc, t.media_ssrc, t.entries, mut out)?
+}
+
+/// write_tmmbn appends a TMMBN packet.
+priv fn write_tmmbn(t: Tmmbn, mut out: std.bytes.Bytes) fails { Error } {
+    write_tmmb(FORMAT_TMMBN, t.sender_ssrc, t.media_ssrc, t.entries, mut out)?
+}
+
+/// write_tmmb appends the shared header and FCI entries of TMMBR and TMMBN.
+priv fn write_tmmb(format: u8, sender_ssrc: u32, media_ssrc: u32, entries: [TmmbEntry], mut out: std.bytes.Bytes) fails { Error } {
+    // Write the feedback header and SSRCs.
+    let kind = KIND_TRANSPORT_FEEDBACK
+    let start = begin_packet(mut out, kind, format.to_u64())?
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+
+    // Encode each entry with the smallest exponent whose mantissa fits in 17 bits.
+    for entry in entries {
+        if entry.overhead > MAX_TMMB_OVERHEAD { fail .InvalidField { kind } }
+        let exp: u32 = 0
+        while entry.bitrate >> exp.to_u64() > MAX_TMMB_MANTISSA { exp += 1 }
+        let mantissa = (entry.bitrate >> exp.to_u64()).to_u32()
+        out.push_u32_be(entry.ssrc)
+        out.push_u32_be((exp << 26) | (mantissa << 9) | entry.overhead.to_u32())
+    }
+    end_packet(mut out, start)?
+}

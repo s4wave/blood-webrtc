@@ -142,7 +142,7 @@ pub fn Pipeline.settle<I: interceptor.Interceptor>(mut p: Pipeline<I>, now: u64)
         if p.transceivers[i].is_stopped || p.transceivers[i].remote_direction.is_none() { continue }
         p.transceivers[i].current = .Some(settled_direction(p.transceivers[i]))
         if p.transceivers[i].is_send_allowed() { start_sending(mut p, i, now) } else { stop_sending(mut p, i) }
-        if p.transceivers[i].is_receive_allowed() { p.transceivers[i].receiver.is_active = true } else { stop_receiving(mut p, i) }
+        if p.transceivers[i].is_receive_allowed() { start_receiving(mut p, i) } else { stop_receiving(mut p, i) }
     }
 
     // Media may overtake the description that announces its stream.

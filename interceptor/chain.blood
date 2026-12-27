@@ -1,0 +1,69 @@
+/// Chain wraps an interceptor with fluent builders that compose Link stages in explicit wire-to-app order.
+namespace interceptor
+
+/// Noop is a stage that leaves every packet unchanged and sets no deadlines.
+@derive(Copy, Eq, Show)
+pub struct Noop {}
+
+impl Interceptor for Noop {}
+
+/// Chain wraps an interceptor pipeline with fluent app-side and wire-side composition methods.
+pub struct Chain<I> {
+    /// inner holds the composed interceptor pipeline.
+    priv inner: I
+}
+
+/// empty returns a chain containing only Noop.
+pub fn Chain.empty() -> Chain<Noop> {
+    Chain { inner: Noop {} }
+}
+
+/// new wraps an existing interceptor as the start of a chain.
+pub fn Chain.new<I: Interceptor>(move stage: I) -> Chain<I> {
+    Chain { inner: move stage }
+}
+
+/// then_app appends a stage closer to the application than the current chain.
+pub fn Chain.then_app<I: Interceptor, B: Interceptor>(move c: Chain<I>, move stage: B) -> Chain<Link<I, B>> {
+    Chain { inner: Link { wire: move c.inner, app: move stage } }
+}
+
+/// then_wire prepends a stage closer to the network than the current chain.
+pub fn Chain.then_wire<I: Interceptor, A: Interceptor>(move c: Chain<I>, move stage: A) -> Chain<Link<A, I>> {
+    Chain { inner: Link { wire: move stage, app: move c.inner } }
+}
+
+/// inner borrows the composed interceptor.
+pub fn Chain.inner<I>(c: Chain<I>) -> view I {
+    c.inner
+}
+
+/// into_inner unwraps and returns the composed interceptor.
+pub fn Chain.into_inner<I>(move c: Chain<I>) -> I {
+    move c.inner
+}
+
+impl<I: Interceptor> Interceptor for Chain<I> {
+    /// bind_local starts an outgoing stream in the chain.
+    fn bind_local(mut x: Self, stream: Stream, now: u64) { x.inner.bind_local(stream, now) }
+    /// unbind_local forgets an outgoing stream in the chain.
+    fn unbind_local(mut x: Self, ssrc: u32) { x.inner.unbind_local(ssrc) }
+    /// bind_remote starts an incoming stream in the chain.
+    fn bind_remote(mut x: Self, stream: Stream, now: u64) { x.inner.bind_remote(stream, now) }
+    /// unbind_remote forgets an incoming stream in the chain.
+    fn unbind_remote(mut x: Self, ssrc: u32) { x.inner.unbind_remote(ssrc) }
+    /// write_rtp passes an outgoing packet through the chain.
+    fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } { x.inner.write_rtp(mut packet, now)? }
+    /// write_rtcp passes outgoing control packets through the chain.
+    fn write_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64) { x.inner.write_rtcp(packets, now) }
+    /// read_rtp passes an incoming packet through the chain.
+    fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) { x.inner.read_rtp(packet, now) }
+    /// recover_rtp passes a restored packet through the chain.
+    fn recover_rtp(mut x: Self, packet: rtp.Packet, now: u64) { x.inner.recover_rtp(packet, now) }
+    /// read_rtcp passes incoming control packets through the chain.
+    fn read_rtcp(mut x: Self, packets: [rtcp.Packet], now: u64, mut out: Outbox) { x.inner.read_rtcp(packets, now, mut out) }
+    /// next_deadline returns the earliest deadline in the chain.
+    fn next_deadline(x: Self) -> Option<u64> { x.inner.next_deadline() }
+    /// on_deadline runs due work across the chain.
+    fn on_deadline(mut x: Self, now: u64, mut out: Outbox) { x.inner.on_deadline(now, mut out) }
+}

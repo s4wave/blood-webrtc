@@ -1,0 +1,71 @@
+/// SliceLossIndication tells a video sender which macroblocks of a picture were lost, as RFC 4585 section 6.3.2 describes.
+namespace rtcp
+
+/// FORMAT_SLI is the feedback format of a slice loss indication.
+pub const FORMAT_SLI: u8 = 2
+
+/// MAX_SLI_MACROBLOCK is the largest 13-bit first macroblock or count value.
+priv const MAX_SLI_MACROBLOCK: u16 = 0x1fff
+
+/// MAX_SLI_PICTURE_ID is the largest 6-bit picture identifier.
+priv const MAX_SLI_PICTURE_ID: u8 = 0x3f
+
+/// SliEntry describes one contiguous run of lost macroblocks in a picture.
+@derive(Copy, Eq, Show)
+pub struct SliEntry {
+    /// first is the address of the first lost macroblock (13 bits).
+    pub first: u16
+    /// number is the count of consecutive lost macroblocks (13 bits).
+    pub number: u16
+    /// picture_id is the six least significant bits of the picture identifier.
+    pub picture_id: u8
+}
+
+/// SliceLossIndication reports lost macroblock ranges of one video stream.
+@derive(Eq, Show)
+pub struct SliceLossIndication {
+    /// sender_ssrc identifies the participant reporting the loss.
+    pub sender_ssrc: u32
+    /// media_ssrc identifies the video stream that lost macroblocks.
+    pub media_ssrc: u32
+    /// entries lists the lost macroblock runs and holds at least one entry on the wire.
+    pub entries: Vec<SliEntry> = []
+}
+
+/// read_slice_loss reads the body of a slice loss indication.
+priv fn read_slice_loss(body: [u8]) -> SliceLossIndication fails { Error } {
+    // At least one 4-byte FCI entry must follow the two SSRCs.
+    if body.len() < 8 { fail .UnexpectedEnd }
+    if body.len() == 8 || body.len() % 4 != 0 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
+
+    // Unpack each 32-bit FCI entry into 13-bit first, 13-bit number, and 6-bit picture ID.
+    let s = SliceLossIndication { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    for i in 2..body.len() / 4 {
+        let word = std.bytes.load_u32_be(body, i * 4)
+        s.entries.push(SliEntry {
+            first: (word >> 19).to_u16(),
+            number: ((word >> 6) & MAX_SLI_MACROBLOCK.to_u32()).to_u16(),
+            picture_id: (word & MAX_SLI_PICTURE_ID.to_u32()).to_u8(),
+        })
+    }
+    s
+}
+
+/// write_slice_loss appends the slice loss indication packet.
+priv fn write_slice_loss(s: SliceLossIndication, mut out: std.bytes.Bytes) fails { Error } {
+    // Refuse empty lists or values that overflow their bit fields.
+    let kind = KIND_PAYLOAD_FEEDBACK
+    if s.entries.is_empty() { fail .InvalidField { kind } }
+    let start = begin_packet(mut out, kind, FORMAT_SLI.to_u64())?
+    out.push_u32_be(s.sender_ssrc)
+    out.push_u32_be(s.media_ssrc)
+
+    // Pack each FCI entry into one 32-bit big-endian word.
+    for entry in s.entries {
+        if entry.first > MAX_SLI_MACROBLOCK || entry.number > MAX_SLI_MACROBLOCK || entry.picture_id > MAX_SLI_PICTURE_ID {
+            fail .InvalidField { kind }
+        }
+        out.push_u32_be((entry.first.to_u32() << 19) | (entry.number.to_u32() << 6) | entry.picture_id.to_u32())
+    }
+    end_packet(mut out, start)?
+}

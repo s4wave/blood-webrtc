@@ -28,6 +28,66 @@ pub fn Pipeline.remove_layers<I: interceptor.Interceptor>(mut p: Pipeline<I>, in
     p.transceivers[index].sender.encodings.clear()
 }
 
+/// replace_track swaps the track metadata and codec of an outgoing layer without changing its SSRCs or requiring renegotiation.
+pub fn Pipeline.replace_track<I: interceptor.Interceptor>(
+    mut p: Pipeline<I>, index: u64, layer: u64, move info: media_pipeline.track.TrackInfo, now: u64,
+) fails { Error } {
+    // Validate the transceiver, layer index, media kind, and simulcast layer name.
+    check_live(p, index)?
+    if layer >= p.transceivers[index].sender.encodings.len() { fail .NoTrack }
+    if info.codec.kind() != .Some(p.transceivers[index].kind) { fail .KindMismatch }
+    if p.transceivers[index].sender.encodings.len() > 1 && p.transceivers[index].sender.encodings[layer].info.rid != info.rid {
+        fail .LayerMismatch
+    }
+
+    // Layers that are not yet sending only update their stored metadata.
+    let old_format = p.transceivers[index].sender.encodings[layer].format.clone()
+    let .Some(previous) = old_format else {
+        p.transceivers[index].sender.encodings[layer].info = move info
+        return
+    }
+
+    // Active layers must keep a codec supported by the current negotiation.
+    let formats = p.transceivers[index].formats(p.engine)
+    let .Some(found) = formats.find(info.codec) else { fail .UnsupportedCodec }
+    let next_format = formats.formats()[found.index].clone()
+    let numbers = p.transceivers[index].sender.encodings[layer].numbers
+    let next_repair: Option<u8> = if numbers.repair_ssrc.is_some() { formats.repair_of(next_format.payload_type) } else { .None }
+    let prev_repair: Option<u8> = if numbers.repair_ssrc.is_some() { formats.repair_of(previous.payload_type) } else { .None }
+    let needs_rebind = previous.codec.clock_rate != next_format.codec.clock_rate || previous.codec.feedback != next_format.codec.feedback || prev_repair != next_repair
+    if needs_rebind {
+        p.interceptor.unbind_local(numbers.ssrc)
+        if numbers.repair_ssrc is .Some(ssrc) { let _ = p.outgoing.remove(ssrc) }
+        let stream = describe_stream(p, index, numbers.ssrc, next_format, .SendOnly)
+        if numbers.repair_ssrc is .Some(ssrc) {
+            if next_repair is .Some(payload_type) {
+                stream.repair = .Some(interceptor.Repair { ssrc, payload_type, first_sequence: numbers.repair_sequence })
+                p.outgoing.insert(ssrc, Outgoing { transceiver: index, layer, is_repair: true })
+            }
+        }
+        p.interceptor.bind_local(stream, now)
+    }
+
+    // Commit the replacement track and negotiated format.
+    p.transceivers[index].sender.encodings[layer].info = move info
+    p.transceivers[index].sender.encodings[layer].format = .Some(move next_format)
+}
+
+/// generate_padding sends padding-only RTP packets on a settled outgoing layer for bandwidth probing.
+pub fn Pipeline.generate_padding<I: interceptor.Interceptor>(
+    mut p: Pipeline<I>, index: u64, layer: u64, sequence: u16, timestamp: u32, count: u64, now: u64,
+) fails { Error, media_pipeline.track.Error, rtp.Error } {
+    // Confirm the target layer exists and is currently sending.
+    check_live(p, index)?
+    if layer >= p.transceivers[index].sender.encodings.len() { fail .NoTrack }
+    let encoding: view Encoding = p.transceivers[index].sender.encodings[layer]
+    let .Some(format) = encoding.format else { fail .NotSending }
+
+    // Emit each padding packet through the interceptor chain.
+    let packetizer = rtp.Packetizer.new(format.payload_type, encoding.numbers.ssrc, sequence, timestamp)
+    for packet in move packetizer.pad(count) { p.write_rtp(move packet, now)? }
+}
+
 /// binding returns what a track needs to send a layer that the peers have settled.
 pub fn Pipeline.binding<I>(p: Pipeline<I>, index: u64, layer: u64) -> media_pipeline.track.Binding fails { Error } {
     // The layer must exist and send.

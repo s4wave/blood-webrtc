@@ -12,6 +12,8 @@ pub struct Config {
     pub connection: u64 = 0
     /// ssrc identifies this participant in feedback, and the caller picks it at random.
     pub ssrc: u32
+    /// fire_on_track_before_first_rtp emits TrackStarted when settle activates a receiver, before RTP arrives.
+    pub fire_on_track_before_first_rtp: bool = false
 }
 
 /// Pipeline owns the transceivers, the routes of all streams, and the interceptors.

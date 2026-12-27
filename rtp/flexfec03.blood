@@ -1,0 +1,294 @@
+/// FlexFec03 implements the draft-ietf-payload-flexible-fec-scheme-03 packet header and single-SSRC XOR parity recovery.
+namespace rtp
+
+/// FLEX_FEC_BASE_HEADER_SIZE is the fixed size before the per-SSRC protection blocks.
+priv const FLEX_FEC_BASE_HEADER_SIZE: u64 = 12
+
+/// MAX_FLEX_FEC_MASK_BITS is the largest sequence-number span covered by the 15+31+63 bit masks.
+pub const MAX_FLEX_FEC_MASK_BITS: u64 = 109
+
+/// MASK_K15 is the MSB of the first 16-bit mask word.
+priv const MASK_K15: u16 = 0x8000
+
+/// MASK_K31 is the MSB of the optional 32-bit mask word.
+priv const MASK_K31: u32 = 0x8000_0000
+
+/// MASK_K63 is the MSB of the optional 64-bit mask word.
+priv const MASK_K63: u64 = 0x8000_0000_0000_0000
+
+/// FlexFecSource describes one protected media SSRC and the relative packet bitmasks.
+@derive(Copy, Eq, Show)
+pub struct FlexFecSource {
+    /// ssrc identifies the protected RTP media stream.
+    pub ssrc: u32
+    /// sn_base is the lowest protected sequence number for this stream.
+    pub sn_base: u16
+    /// mask0 covers offsets 0 through 14 relative to sn_base (15 bits, MSB is offset 0).
+    pub mask0: u16
+    /// mask1 optionally covers offsets 15 through 45 relative to sn_base (31 bits, MSB is offset 15).
+    pub mask1: Option<u32> = .None
+    /// mask2 optionally covers offsets 46 through 108 relative to sn_base (63 bits, MSB is offset 46).
+    pub mask2: Option<u64> = .None
+}
+
+/// FlexFecHeader holds the XOR header recovery fields and protected SSRC blocks of a FlexFEC-03 packet.
+@derive(Eq, Show)
+pub struct FlexFecHeader {
+    /// header_byte0 holds XORed P, X, and CC bits with the top two bits cleared.
+    pub header_byte0: u8
+    /// header_byte1 holds XORed M and PT bits.
+    pub header_byte1: u8
+    /// length_recovery holds the XORed packet length excluding the 12-byte fixed RTP header.
+    pub length_recovery: u16
+    /// timestamp_recovery holds the XORed 32-bit RTP timestamp.
+    pub timestamp_recovery: u32
+    /// sources lists the protected media streams and their sequence masks.
+    pub sources: Vec<FlexFecSource> = []
+}
+
+/// FlexFecPacket pairs a FlexFEC-03 header with its XOR repair payload.
+@derive(Eq, Show)
+pub struct FlexFecPacket {
+    /// header carries the recovery fields and protection masks.
+    pub header: FlexFecHeader
+    /// payload carries the XORed RTP bytes following the 12-byte fixed header.
+    pub payload: Vec<u8> = []
+}
+
+/// covered_sequences returns every sequence number protected by a source block.
+pub fn covered_sequences(s: FlexFecSource) -> Vec<u16> {
+    // Emit offsets covered by the mandatory 15-bit mask.
+    let out: Vec<u16> = []
+    for i in 0..15u16 {
+        if (s.mask0 & (1u16 << (14 - i))) != 0 { out.push(s.sn_base.wrapping_add(i)) }
+    }
+
+    // Emit offsets covered by the optional 31-bit mask.
+    if s.mask1 is .Some(m1) {
+        for i in 0..31u32 {
+            if (m1 & (1u32 << (30 - i))) != 0 { out.push(s.sn_base.wrapping_add(15 + i.to_u16())) }
+        }
+    }
+
+    // Emit offsets covered by the optional 63-bit mask.
+    if s.mask2 is .Some(m2) {
+        for i in 0..63u64 {
+            if (m2 & (1u64 << (62 - i))) != 0 { out.push(s.sn_base.wrapping_add(46 + i.to_u16())) }
+        }
+    }
+    out
+}
+
+/// encode serializes the FlexFEC-03 header and repair payload bytes.
+pub fn FlexFecPacket.encode(p: FlexFecPacket) -> Vec<u8> fails { Error } {
+    // Reserve capacity and write the fixed 12-byte header with R/F bits cleared.
+    let h: view FlexFecHeader = p.header
+    if h.sources.len() > 255 { fail .TooLong }
+    let out = std.bytes.Bytes.with_capacity(FLEX_FEC_BASE_HEADER_SIZE + h.sources.len() * 14 + p.payload.len())
+    out.push_byte(h.header_byte0 & 0x3f)
+    out.push_byte(h.header_byte1)
+    out.push_u16_be(h.length_recovery)
+    out.push_u32_be(h.timestamp_recovery)
+
+    // Write the protected source count and reserved bytes.
+    out.push_byte(h.sources.len().to_u8())
+    out.push_u24_be(0)
+
+    // Write each protected SSRC and its K-bit-terminated mask chain.
+    for s in h.sources {
+        encode_source(s, mut out)?
+    }
+    out.push_bytes(p.payload)
+    out.into_vec()
+}
+
+/// encode_source appends one protected SSRC entry and its mask words.
+priv fn encode_source(s: FlexFecSource, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the SSRC and base sequence number after checking mask0's K bit.
+    if (s.mask0 & MASK_K15) != 0 { fail .InvalidHeader }
+    out.push_u32_be(s.ssrc)
+    out.push_u16_be(s.sn_base)
+
+    // Mask2 requires mask1 to be present so the K-bit chain stays unambiguous.
+    if s.mask2.is_some() && s.mask1.is_none() { fail .InvalidHeader }
+    let .Some(m1) = s.mask1 else {
+        out.push_u16_be(s.mask0 | MASK_K15)
+        return
+    }
+    if (m1 & MASK_K31) != 0 { fail .InvalidHeader }
+    out.push_u16_be(s.mask0)
+
+    // Terminate on mask1 or continue to mask2.
+    let .Some(m2) = s.mask2 else {
+        out.push_u32_be(m1 | MASK_K31)
+        return
+    }
+    if (m2 & MASK_K63) != 0 { fail .InvalidHeader }
+    out.push_u32_be(m1)
+    out.push_u64_be(m2 | MASK_K63)
+}
+
+/// decode parses a FlexFEC-03 payload into its header and XOR repair bytes.
+pub fn FlexFecPacket.decode(data: [u8]) -> FlexFecPacket fails { Error } {
+    // Require the base header and reject non-flexible variants where R or F is set.
+    if data.len() < FLEX_FEC_BASE_HEADER_SIZE { fail .UnexpectedEnd }
+    if (data[0] & 0xc0) != 0 { fail .InvalidHeader }
+    let ssrc_count = data[8].to_u64()
+    let header = FlexFecHeader {
+        header_byte0: data[0] & 0x3f,
+        header_byte1: data[1],
+        length_recovery: std.bytes.load_u16_be(data, 2),
+        timestamp_recovery: std.bytes.load_u32_be(data, 4),
+    }
+
+    // Parse each SSRC block and its variable-length mask chain.
+    let at = FLEX_FEC_BASE_HEADER_SIZE
+    for _ in 0..ssrc_count {
+        let parsed = decode_source(data, mut at)?
+        header.sources.push(parsed)
+    }
+    FlexFecPacket { header: move header, payload: data[at..].to_vec() }
+}
+
+/// decode_source parses one protected SSRC block and advances at past its final mask word.
+priv fn decode_source(data: [u8], mut at: u64) -> FlexFecSource fails { Error } {
+    // Read SSRC, base sequence number, and the mandatory 16-bit mask word.
+    if data.len() - at < 8 { fail .UnexpectedEnd }
+    let ssrc = std.bytes.load_u32_be(data, at)
+    let sn_base = std.bytes.load_u16_be(data, at + 4)
+    let raw0 = std.bytes.load_u16_be(data, at + 6)
+    at += 8
+    let mask0 = raw0 & 0x7fff
+    if (raw0 & MASK_K15) != 0 { return FlexFecSource { ssrc, sn_base, mask0 } }
+
+    // Read the optional 32-bit mask word.
+    if data.len() - at < 4 { fail .UnexpectedEnd }
+    let raw1 = std.bytes.load_u32_be(data, at)
+    at += 4
+    let mask1 = raw1 & 0x7fff_ffff
+    if (raw1 & MASK_K31) != 0 { return FlexFecSource { ssrc, sn_base, mask0, mask1: .Some(mask1) } }
+
+    // Read the optional 64-bit mask word, which must set K=1.
+    if data.len() - at < 8 { fail .UnexpectedEnd }
+    let raw2 = std.bytes.load_u64_be(data, at)
+    at += 8
+    if (raw2 & MASK_K63) == 0 { fail .InvalidHeader }
+    FlexFecSource { ssrc, sn_base, mask0, mask1: .Some(mask1), mask2: .Some(raw2 & 0x7fff_ffff_ffff_ffff) }
+}
+
+/// protect builds a single-SSRC FlexFEC-03 XOR repair packet covering the given media packets.
+pub fn FlexFecPacket.protect(ssrc: u32, sn_base: u16, media_packets: [Packet]) -> FlexFecPacket fails { Error } {
+    // Validate input and locate the longest body after the fixed 12-byte RTP header.
+    if media_packets.is_empty() { fail .InvalidUnit }
+    let encoded: Vec<Vec<u8>> = []
+    let max_body: u64 = 0
+    for packet in media_packets {
+        if packet.header.ssrc != ssrc { fail .InvalidHeader }
+        let bytes = packet.marshal()?
+        if bytes.len() - MIN_HEADER_SIZE > max_body { max_body = bytes.len() - MIN_HEADER_SIZE }
+        encoded.push(move bytes)
+    }
+
+    // Initialize the running XOR parity buffers and protection masks.
+    let byte0: u8 = 0
+    let byte1: u8 = 0
+    let length_rec: u16 = 0
+    let ts_rec: u32 = 0
+    let repair = Vec.filled<u8>(max_body, 0)
+
+    // Fold each media packet into the parity state and mark its mask offset.
+    let mask0: u16 = 0
+    let mask1: u32 = 0
+    let mask2: u64 = 0
+    let has_mask1 = false
+    let has_mask2 = false
+    for i in 0..media_packets.len() {
+        let offset = media_packets[i].header.sequence_number.wrapping_sub(sn_base).to_u64()
+        if offset >= MAX_FLEX_FEC_MASK_BITS { fail .TooLong }
+        set_mask_bit(offset, mut mask0, mut mask1, mut mask2, mut has_mask1, mut has_mask2)
+        xor_packet(encoded[i], mut byte0, mut byte1, mut length_rec, mut ts_rec, mut repair)
+    }
+
+    // Emit only the mask words needed to reach the highest protected offset.
+    let opt1: Option<u32> = if has_mask1 || has_mask2 { .Some(mask1) } else { .None }
+    let opt2: Option<u64> = if has_mask2 { .Some(mask2) } else { .None }
+    let source = FlexFecSource { ssrc, sn_base, mask0, mask1: opt1, mask2: opt2 }
+    FlexFecPacket {
+        header: FlexFecHeader {
+            header_byte0: byte0 & 0x3f, header_byte1: byte1, length_recovery: length_rec, timestamp_recovery: ts_rec, sources: [source],
+        },
+        payload: move repair,
+    }
+}
+
+/// recover reconstructs a single missing RTP packet from a single-SSRC FlexFEC-03 packet and the other protected packets.
+pub fn FlexFecPacket.recover(repair: FlexFecPacket, missing_seq: u16, received: [Packet]) -> Packet fails { Error } {
+    // Only a single-SSRC packet covering missing_seq can be recovered here.
+    if repair.header.sources.len() != 1 { fail .InvalidHeader }
+    let source = repair.header.sources[0]
+    let covered = covered_sequences(source)
+    if !covered.contains(missing_seq) { fail .InvalidUnit }
+
+    // Seed the recovery state from the FlexFEC header and repair payload.
+    let byte0 = repair.header.header_byte0 & 0x3f
+    let byte1 = repair.header.header_byte1
+    let length_rec = repair.header.length_recovery
+    let ts_rec = repair.header.timestamp_recovery
+    let body = repair.payload.clone()
+
+    // XOR out every other protected packet so only the missing packet remains.
+    for seq in covered {
+        if seq == missing_seq { continue }
+        let .Some(idx) = find_packet(received, source.ssrc, seq) else { fail .MissingStart }
+        let bytes = received[idx].marshal()?
+        if bytes.len() - MIN_HEADER_SIZE > body.len() { fail .InvalidUnit }
+        xor_packet(bytes, mut byte0, mut byte1, mut length_rec, mut ts_rec, mut body)
+    }
+
+    // Allocate the recovered packet buffer and write the fixed 12-byte RTP header.
+    let recovered_len = length_rec.to_u64()
+    if recovered_len > body.len() { fail .InvalidUnit }
+    let out = std.bytes.Bytes.with_capacity(MIN_HEADER_SIZE + recovered_len)
+    out.push_byte(0x80 | byte0)
+    out.push_byte(byte1)
+    out.push_u16_be(missing_seq)
+    out.push_u32_be(ts_rec)
+    out.push_u32_be(source.ssrc)
+
+    // Append the recovered RTP body and validate it with unmarshal.
+    out.push_bytes(body[..recovered_len])
+    Packet.unmarshal(out.view_of())?
+}
+
+/// set_mask_bit sets the protection bit for one relative sequence offset.
+priv fn set_mask_bit(offset: u64, mut mask0: u16, mut mask1: u32, mut mask2: u64, mut has_mask1: bool, mut has_mask2: bool) {
+    if offset < 15 {
+        mask0 |= 1u16 << (14 - offset.to_u16())
+    } else if offset < 46 {
+        has_mask1 = true
+        mask1 |= 1u32 << (45 - offset.to_u32())
+    } else {
+        has_mask2 = true
+        mask2 |= 1u64 << (108 - offset)
+    }
+}
+
+/// xor_packet folds one marshaled RTP packet into the running XOR parity state.
+priv fn xor_packet(bytes: [u8], mut byte0: u8, mut byte1: u8, mut length_rec: u16, mut ts_rec: u32, mut body: Vec<u8>) {
+    // Fold the fixed header recovery fields and then the remaining RTP bytes.
+    byte0 ^= bytes[0] & 0x3f
+    byte1 ^= bytes[1]
+    length_rec ^= (bytes.len() - MIN_HEADER_SIZE).to_u16()
+    ts_rec ^= std.bytes.load_u32_be(bytes, 4)
+    for i in 0..bytes.len() - MIN_HEADER_SIZE {
+        body[i] ^= bytes[MIN_HEADER_SIZE + i]
+    }
+}
+
+/// find_packet locates a packet by SSRC and sequence number.
+priv fn find_packet(packets: [Packet], ssrc: u32, seq: u16) -> Option<u64> {
+    for i in 0..packets.len() {
+        if packets[i].header.ssrc == ssrc && packets[i].header.sequence_number == seq { return .Some(i) }
+    }
+    .None
+}

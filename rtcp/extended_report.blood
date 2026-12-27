@@ -1,0 +1,149 @@
+/// ExtendedReport carries RFC 3611 extended report blocks such as receiver reference time and DLRR.
+namespace rtcp
+
+/// XR_BLOCK_LOSS_RLE identifies the RFC 3611 Loss RLE report block.
+pub const XR_BLOCK_LOSS_RLE: u8 = 1
+
+/// XR_BLOCK_DUPLICATE_RLE identifies the RFC 3611 Duplicate RLE report block.
+pub const XR_BLOCK_DUPLICATE_RLE: u8 = 2
+
+/// XR_BLOCK_PACKET_RECEIPT_TIMES identifies the RFC 3611 Packet Receipt Times report block.
+pub const XR_BLOCK_PACKET_RECEIPT_TIMES: u8 = 3
+
+/// XR_BLOCK_RECEIVER_REFERENCE_TIME identifies the RFC 3611 Receiver Reference Time report block.
+pub const XR_BLOCK_RECEIVER_REFERENCE_TIME: u8 = 4
+
+/// XR_BLOCK_DLRR identifies the RFC 3611 Delay since the Last Receiver Report block.
+pub const XR_BLOCK_DLRR: u8 = 5
+
+/// XR_BLOCK_STATISTICS_SUMMARY identifies the RFC 3611 Statistics Summary report block.
+pub const XR_BLOCK_STATISTICS_SUMMARY: u8 = 6
+
+/// XR_BLOCK_VOIP_METRICS identifies the RFC 3611 VoIP Metrics report block.
+pub const XR_BLOCK_VOIP_METRICS: u8 = 7
+
+/// DlrrItem echoes one receiver reference time block and the delay since it arrived.
+@derive(Copy, Eq, Show)
+pub struct DlrrItem {
+    /// ssrc identifies the receiver whose reference time is echoed.
+    pub ssrc: u32
+    /// last_rr is the middle 32 bits of the received NTP timestamp.
+    pub last_rr: u32
+    /// delay is the wait since receiving the reference time in units of 1/65536 second.
+    pub delay: u32
+}
+
+/// XrBlock is one typed or raw RFC 3611 extended report block.
+@derive(Eq, Show)
+pub enum XrBlock {
+    /// ReceiverReferenceTime conveys a 64-bit NTP timestamp for non-sender RTT measurement.
+    ReceiverReferenceTime {
+        /// ntp_timestamp is the sender's wall-clock time in NTP 32.32 fixed-point format.
+        ntp_timestamp: u64
+    }
+    /// Dlrr echoes receiver reference timestamps for one or more SSRCs.
+    Dlrr(Vec<DlrrItem>)
+    /// Raw preserves any other extended report block with its header metadata and payload bytes.
+    Raw {
+        /// block_type is the RFC 3611 block type byte.
+        block_type: u8
+        /// type_specific is the block-type-specific byte.
+        type_specific: u8
+        /// data is the block payload, whose length must be a multiple of 4 bytes.
+        data: Vec<u8>
+    }
+}
+
+/// ExtendedReport is an RTCP XR packet (PT=207) carrying one or more report blocks.
+@derive(Eq, Show)
+pub struct ExtendedReport {
+    /// sender_ssrc identifies the participant sending the extended report.
+    pub sender_ssrc: u32
+    /// blocks lists the report blocks inside the packet.
+    pub blocks: Vec<XrBlock> = []
+}
+
+/// read_extended_report reads the body of an RTCP XR packet.
+priv fn read_extended_report(body: [u8]) -> ExtendedReport fails { Error } {
+    // Parse each 4-byte block header and its word-sized payload.
+    if body.len() < 4 { fail .UnexpectedEnd }
+    let report = ExtendedReport { sender_ssrc: std.bytes.load_u32_be(body, 0) }
+    let at: u64 = 4
+    while at < body.len() {
+        if body.len() - at < 4 { fail .UnexpectedEnd }
+        let block_type = body[at]
+        let type_specific = body[at + 1]
+        let data_len = std.bytes.load_u16_be(body, at + 2).to_u64() * 4
+        at += 4
+        if body.len() - at < data_len { fail .UnexpectedEnd }
+        report.blocks.push(read_xr_block(block_type, type_specific, body[at..at + data_len])?)
+        at += data_len
+    }
+    report
+}
+
+/// read_xr_block decodes one RFC 3611 block payload by block type.
+priv fn read_xr_block(block_type: u8, type_specific: u8, data: [u8]) -> XrBlock fails { Error } {
+    match block_type {
+        XR_BLOCK_RECEIVER_REFERENCE_TIME => {
+            if data.len() != 8 { fail .InvalidPacket { kind: KIND_EXTENDED_REPORT } }
+            .ReceiverReferenceTime { ntp_timestamp: std.bytes.load_u64_be(data, 0) }
+        },
+        XR_BLOCK_DLRR => {
+            if data.len() % 12 != 0 { fail .InvalidPacket { kind: KIND_EXTENDED_REPORT } }
+            let items: Vec<DlrrItem> = []
+            for i in 0..data.len() / 12 {
+                let offset = i * 12
+                items.push(DlrrItem {
+                    ssrc: std.bytes.load_u32_be(data, offset),
+                    last_rr: std.bytes.load_u32_be(data, offset + 4),
+                    delay: std.bytes.load_u32_be(data, offset + 8),
+                })
+            }
+            .Dlrr(move items)
+        },
+        _ => .Raw { block_type, type_specific, data: data.to_vec() },
+    }
+}
+
+/// write_extended_report appends an RTCP XR packet.
+priv fn write_extended_report(report: ExtendedReport, mut out: std.bytes.Bytes) fails { Error } {
+    // Write the packet header and sender SSRC.
+    let kind = KIND_EXTENDED_REPORT
+    let start = begin_packet(mut out, kind, 0)?
+    out.push_u32_be(report.sender_ssrc)
+
+    // Serialize each block with its length in 32-bit words.
+    for block in report.blocks {
+        match block {
+            .ReceiverReferenceTime { ntp_timestamp } => {
+                out.push_byte(XR_BLOCK_RECEIVER_REFERENCE_TIME)
+                out.push_byte(0)
+                out.push_u16_be(2)
+                out.push_u64_be(ntp_timestamp)
+            },
+            .Dlrr(items) => {
+                let words = items.len() * 3
+                if words > 0xffff { fail .TooLong { kind } }
+                out.push_byte(XR_BLOCK_DLRR)
+                out.push_byte(0)
+                out.push_u16_be(words.to_u16())
+                for item in items {
+                    out.push_u32_be(item.ssrc)
+                    out.push_u32_be(item.last_rr)
+                    out.push_u32_be(item.delay)
+                }
+            },
+            .Raw { block_type, type_specific, data } => {
+                if data.len() % 4 != 0 { fail .InvalidField { kind } }
+                let words = data.len() / 4
+                if words > 0xffff { fail .TooLong { kind } }
+                out.push_byte(block_type)
+                out.push_byte(type_specific)
+                out.push_u16_be(words.to_u16())
+                out.push_bytes(data)
+            },
+        }
+    }
+    end_packet(mut out, start)?
+}

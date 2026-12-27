@@ -303,3 +303,49 @@ test "write_section emits media ssrc lines before rtx ssrc lines" {
     for i in 0..4u64 { assert sources[i].starts_with("200 ") }
     for i in 4..8u64 { assert sources[i].starts_with("201 ") }
 }
+
+test "replace_track swaps metadata and codec without changing ssrc" {
+    let w = one_camera()?
+    let updated = media_pipeline.track.TrackInfo {
+        id: "screen", stream_id: "alice", codec: media_engine.Codec { mime_type: media_engine.MIME_H264, clock_rate: 90000 },
+    }
+    w.alice.replace_track(0, 0, move updated, START)?
+    let binding = w.alice.binding(0, 0)?
+    assert binding.ssrc == 200 && binding.format.codec.is(media_engine.MIME_H264)
+    assert w.alice.transceivers()[0].sender().encodings()[0].info.id == "screen"
+    assert (try w.alice.replace_track(0, 0, audio_info(), START)) == .Err(Error.KindMismatch)
+}
+
+test "generate_padding emits padding-only rtp packets" {
+    let w = one_camera()?
+    w.alice.generate_padding(0, 0, 50, 9000, 3, START)?
+    let datagrams = w.alice.take_datagrams()
+    assert datagrams.len() == 3
+    for i in 0..3u64 {
+        let .Rtp(bytes) = datagrams[i] else { assert false; return }
+        let pkt = rtp.Packet.unmarshal(bytes)?
+        assert pkt.header.ssrc == 200 && pkt.header.sequence_number == 50 + i.to_u16()
+        assert pkt.payload.is_empty() && pkt.padding == rtp.PADDING_PACKET_BYTES
+    }
+}
+
+test "fire_on_track_before_first_rtp announces once on settle" {
+    let alice = new_peer(1)
+    let bob_chain = interceptor.standard.Standard.new(interceptor.standard.Config { ssrc: 2 })
+    let bob = Pipeline.new(Config { connection: 2, ssrc: 2, fire_on_track_before_first_rtp: true }, media_engine.MediaEngine.with_defaults(), move bob_chain)
+    let _ = alice.add_transceiver(.Video, .SendOnly)
+    alice.add_layer(0, video_info(""), StreamNumbers { ssrc: 200 })?
+    let offer = describe(mut alice, .Offer, [.Some(0)])?
+    let numbers = bob.apply_remote(offer)?
+    let answer = describe(mut bob, .Answer, numbers)?
+    let _ = alice.apply_remote(answer)?
+    bob.settle(START)
+    assert bob.take_events() == [.TrackStarted { transceiver: 0, track: 0 }]
+
+    // Repeated settle and the first RTP packet do not duplicate TrackStarted.
+    bob.settle(START)
+    bob.handle_rtp(packet(200, 1, 96).marshal()?, START)?
+    let events = bob.take_events()
+    assert events.len() == 1
+    assert events[0] is .Media { .. }
+}

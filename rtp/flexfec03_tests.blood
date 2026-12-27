@@ -1,0 +1,55 @@
+namespace rtp
+
+test "flexfec03 headers round trip for all mask lengths" {
+    let short_pkt = FlexFecPacket {
+        header: FlexFecHeader {
+            header_byte0: 0x12, header_byte1: 0xe0, length_recovery: 42, timestamp_recovery: 0x01020304,
+            sources: [FlexFecSource { ssrc: 0xaabbccdd, sn_base: 10, mask0: 0x4001 }],
+        },
+        payload: [1, 2, 3, 4],
+    }
+    let short_bytes = short_pkt.encode()?
+    assert short_bytes.len() == 24
+    assert FlexFecPacket.decode(short_bytes)? == short_pkt
+
+    let mid_pkt = FlexFecPacket {
+        header: FlexFecHeader {
+            header_byte0: 0x00, header_byte1: 0x60, length_recovery: 12, timestamp_recovery: 77,
+            sources: [FlexFecSource { ssrc: 9, sn_base: 65530, mask0: 0x4000, mask1: .Some(0x4000_0001) }],
+        },
+        payload: [9, 8],
+    }
+    let mid_bytes = mid_pkt.encode()?
+    assert mid_bytes.len() == 26
+    assert FlexFecPacket.decode(mid_bytes)? == mid_pkt
+
+    let long_pkt = FlexFecPacket {
+        header: FlexFecHeader {
+            header_byte0: 0x01, header_byte1: 0x61, length_recovery: 8, timestamp_recovery: 99,
+            sources: [FlexFecSource { ssrc: 11, sn_base: 100, mask0: 0x4000, mask1: .Some(0), mask2: .Some(1) }],
+        },
+        payload: [7],
+    }
+    let long_bytes = long_pkt.encode()?
+    assert long_bytes.len() == 33
+    assert FlexFecPacket.decode(long_bytes)? == long_pkt
+    assert covered_sequences(long_pkt.header.sources[0]) == [100, 208]
+}
+
+test "flexfec03 protects and recovers a single missing packet" {
+    let p0 = Packet { header: Header { payload_type: 96, sequence_number: 10, timestamp: 1000, ssrc: 42 }, payload: [1, 2, 3, 4] }
+    let p1 = Packet { header: Header { marker: true, payload_type: 96, sequence_number: 11, timestamp: 1000, ssrc: 42 }, payload: [5, 6, 7, 8, 9, 10] }
+    let p2 = Packet { header: Header { payload_type: 96, sequence_number: 12, timestamp: 4000, ssrc: 42 }, payload: [11, 12] }
+    let repair = FlexFecPacket.protect(42, 10, [p0.clone(), p1.clone(), p2.clone()])?
+    let wire = repair.encode()?
+    let decoded = FlexFecPacket.decode(wire)?
+    let recovered = decoded.recover(11, [p0, p2])?
+    assert recovered == p1
+}
+
+test "flexfec03 rejects malformed headers and non-flexible packets" {
+    assert (try FlexFecPacket.decode([0, 1, 2])).err() == .Some(.UnexpectedEnd)
+    let bad = Vec.filled<u8>(12, 0)
+    bad[0] = 0x80
+    assert (try FlexFecPacket.decode(bad)).err() == .Some(.InvalidHeader)
+}

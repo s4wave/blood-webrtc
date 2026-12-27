@@ -1,0 +1,30 @@
+/// VideoOrientation travels in the coordination of video orientation extension (3GPP TS 26.114 section 7.4.5).
+namespace rtp
+
+/// VideoOrientation reports camera facing, horizontal flip, and clockwise rotation of a video frame.
+@derive(Copy, Eq, Show)
+pub struct VideoOrientation {
+    /// camera_back reports that the back-facing camera captured the frame (C bit).
+    pub camera_back: bool = false
+    /// flipped reports that the frame is flipped horizontally (F bit).
+    pub flipped: bool = false
+    /// rotation is the clockwise rotation in 90-degree steps, from 0 through 3 (R1 and R0 bits).
+    pub rotation: u8 = 0
+}
+
+/// encode returns the one-byte extension value.
+pub fn VideoOrientation.encode(v: VideoOrientation) -> Vec<u8> fails { Error } {
+    // Pack camera-facing (C), flip (F), and 2-bit rotation into the low nibble.
+    if v.rotation > 3 { fail .TooLong }
+    let byte = v.rotation
+    if v.flipped { byte |= 0x04 }
+    if v.camera_back { byte |= 0x08 }
+    [byte]
+}
+
+/// decode reads the one-byte extension value.
+pub fn VideoOrientation.decode(value: [u8]) -> VideoOrientation fails { Error } {
+    if value.len() < 1 { fail .UnexpectedEnd }
+    let byte = value[0]
+    VideoOrientation { camera_back: byte & 0x08 != 0, flipped: byte & 0x04 != 0, rotation: byte & 0x03 }
+}

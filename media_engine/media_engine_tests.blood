@@ -100,11 +100,16 @@ test "a peer without a common codec settles on nothing" {
 }
 
 test "extensions take the identifiers of the remote peer" {
-    // Offers number the extensions alike for both kinds.
+    // Offers number the extensions alike for both kinds and include Pion v4 defaults.
     let engine = MediaEngine.with_defaults()
     let offered = engine.parameters(.Video, .SendRecv).extensions
-    assert id_in(offered, sdp.URI_TRANSPORT_CC) == 1 && offered.len() == 4
-    assert id_in(engine.parameters(.Audio, .SendRecv).extensions, sdp.URI_TRANSPORT_CC) == 1
+    assert id_in(offered, sdp.URI_TRANSPORT_CC) == 1 && offered.len() == 8
+    assert id_in(offered, sdp.URI_ABS_SEND_TIME) > 0 && id_in(offered, sdp.URI_ABS_CAPTURE_TIME) > 0
+    assert id_in(offered, sdp.URI_PLAYOUT_DELAY) > 0 && id_in(offered, sdp.URI_VIDEO_ORIENTATION) > 0
+    let audio_offered = engine.parameters(.Audio, .SendRecv).extensions
+    assert id_in(audio_offered, sdp.URI_TRANSPORT_CC) == 1 && audio_offered.len() == 4
+    assert id_in(audio_offered, sdp.URI_AUDIO_LEVEL) > 0 && id_in(audio_offered, sdp.URI_ABS_SEND_TIME) > 0
+    assert id_in(audio_offered, sdp.URI_ABS_CAPTURE_TIME) > 0
 
     // Unknown and malformed ones are ignored.
     let vp8 = "rtpmap:96 VP8/90000"

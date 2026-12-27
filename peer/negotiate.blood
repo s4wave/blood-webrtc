@@ -1,0 +1,267 @@
+/// The functions in this file apply descriptions.
+///
+/// An offer only prepares. The transports and the media change when a provisional or final answer accepts it, so a rollback
+/// can undo every open offer, even one that restarts ICE.
+namespace peer
+
+/// set_local_description applies the newest offer or answer of this peer, or takes the open offer back.
+///
+/// An empty text stands for the newest description. The first call starts the search for candidates.
+pub fn Connection.set_local_description(mut c: Connection, d: jsep.SessionDescription, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    // Refuse whatever the state does not allow before anything changes.
+    check_open(c)?
+    let _ = c.signaling.state().next(.Local, d.kind)?
+    if d.kind == .Rollback { return roll_back(mut c, .Local)? }
+    let newest = if d.kind == .Offer { c.exchange.last_offer.clone() } else { c.exchange.last_answer.clone() }
+    let draft = move newest ?? fail .InvalidModification("this peer has not made such a description since the last change")
+    if !d.sdp.is_empty() && d.sdp != draft.text { fail .InvalidModification("the description is not the newest one of this peer") }
+
+    // Its promises bind from now on.
+    let session = draft.session.clone()
+    if d.kind == .Offer { propose(mut c, draft)? } else { accept(mut c, draft, now)? }
+    apply_description(mut c, .Local, jsep.Description { kind: d.kind, session: move session })?
+    if c.ice.gathering == .New {
+        set_gathering(mut c, .Gathering)
+        c.effects.push(.Gather)
+    }
+    pump(mut c, now)
+}
+
+/// set_remote_description applies a description of the remote peer. A failed call changes nothing.
+pub fn Connection.set_remote_description(mut c: Connection, d: jsep.SessionDescription, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    // Refuse whatever the state does not allow before anything changes.
+    check_open(c)?
+    let _ = c.signaling.state().next(.Remote, d.kind)?
+    if d.kind == .Rollback { return roll_back(mut c, .Remote)? }
+    let description = d.parse()?
+    jsep.check_sections(description.session)?
+    let remote = jsep.read_transport(description.session)?
+    if d.kind == .Offer { check_offer(c, remote)? } else { check_remote_answer(c, description.session, remote)? }
+
+    // The codecs can still be wrong.
+    let before = c.pipeline.checkpoint()
+    let applied = try c.pipeline.apply_remote(description.session)
+    let .Ok(transceivers) = applied else {
+        c.pipeline.restore(move before)
+        fail .Operation("the media of the description is not usable: ${applied.err()}")
+    }
+    if d.kind == .Offer {
+        c.exchange.checkpoint = .Some(move before)
+        c.exchange.transceivers = transceivers.clone()
+        c.ice.waiting = remote.candidates.clone()
+        c.exchange.remote = .Some(move remote)
+    } else {
+        // In an answer the other side states its role.
+        let role: dtls.Role = if remote.setup == .Passive { .Client } else { .Server }
+        let prepared = try prepare_secure(mut c, role, remote.fingerprints)
+        if prepared is .Err(e) {
+            c.pipeline.restore(move before)
+            fail e
+        }
+        c.ice.waiting.append_cloned(remote.candidates)
+        connect(mut c, remote, true, jsep.data_section(description.session).is_some(), now)
+    }
+    apply_description(mut c, .Remote, move description)?
+    pump(mut c, now)
+}
+
+/// add_ice_candidate offers a candidate of the remote peer. An empty one says that no more follow.
+///
+/// It ignores candidates of an older ICE session and of kinds that this peer does not know.
+pub fn Connection.add_ice_candidate(mut c: Connection, candidate: IceCandidate) fails { rtcerr.Error } {
+    // Candidates belong to a description.
+    check_open(c)?
+    if c.signaling.remote().is_none() { fail .InvalidState("there is no remote description") }
+    let line = if candidate.candidate.starts_with("candidate:") { candidate.candidate["candidate:".len()..].clone() } else { candidate.candidate.clone() }
+    if line.is_empty() || is_unknown_kind(line) { return }
+    let parsed: Option<ice.Candidate> = try ice.Candidate.parse(line)
+    let found = move parsed ?? fail .Operation("the candidate is malformed")
+    if found.component != 1 { return }
+
+    // The name of the session tells whether the candidate has to wait for the answer.
+    let named = candidate.username_fragment.clone()
+    for extension in found.extensions { if named.is_none() && extension.key == "ufrag" { named = .Some(extension.value.clone()) } }
+    if c.exchange.remote is .Some(open) {
+        let is_new = c.ice.remote != .Some(open.credentials.clone())
+        if is_new && (named.is_none() || named == .Some(open.credentials.ufrag.clone())) {
+            c.ice.waiting.push(move found)
+            return
+        }
+    }
+    let running = c.ice.remote.clone() ?? return
+    if named.is_none() || named == .Some(running.ufrag.clone()) { c.effects.push(.AddCandidate { candidate: move found }) }
+}
+
+/// is_unknown_kind reports a well formed candidate with another protocol or type than those of RFC 8839.
+priv fn is_unknown_kind(line: str) -> bool {
+    let words = line.split(" ")
+    if words.len() < 8 || words[6] != "typ" { return false }
+    let transport = words[2].ascii_lower_str()
+    (transport != "udp" && transport != "tcp") || !["host", "srflx", "prflx", "relay"].any({ kind => kind == words[7] })
+}
+
+/// check_offer refuses an offer that does not fit the transport of the connection.
+priv fn check_offer(c: Connection, remote: jsep.RemoteTransport) fails { rtcerr.Error } {
+    check_certificate(c, remote)?
+    if c.dtls_role().is_some() { return }
+    let is_taken = match c.config.answering_role {
+        .Some(.Client) => remote.setup == .Active,
+        .Some(.Server) => remote.setup == .Passive,
+        .None => false,
+    }
+    if is_taken { fail .InvalidAccess("the offer takes the DTLS role that this peer has to use") }
+}
+
+/// check_remote_answer refuses an answer that does not fit the offer of this peer.
+priv fn check_remote_answer(c: Connection, session: sdp.Session, remote: jsep.RemoteTransport) fails { rtcerr.Error } {
+    // The answer decides who starts the handshake, as RFC 8842 section 5.3 demands.
+    if remote.setup != .Active && remote.setup != .Passive { fail .InvalidAccess("the answer does not choose a DTLS role") }
+    if c.dtls_role() is .Some(role) {
+        if (remote.setup == .Passive) != (role == .Client) { fail .InvalidAccess("the answer changes the DTLS roles") }
+    }
+
+    // Both descriptions have the same sections.
+    let pending = c.signaling.pending_local().to_owned()
+    let offer = move pending ?? fail .InvalidState("there is no local offer")
+    jsep.check_answer(offer.session, session)?
+    for i in 0..session.media.len() {
+        // An answer can only leave layers out.
+        let offered = media_engine.read_layers(offer.session.media[i])
+        for layer in media_engine.read_layers(session.media[i]) {
+            if !offered.any({ o => o.rid == layer.rid }) { fail .InvalidAccess("the answer adds the layer ${layer.rid}") }
+        }
+    }
+
+    // Both peers restart ICE or neither does.
+    check_certificate(c, remote)?
+    if c.ice.remote.is_some() && c.ice.next_local.is_some() != is_restart(c.ice, remote.credentials) {
+        fail .InvalidAccess("the offer and the answer do not agree on an ICE restart")
+    }
+}
+
+/// check_certificate refuses another certificate than the one that the running DTLS connection was made for.
+priv fn check_certificate(c: Connection, remote: jsep.RemoteTransport) fails { rtcerr.Error } {
+    if c.secure.len_linear() == 0 || remote.fingerprints.any({ f => c.secure[0].expected.contains(f) }) { return }
+    fail .NotSupported("the remote peer changed its certificate")
+}
+
+/// propose notes the promises of an offer of this peer.
+priv fn propose(mut c: Connection, draft: Draft) fails { rtcerr.Error } {
+    // Stopping a transceiver withdraws the draft, so the names cannot be refused.
+    let before = c.pipeline.checkpoint()
+    for s in draft.sections {
+        let named: Result<(), media_pipeline.Error> = try {
+            c.pipeline.set_mid(s.transceiver, s.mid)?
+            c.pipeline.state_direction(s.transceiver, s.direction)?
+        }
+        if named is .Err(e) {
+            c.pipeline.restore(move before)
+            fail from_pipeline(e)
+        }
+    }
+    c.exchange.checkpoint = .Some(move before)
+    c.ice.next_local = draft.credentials.clone()
+}
+
+/// accept notes the promises of an answer of this peer and connects.
+priv fn accept(mut c: Connection, draft: Draft, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    // What can fail comes first.
+    let remote = c.exchange.remote.clone() ?? fail .InvalidState("there is no remote offer")
+    prepare_secure(mut c, if draft.setup == .Active { .Client } else { .Server }, remote.fingerprints)?
+    for s in draft.sections {
+        let noted = if s.is_rejected { try c.pipeline.refuse(s.transceiver) } else { try c.pipeline.state_direction(s.transceiver, s.direction) }
+        if noted is .Err(e) { fail from_pipeline(e) }
+    }
+
+    // A provisional answer may come before this one, and then nothing is left to do for ICE.
+    if is_restart(c.ice, remote.credentials) { c.ice.next_local = draft.credentials.clone() }
+    connect(mut c, remote, remote.is_lite, jsep.data_section(draft.session).is_some(), now)
+}
+
+/// connect puts what both peers have described into effect.
+priv fn connect(mut c: Connection, remote: jsep.RemoteTransport, controlling: bool, has_data: bool, now: u64) needs { blood_crypto.Native } {
+    // The path comes first.
+    start_ice(mut c.ice, remote.credentials, controlling, mut c.effects)
+    release_candidates(mut c.ice, mut c.effects)
+    begin_handshake(mut c)
+
+    // Zero means that the remote peer takes messages of any size.
+    if has_data && !c.data.is_agreed {
+        c.data.is_agreed = true
+        if remote.max_message_size > 0 { c.data.limits.max_send = std.num.min(c.data.limits.max_send, remote.max_message_size) }
+        start_association(mut c, now)
+    }
+    c.pipeline.settle(now + c.unix_offset)
+}
+
+/// roll_back forgets the open offer of either peer.
+priv fn roll_back(mut c: Connection, side: jsep.Side) fails { rtcerr.Error } {
+    if std.mem.take(mut c.exchange.checkpoint) is .Some(before) { c.pipeline.restore(before.clone()) }
+    c.ice.next_local = .None
+    c.ice.waiting.clear()
+    apply_description(mut c, side, jsep.Description { kind: .Rollback, session: sdp.Session.new_jsep(0, 0) })?
+}
+
+/// apply_description moves the state of the negotiation and reports it.
+priv fn apply_description(mut c: Connection, side: jsep.Side, move description: jsep.Description) fails { rtcerr.Error } {
+    // Descriptions of this peer that were made for the old state are void.
+    let kind = description.kind
+    c.signaling.apply(side, move description)?
+    let state = c.signaling.state()
+    c.events.push(.SignalingStateChanged { state })
+    c.exchange.last_offer = .None
+    if kind == .Offer || state == .Stable { c.exchange.last_answer = .None }
+    if state == .HaveLocalPranswer || state == .HaveRemotePranswer { c.exchange.checkpoint = .None }
+    if state != .Stable { return }
+
+    // Whatever the exchange left open needs another one.
+    c.exchange.checkpoint = .None
+    c.exchange.remote = .None
+    c.exchange.transceivers.clear()
+    c.exchange.is_needed = false
+    update_needed(mut c)
+}
+
+/// update_needed asks the application for an exchange when the descriptions do not say what this peer wants.
+priv fn update_needed(mut c: Connection) {
+    if c.signaling.state() != .Stable || c.state == .Closed { return }
+    let is_needed = needs_exchange(c)
+    if is_needed && !c.exchange.is_needed { c.events.push(.NegotiationNeeded) }
+    c.exchange.is_needed = is_needed
+}
+
+/// needs_exchange compares the wishes of this peer with the descriptions, as the WebRTC specification defines.
+priv fn needs_exchange(c: Connection) -> bool {
+    // Before the first exchange every wish is new.
+    let transceivers = c.pipeline.transceivers()
+    let .Some(local) = c.signaling.current_local() else { return wants_data(c) || transceivers.any({ t => !t.is_stopped() }) }
+    let .Some(remote) = c.signaling.current_remote() else { return true }
+    if wants_data(c) && jsep.data_section(local.session).is_none() { return true }
+    for t in transceivers {
+        // A section outlives its transceiver only until the next exchange.
+        let at = jsep.section_named(local.session, t.mid() ?? "")
+        if t.is_stopped() {
+            if at is .Some(i) { if !jsep.is_rejected(local.session.media[i]) && !jsep.is_rejected(remote.session.media[i]) { return true } }
+            continue
+        }
+        let i = at ?? return true
+
+        // The streams have names in the descriptions.
+        let media: view sdp.Media = local.session.media[i]
+        let encodings = t.sender().encodings()
+        if media_pipeline.sends(t.direction()) && !encodings.is_empty() {
+            let name = "${encodings[0].info.stream_id} ${encodings[0].info.id}"
+            if media.attribute(sdp.ATTR_MSID) != .Some(name) && !jsep.is_rejected(media) { return true }
+        }
+
+        // An offer may have got less than it asked for, and that settles the question.
+        let stated = media_pipeline.direction_in(media)
+        if local.kind == .Offer {
+            let answered = media_pipeline.direction_in(remote.session.media[i])
+            if stated != t.direction() && answered != media_pipeline.reversed(t.direction()) { return true }
+        } else if stated != t.answer_direction() {
+            return true
+        }
+    }
+    false
+}

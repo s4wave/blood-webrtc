@@ -1,0 +1,160 @@
+/// The functions in this file take a snapshot of everything that a connection counts.
+namespace peer
+
+/// TRANSPORT_ID names the one transport in a report.
+priv const TRANSPORT_ID: str = "transport"
+
+/// LOCAL_CERTIFICATE_ID names the certificate of this peer in a report.
+priv const LOCAL_CERTIFICATE_ID: str = "certificate-local"
+
+/// REMOTE_CERTIFICATE_ID names the certificate of the remote peer in a report.
+priv const REMOTE_CERTIFICATE_ID: str = "certificate-remote"
+
+/// get_stats returns a report at a time of the monotonic clock.
+pub fn Connection.get_stats(c: Connection, now: u64) -> stats.StatsReport {
+    // Every object has an id by which others name it.
+    let report = stats.StatsReport { at: now + c.unix_offset }
+    report_connection(c, mut report)
+    report_transport(c, mut report)
+    report_ice(c, mut report)
+    report_channels(c, mut report)
+
+    // Codecs count once the peers have agreed on them.
+    for kind in [media_engine.MediaKind.Audio, media_engine.MediaKind.Video] {
+        if !c.pipeline.engine().is_agreed(kind) { continue }
+        for f in c.pipeline.engine().formats(kind).formats() {
+            let codec = stats.CodecStats {
+                payload_type: f.payload_type, mime_type: f.codec.mime_type.clone(), clock_rate: f.codec.clock_rate, channels: f.codec.channels,
+                fmtp: f.codec.fmtp.clone(),
+            }
+            report.add(codec_id(kind, f), .Codec(move codec))
+        }
+    }
+    for index in 0..c.pipeline.transceivers().len() { report_media(c, index, mut report) }
+    report
+}
+
+/// report_connection counts the data channels.
+priv fn report_connection(c: Connection, mut report: stats.StatsReport) {
+    let counts = stats.PeerConnectionStats {}
+    for channel in c.data.channels {
+        if channel.was_open { counts.data_channels_opened += 1 }
+        if channel.was_open && channel.state == .Closed { counts.data_channels_closed += 1 }
+        if channel.is_remote { counts.data_channels_accepted += 1 } else { counts.data_channels_requested += 1 }
+    }
+    report.add("peer-connection", .PeerConnection(counts))
+}
+
+/// report_transport describes DTLS and the certificates.
+priv fn report_transport(c: Connection, mut report: stats.StatsReport) {
+    // The remote certificate is known after the handshake.
+    let role = match c.ice.is_controlling() {
+        .Some(true) => "controlling",
+        .Some(false) => "controlled",
+        .None => "unknown",
+    }
+    let profile: Option<blood_crypto.SrtpProfile> = if c.secure.len_linear() > 0 { c.secure[0].profile } else { .None }
+    let pair: Option<str> = if c.ice.selected.is_some() { .Some("candidate-pair") } else { .None }
+    let remote: Option<str> = if c.dtls_state == .Connected { .Some(REMOTE_CERTIFICATE_ID) } else { .None }
+    report.add(TRANSPORT_ID, .Transport(stats.TransportStats {
+        traffic: c.traffic, ice_role: move role, ice_state: name_of(c.ice.state), dtls_state: name_of(c.dtls_state),
+        srtp_cipher: profile.map { move p => cipher_name(p) }, selected_pair_id: move pair,
+        local_certificate_id: LOCAL_CERTIFICATE_ID, remote_certificate_id: move remote,
+    }))
+    report.add(LOCAL_CERTIFICATE_ID, .Certificate(describe_certificate(c.fingerprint)))
+    if c.dtls_state == .Connected { report.add(REMOTE_CERTIFICATE_ID, .Certificate(describe_certificate(c.secure[0].expected[0]))) }
+}
+
+/// cipher_name returns the registered name of a protection profile.
+priv fn cipher_name(profile: blood_crypto.SrtpProfile) -> str {
+    match profile {
+        .Aes128CmHmacSha1_80 => "SRTP_AES128_CM_HMAC_SHA1_80",
+        .Aes128CmHmacSha1_32 => "SRTP_AES128_CM_HMAC_SHA1_32",
+        .AeadAes128Gcm => "SRTP_AEAD_AES_128_GCM",
+        .AeadAes256Gcm => "SRTP_AEAD_AES_256_GCM",
+    }
+}
+
+/// describe_certificate splits a fingerprint into its hash and its digest.
+priv fn describe_certificate(f: dtls.Fingerprint) -> stats.CertificateStats {
+    let words = f.to_value().split(" ")
+    stats.CertificateStats { fingerprint_algorithm: words[0].clone(), fingerprint: words[1].clone() }
+}
+
+/// report_ice describes the local candidates and the selected pair.
+priv fn report_ice(c: Connection, mut report: stats.StatsReport) {
+    // The local half of the pair may be a candidate that only the remote peer saw.
+    for candidate in c.ice.candidates { report.add(candidate_id("local", candidate), .LocalCandidate(describe_candidate(candidate))) }
+    let .Some(pair) = c.ice.selected else { return }
+    let local = candidate_id("local", pair.local)
+    let remote = candidate_id("remote", pair.remote)
+    if report.find(local).is_none() { report.add(local, .LocalCandidate(describe_candidate(pair.local))) }
+    report.add(remote, .RemoteCandidate(describe_candidate(pair.remote)))
+    report.add("candidate-pair", .CandidatePair(stats.CandidatePairStats { local_candidate_id: move local, remote_candidate_id: move remote, traffic: c.traffic }))
+}
+
+/// candidate_id names a candidate by what makes it unique.
+priv fn candidate_id(side: str, c: ice.Candidate) -> str {
+    let d = describe_candidate(c)
+    "$side-candidate-${d.candidate_type}-${d.protocol}-${d.address}-${d.port}"
+}
+
+/// describe_candidate reads the fields of a candidate.
+priv fn describe_candidate(c: ice.Candidate) -> stats.CandidateStats {
+    stats.CandidateStats {
+        address: match c.address { .Ip(ip) => ip.text(), .Name(name) => name.clone() },
+        port: c.port,
+        protocol: if c.transport == .Udp { "udp" } else { "tcp" },
+        candidate_type: match c.kind { .Host => "host", .ServerReflexive => "srflx", .PeerReflexive => "prflx", .Relay => "relay" },
+        priority: c.priority,
+    }
+}
+
+/// report_channels describes the association and every channel.
+priv fn report_channels(c: Connection, mut report: stats.StatsReport) {
+    // Channels wait in one queue together.
+    let waiting: u64 = 0
+    for number in 0..c.data.channels.len() {
+        // The last state of a closed channel stays in the report.
+        let channel: view DataChannel = c.data.channels[number]
+        if channel.state != .Closed { waiting += c.buffered_amount(number) }
+        report.add("data-channel-$number", .DataChannel(stats.DataChannelStats {
+            label: channel.options.label.clone(), protocol: channel.options.protocol.clone(), data_channel_identifier: channel.id, state: name_of(channel.state),
+            messages_sent: channel.messages_sent, bytes_sent: channel.bytes_sent, messages_received: channel.messages_received, bytes_received: channel.bytes_received,
+        }))
+    }
+    if c.data.state == .New && !c.data.is_agreed { return }
+    let limit = c.data.limits.max_send
+    report.add("sctp-transport", .SctpTransport(stats.SctpTransportStats { state: name_of(c.data.state), max_message_size: limit, buffered_amount: waiting }))
+}
+
+/// codec_id names a codec by its payload type.
+priv fn codec_id(kind: media_engine.MediaKind, f: media_engine.Format) -> str { "codec-${kind.as_str()}-${f.payload_type}" }
+
+/// report_media describes the streams of a transceiver.
+priv fn report_media(c: Connection, index: u64, mut report: stats.StatsReport) {
+    // Streams have counters from their first packet on.
+    let t: view media_pipeline.Transceiver = c.pipeline.transceivers()[index]
+    let info = stats.StreamInfo { ssrc: 0, kind: t.kind().as_str(), mid: t.mid() ?? "", codec_id: "" }
+    for e in t.sender().encodings() {
+        let .Some(format) = e.format else { continue }
+        let .Some(counts) = c.pipeline.interceptor().stats(e.numbers.ssrc) else { continue }
+        let stream = stats.StreamInfo { ssrc: e.numbers.ssrc, rid: e.info.rid.clone(), codec_id: codec_id(t.kind(), format), ..info.clone() }
+        let local_id = "outbound-rtp-${e.numbers.ssrc}"
+        report.add(local_id, .OutboundRtp(stats.OutboundRtpStats { stream: stream.clone(), counters: counts.outbound }))
+        let remote = stats.RemoteInboundRtpStats { stream: move stream, local_id: move local_id, counters: counts.remote_inbound }
+        report.add("remote-inbound-rtp-${e.numbers.ssrc}", .RemoteInboundRtp(move remote))
+    }
+
+    // Incoming tracks have their codec from the first packet on too.
+    for track in t.receiver().tracks() {
+        let .Some(format) = track.format else { continue }
+        let .Some(ssrc) = track.ssrc else { continue }
+        let .Some(counts) = c.pipeline.interceptor().stats(ssrc) else { continue }
+        let stream = stats.StreamInfo { ssrc, rid: track.rid.clone(), codec_id: codec_id(t.kind(), format), ..info.clone() }
+        let local_id = "inbound-rtp-$ssrc"
+        report.add(local_id, .InboundRtp(stats.InboundRtpStats { stream: stream.clone(), counters: counts.inbound.clone() }))
+        let remote = stats.RemoteOutboundRtpStats { stream: move stream, local_id: move local_id, counters: counts.remote_outbound }
+        report.add("remote-outbound-rtp-$ssrc", .RemoteOutboundRtp(move remote))
+    }
+}

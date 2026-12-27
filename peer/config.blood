@@ -1,0 +1,59 @@
+/// Config tunes a connection.
+namespace peer
+
+/// SEED_SIZE is the number of random bytes that a connection needs.
+pub const SEED_SIZE: u64 = 52
+
+/// BundlePolicy says how a first offer treats a remote peer that cannot share one transport.
+@derive(Copy, Eq, Show)
+pub enum BundlePolicy {
+    /// Balanced offers every section on its own port. This implementation has one transport, so it equals MaxCompat.
+    Balanced
+    /// MaxCompat offers every section on its own port. A peer without bundling gets the first section alone.
+    MaxCompat
+    /// MaxBundle offers all but the first section only inside the bundle.
+    MaxBundle
+}
+
+/// Config holds what stays the same for the life of a connection.
+pub struct Config {
+    /// connection is the number of the connection in the bindings of its tracks.
+    pub connection: u64 = 0
+    /// bundle_policy says how a first offer treats a remote peer that cannot bundle.
+    pub bundle_policy: BundlePolicy = BundlePolicy.Balanced
+    /// always_negotiates_data offers data channels before the application makes one.
+    pub always_negotiates_data: bool = false
+    /// answering_role is the DTLS role in answers, or none to leave the choice to the offer.
+    pub answering_role: Option<dtls.Role> = .None
+    /// repeats_fingerprint writes the fingerprint into every media section.
+    pub repeats_fingerprint: bool = false
+    /// srtp_profiles lists the protections of media in order of preference.
+    pub srtp_profiles: Vec<blood_crypto.SrtpProfile> = [.AeadAes256Gcm, .AeadAes128Gcm, .Aes128CmHmacSha1_80]
+    /// mtu bounds the DTLS datagrams.
+    pub mtu: u32 = 1232
+    /// sctp tunes the association of the data channels.
+    pub sctp: sctp.Config = sctp.Config {}
+    /// interceptors tunes feedback and reports. The connection picks its own ssrc.
+    pub interceptors: interceptor.standard.Config = interceptor.standard.Config { ssrc: 0 }
+    /// close_timeout bounds the wait for the remote peer in a graceful close, in nanoseconds.
+    pub close_timeout: u64 = 5_000_000_000
+}
+
+/// Identity is what authenticates this peer.
+pub struct Identity {
+    /// certificate_pem is the certificate.
+    pub certificate_pem: Vec<u8>
+    /// key_pem is its private key.
+    pub key_pem: Vec<u8>
+    /// credentials are the first ICE credentials, which the ICE agent has to use too.
+    pub credentials: ice.Credentials
+}
+
+/// Start ties the monotonic clock of the host to the time of day, which reports carry.
+@derive(Copy)
+pub struct Start {
+    /// now is the monotonic time in nanoseconds.
+    pub now: u64
+    /// unix is the same moment in nanoseconds since the Unix epoch.
+    pub unix: u64
+}

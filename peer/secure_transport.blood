@@ -1,0 +1,116 @@
+/// SecureTransport protects everything that the connection sends.
+namespace peer
+
+/// SecureTransport is the DTLS connection with the media keys that come out of it.
+priv linear struct SecureTransport {
+    /// transport is the DTLS connection.
+    priv transport: dtls.Transport
+    /// role is the side of this peer in the handshake.
+    priv role: dtls.Role
+    /// expected lists the certificates that signaling named.
+    priv expected: Vec<dtls.Fingerprint>
+    /// profile names the protection of the media, if the peers agreed on one.
+    priv profile: Option<blood_crypto.SrtpProfile>
+    /// sender protects media, and there is at most one.
+    priv sender: Vec<srtp.Sender>
+    /// receiver opens media, and there is at most one.
+    priv receiver: Vec<srtp.Receiver>
+}
+
+/// free_secure releases the native connection.
+priv fn free_secure(move s: SecureTransport) needs { blood_crypto.Native } {
+    let SecureTransport { transport, .. } = move s
+    transport.free()
+}
+
+/// prepare_secure makes the DTLS connection when the first exchange settles its roles. It lasts for the whole connection.
+priv fn prepare_secure(mut c: Connection, role: dtls.Role, expected: [dtls.Fingerprint]) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    // Later exchanges keep the first one.
+    if c.secure.len_linear() > 0 { return }
+    let made = try dtls.Transport.new(c.dtls_config, role, expected.to_vec(), c.config.mtu)
+    let .Ok(transport) = move made else { fail .Operation("no DTLS connection could be made") }
+    c.secure.push_linear(SecureTransport { transport: move transport, role, expected: expected.to_vec(), profile: .None, sender: [], receiver: [] })
+}
+
+/// begin_handshake starts DTLS once there is a path and the peers have settled the roles.
+priv fn begin_handshake(mut c: Connection) needs { blood_crypto.Native } {
+    // Only the last of these conditions starts it.
+    if c.secure.len_linear() == 0 || c.dtls_state != .New || c.ice.selected.is_none() { return }
+    c.dtls_state = .Connecting
+    c.secure[0].transport.start()
+
+    // The remote peer may have begun before this one had its fingerprint.
+    for packet in c.demux.open(.Dtls) { c.secure[0].transport.receive(packet) }
+    update_state(mut c)
+}
+
+/// deliver passes a datagram to the layer that owns its protocol.
+priv fn deliver(mut c: Connection, protocol: mux.Protocol, move packet: Vec<u8>, now: u64) needs { blood_crypto.Native } {
+    let unix = now + c.unix_offset
+    match protocol {
+        .Dtls => c.secure[0].transport.receive(packet),
+        .Rtp => {
+            let opened: Option<Vec<u8>> = try c.secure[0].receiver[0].open_rtp(move packet)
+            let taken: Option<()> = if opened is .Some(plain) { try c.pipeline.handle_rtp(plain, unix) } else { .None }
+            if taken.is_none() { c.traffic.packets_discarded += 1 }
+        }
+        .Rtcp => {
+            let opened: Option<Vec<u8>> = try c.secure[0].receiver[0].open_rtcp(move packet)
+            let taken: Option<()> = if opened is .Some(plain) { try c.pipeline.handle_rtcp(plain, unix) } else { .None }
+            if taken.is_none() { c.traffic.packets_discarded += 1 }
+        }
+        .Stun | .Zrtp | .TurnChannel => c.traffic.packets_discarded += 1,
+    }
+}
+
+/// carry_dtls_effect does what the DTLS connection asks for.
+priv fn carry_dtls_effect(mut c: Connection, move effect: dtls.Effect, now: u64) needs { blood_crypto.Native } {
+    match move effect {
+        .Transmit(packet) => transmit(mut c, move packet),
+        .Connected(keys) => {
+            c.dtls_state = .Connected
+            if keys is .Some(k) { start_media(mut c, k, now) }
+            update_state(mut c)
+            start_association(mut c, now)
+        }
+        .Message(data) => {
+            if c.data.associations.is_empty() { c.traffic.packets_discarded += 1 } else { c.data.associations[0].receive(data, now) }
+        }
+        .Closed(reason) => match reason {
+            .Requested => return,
+            .PeerClosed => finish(mut c),
+            .FingerprintMismatch | .HandshakeFailed | .TimedOut | .Failed => {
+                // Nothing more can be trusted, but the application decides when to give up.
+                c.dtls_state = .Failed
+                end_channels(mut c)
+                update_state(mut c)
+            }
+        },
+    }
+}
+
+/// start_media opens the way for RTP and RTCP with the keys of the handshake.
+priv fn start_media(mut c: Connection, keys: dtls.SrtpKeys, now: u64) needs { blood_crypto.Native } {
+    // Without the ciphers there is data but no media.
+    let sender: Option<srtp.Sender> = try srtp.Sender.new(keys.profile, keys.local.key, keys.local.salt)
+    let receiver: Option<srtp.Receiver> = try srtp.Receiver.new(keys.profile, keys.remote.key, keys.remote.salt)
+    if move sender is .Some(s) { if move receiver is .Some(r) {
+        c.secure[0].sender.push(move s)
+        c.secure[0].receiver.push(move r)
+        c.secure[0].profile = .Some(keys.profile)
+
+        // Media may have overtaken the end of the handshake.
+        for packet in c.demux.open(.Rtp) { deliver(mut c, .Rtp, packet.clone(), now) }
+        for packet in c.demux.open(.Rtcp) { deliver(mut c, .Rtcp, packet.clone(), now) }
+    } }
+}
+
+/// protect encrypts a datagram of the media pipeline. Before the handshake is done it is lost, as on a network.
+priv fn protect(mut c: Connection, move datagram: media_pipeline.Datagram) needs { blood_crypto.Native } {
+    if c.secure.len_linear() == 0 || c.secure[0].sender.is_empty() || c.dtls_state != .Connected { return }
+    let sealed: Option<Vec<u8>> = match move datagram {
+        .Rtp(plain) => try c.secure[0].sender[0].protect_rtp(move plain),
+        .Rtcp(plain) => try c.secure[0].sender[0].protect_rtcp(move plain),
+    }
+    if move sealed is .Some(packet) { transmit(mut c, move packet) }
+}

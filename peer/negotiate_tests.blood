@@ -1,0 +1,191 @@
+/// The tests in this file change what two connected peers have agreed on.
+namespace peer
+
+/// voice returns the name of an audio track.
+priv fn voice() -> media_pipeline.track.TrackInfo {
+    media_pipeline.track.TrackInfo { id: "voice", stream_id: "home", codec: media_engine.Codec { mime_type: media_engine.MIME_OPUS, clock_rate: 48000, channels: 2 } }
+}
+
+/// is_waiting reports whether a side wants another exchange.
+priv fn is_waiting(s: Side) -> bool { s.c.exchange.is_needed }
+
+/// flows sends a message each way and reports whether both arrive.
+priv fn flows(mut a: Side, mut b: Side, mark: u8, mut now: u64) -> bool needs { blood_crypto.Native } fails { rtcerr.Error } {
+    a.c.send_data(0, false, [mark], now)?
+    b.c.send_data(0, false, [mark], now)?
+    run(mut a, mut b, mut now, now + SECOND)
+    messages(a, 0).contains([mark]) && messages(b, 0).contains([mark])
+}
+
+test "a later exchange adds, changes and ends media" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // Start with data alone.
+            let _ = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert flows(mut a, mut b, 1, mut now)? && !is_waiting(a)
+
+            // The answering side adds a voice and offers.
+            let sender = b.c.add_track(voice(), random(mut b, TRACK_RANDOM_BYTES))?
+            assert is_waiting(b) && b.c.take_events().contains(.NegotiationNeeded)
+            negotiate(mut b, mut a, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert !is_waiting(a) && !is_waiting(b) && a.starts == 1 && b.starts == 1
+            assert a.c.transceivers()[0].current_direction() == .Some(.RecvOnly) && b.c.transceivers()[sender].current_direction() == .Some(.SendOnly)
+
+            // The first side replies with a voice over the same transceiver.
+            assert a.c.add_track(voice(), random(mut a, TRACK_RANDOM_BYTES))? == 0 && is_waiting(a)
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            assert a.c.transceivers()[0].current_direction() == .Some(.SendRecv) && b.c.transceivers()[sender].current_direction() == .Some(.SendRecv)
+
+            // It stops again, and then the transceiver ends on both sides.
+            a.c.remove_track(0)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            assert a.c.transceivers()[0].current_direction() == .Some(.RecvOnly) && b.c.transceivers()[sender].current_direction() == .Some(.SendOnly)
+            a.c.stop_transceiver(0)?
+            assert is_waiting(a)
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert b.c.transceivers()[sender].current_direction() == .Some(.Inactive) && !is_waiting(a) && flows(mut a, mut b, 2, mut now)?
+        }?
+    }
+}
+
+test "an ICE restart keeps the session and its data" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            // Messages wait while the peers look for another path.
+            let _ = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            let before = a.local.ufrag.clone()
+            a.c.ice_state(.Disconnected)
+            assert a.c.state() == .Disconnected && flows(mut a, mut b, 1, mut now)?
+            a.c.ice_state(.Failed)
+            assert a.c.state() == .Failed
+
+            // Either side can restart.
+            negotiate(mut b, mut a, OfferOptions { ice_restart: true }, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.starts == 2 && b.starts == 2 && a.local.ufrag != before && a.c.state() == .Connected && b.c.state() == .Connected
+            assert flows(mut a, mut b, 2, mut now)?
+            negotiate(mut a, mut b, OfferOptions { ice_restart: true }, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.starts == 3 && b.starts == 3 && flows(mut a, mut b, 3, mut now)?
+        }?
+    }
+}
+
+test "a rollback takes an offer back on either side" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            // Nothing can be taken back before there is an offer.
+            let undo = jsep.SessionDescription { kind: .Rollback }
+            assert (try a.c.set_local_description(undo, now)).is_err()
+            let _ = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+
+            // Both sides offer at once, with a restart and with media.
+            let _ = a.c.add_track(voice(), random(mut a, TRACK_RANDOM_BYTES))?
+            let left = a.c.create_offer(OfferOptions { ice_restart: true }, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(left, now)?
+            let _ = b.c.add_track(camera(), random(mut b, TRACK_RANDOM_BYTES))?
+            let right = b.c.create_offer(OfferOptions {}, random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(right, now)?
+            assert (try a.c.set_remote_description(right, now)).is_err() && a.c.signaling().state() == .HaveLocalOffer
+            assert a.c.transceivers()[0].mid() == .Some("1")
+
+            // The first side gives way, and its own wish stays.
+            a.c.set_local_description(undo, now)?
+            assert a.c.signaling().state() == .Stable && a.c.transceivers()[0].mid() == .None && is_waiting(a)
+            a.c.set_remote_description(right, now)?
+            assert a.c.transceivers().len() == 2
+
+            // It may even take the remote offer back and accept it later.
+            a.c.set_remote_description(undo, now)?
+            assert a.c.signaling().state() == .Stable && a.c.transceivers()[1].is_stopped() && !a.c.transceivers()[0].is_stopped()
+            a.c.set_remote_description(right, now)?
+            let answer = a.c.create_answer(random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(answer, now)?
+            b.c.set_remote_description(answer, now)?
+            assert is_waiting(a) && !is_waiting(b)
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.starts == 1 && b.starts == 1 && !is_waiting(a) && flows(mut a, mut b, 1, mut now)?
+        }?
+    }
+}
+
+test "candidates trickle and a provisional answer connects" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config { answering_role: .Some(.Server) }) { mut a, mut b, mut now =>
+            // The descriptions leave before any candidate is known.
+            let _ = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            let early = IceCandidate { candidate: "candidate:1 1 udp 2130706431 192.0.2.1 9 typ host" }
+            assert (try b.c.add_ice_candidate(early)).is_err()
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(offer, now)?
+            b.c.set_remote_description(offer, now)?
+            let _ = host(mut a)
+            for e in a.events { if e is .CandidateFound { candidate } { b.c.add_ice_candidate(candidate)? } }
+            b.c.add_ice_candidate(IceCandidate { candidate: "" })?
+            b.c.add_ice_candidate(IceCandidate { candidate: "candidate:1 1 quic 2130706431 192.0.2.1 9 typ host" })?
+            b.c.add_ice_candidate(IceCandidate { candidate: "candidate:1 1 udp 1 192.0.2.1 9 typ host", username_fragment: .Some("older") })?
+            assert (try b.c.add_ice_candidate(IceCandidate { candidate: "candidate:nonsense" })).is_err()
+            let _ = host(mut b)
+            assert b.offered.is_empty()
+
+            // The provisional answer is enough to connect.
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(jsep.SessionDescription { kind: .Pranswer, sdp: answer.sdp.clone() }, now)?
+            a.c.set_remote_description(jsep.SessionDescription { kind: .Pranswer, sdp: answer.sdp.clone() }, now)?
+            let _ = host(mut b)
+            assert b.offered.len() == 1
+            for e in b.events { if e is .CandidateFound { candidate } { a.c.add_ice_candidate(candidate)? } }
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && a.c.dtls_role() == .Some(.Client) && a.c.signaling().state() == .HaveRemotePranswer
+            assert (try a.c.set_local_description(jsep.SessionDescription { kind: .Rollback }, now)).is_err()
+
+            // The final one changes nothing.
+            b.c.set_local_description(answer, now)?
+            a.c.set_remote_description(answer, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.signaling().state() == .Stable && a.starts == 1 && b.starts == 1 && flows(mut a, mut b, 1, mut now)?
+        }?
+    }
+}
+
+test "a description that does not fit changes nothing" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            // An offer has to be the newest one.
+            let _ = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            assert (try a.c.set_local_description(jsep.SessionDescription { kind: .Offer, sdp: "${offer.sdp}a=x\r\n" }, now)).is_err()
+            assert (try a.c.create_answer(random(mut a, ice.RANDOM_BYTES))).is_err()
+            a.c.set_local_description(offer, now)?
+
+            // The answering side refuses offers without what the transport needs.
+            for part in ["a=rtcp-mux", "a=fingerprint", "a=ice-pwd", "a=mid"] {
+                let broken = offer.sdp.replace(part, "a=x-unknown")
+                assert (try b.c.set_remote_description(jsep.SessionDescription { kind: .Offer, sdp: move broken }, now)).is_err()
+                assert b.c.signaling().state() == .Stable && b.c.transceivers().is_empty()
+            }
+            b.c.set_remote_description(offer, now)?
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(answer, now)?
+
+            // The offering side refuses answers that name other sections or codecs.
+            for (part, other) in [("a=mid:0", "a=mid:7"), ("a=setup:active", "a=setup:actpass"), ("m=video", "m=audio"), ("m=application", "m=video")] {
+                assert answer.sdp.contains(part)
+                assert (try a.c.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: answer.sdp.replace(part, other) }, now)).is_err()
+                assert a.c.signaling().state() == .HaveLocalOffer
+            }
+            a.c.set_remote_description(answer, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && b.c.state() == .Connected
+        }?
+    }
+}

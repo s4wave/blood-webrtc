@@ -1,0 +1,65 @@
+/// Effects are for the host of a connection, and events are for its application.
+namespace peer
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq)
+pub enum Effect {
+    /// Transmit sends a datagram over the path that ICE selected.
+    Transmit { packet: Vec<u8> }
+    /// Gather begins the search for local candidates.
+    Gather
+    /// StartIce begins the connectivity checks.
+    StartIce { controlling: bool, remote: ice.Credentials }
+    /// RestartIce begins a new ICE session. StartIce follows.
+    RestartIce { local: ice.Credentials }
+    /// AddCandidate offers an address of the remote peer.
+    AddCandidate { candidate: ice.Candidate }
+    /// CloseIce ends ICE after the datagrams before it.
+    CloseIce
+}
+
+/// IceCandidate is a candidate as signaling carries it.
+@derive(Eq, Show)
+pub struct IceCandidate {
+    /// candidate is the text of the candidate attribute, or empty when no more follow.
+    pub candidate: str
+    /// sdp_mid names the media section.
+    pub sdp_mid: Option<str> = .None
+    /// sdp_mline_index is the place of the media section.
+    pub sdp_mline_index: Option<u16> = .None
+    /// username_fragment names the ICE session.
+    pub username_fragment: Option<str> = .None
+}
+
+/// Event is what an application learns from its connection.
+@derive(Eq, Show)
+pub enum Event {
+    /// SignalingStateChanged reports the position between an offer and its answer.
+    SignalingStateChanged { state: jsep.SignalingState }
+    /// IceGatheringStateChanged reports the search for local candidates.
+    IceGatheringStateChanged { state: IceGatheringState }
+    /// IceConnectionStateChanged reports the path to the remote peer.
+    IceConnectionStateChanged { state: ice.State }
+    /// ConnectionStateChanged reports the connection as a whole.
+    ConnectionStateChanged { state: ConnectionState }
+    /// CandidateFound gives a local candidate for the remote peer.
+    CandidateFound { candidate: IceCandidate }
+    /// NegotiationNeeded asks for another exchange of descriptions.
+    NegotiationNeeded
+    /// DataChannelAnnounced reports a channel that the remote peer made. It is open.
+    DataChannelAnnounced { channel: u64 }
+    /// DataChannelOpened reports that a channel of this peer can carry messages.
+    DataChannelOpened { channel: u64 }
+    /// DataChannelMessage delivers a message.
+    DataChannelMessage { channel: u64, is_text: bool, data: Vec<u8> }
+    /// BufferedAmountLow reports that the queue of a channel fell to its threshold.
+    BufferedAmountLow { channel: u64 }
+    /// DataChannelClosed reports the end of a channel.
+    DataChannelClosed { channel: u64 }
+    /// TrackStarted announces the first packet of an incoming track.
+    TrackStarted { transceiver: u64, track: u64 }
+    /// Media delivers a packet of an incoming track.
+    Media { transceiver: u64, track: u64, packet: rtp.Packet, is_repaired: bool }
+    /// Control delivers control packets after the interceptors have read them.
+    Control { packets: Vec<rtcp.Packet> }
+}

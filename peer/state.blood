@@ -1,0 +1,87 @@
+/// The states in this file are those that an application can watch.
+namespace peer
+
+/// ConnectionState sums up ICE and DTLS.
+@derive(Copy, Eq, Show)
+pub enum ConnectionState {
+    /// New has not started.
+    New
+    /// Connecting looks for a path or shakes hands.
+    Connecting
+    /// Connected carries data and media.
+    Connected
+    /// Disconnected hears nothing from the remote peer for now.
+    Disconnected
+    /// Failed has no path or no trust. An ICE restart can find another path.
+    Failed
+    /// Closed has ended for good.
+    Closed
+}
+
+/// IceGatheringState is the progress of the search for local candidates.
+@derive(Copy, Eq, Show)
+pub enum IceGatheringState {
+    /// New has not started.
+    New
+    /// Gathering may still find candidates.
+    Gathering
+    /// Complete has found all of them.
+    Complete
+}
+
+/// DtlsState is the progress of the DTLS handshake.
+@derive(Copy, Eq, Show)
+pub enum DtlsState {
+    /// New has not started.
+    New
+    /// Connecting shakes hands.
+    Connecting
+    /// Connected has verified the remote peer.
+    Connected
+    /// Closed has ended in an orderly way.
+    Closed
+    /// Failed could not verify the remote peer or broke down.
+    Failed
+}
+
+/// SctpState is the progress of the association that carries the data channels.
+@derive(Copy, Eq, Show)
+pub enum SctpState {
+    /// New waits for DTLS or for a description with data channels.
+    New
+    /// Connecting waits for the remote peer.
+    Connecting
+    /// Connected carries messages.
+    Connected
+    /// Closed has ended.
+    Closed
+}
+
+/// DataChannelState is the progress of one data channel.
+@derive(Copy, Eq, Show)
+pub enum DataChannelState {
+    /// Connecting waits for the association.
+    Connecting
+    /// Open carries messages.
+    Open
+    /// Closing delivers what is queued.
+    Closing
+    /// Closed has ended.
+    Closed
+}
+
+/// connection_state sums up the states of the transports, as the WebRTC specification defines.
+priv fn connection_state(ice_state: ice.State, dtls_state: DtlsState) -> ConnectionState {
+    // The worst state wins.
+    if ice_state == .Failed || ice_state == .Closed || dtls_state == .Failed { return .Failed }
+    if ice_state == .Disconnected { return .Disconnected }
+    if ice_state == .New && dtls_state == .New { return .New }
+    if ice_state == .Connected && (dtls_state == .Connected || dtls_state == .Closed) { return .Connected }
+    .Connecting
+}
+
+/// name_of returns the name of a state in the statistics API.
+priv fn name_of<S: std.Show>(state: S) -> str {
+    let words = "$state".ascii_lower_str().split(".")
+    words[words.len() - 1].clone()
+}

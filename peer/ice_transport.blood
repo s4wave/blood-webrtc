@@ -1,0 +1,72 @@
+/// IceTransport is what signaling knows about the ICE agent, which the host runs.
+namespace peer
+
+/// CandidatePair is the path that carries the datagrams.
+@derive(Eq, Show)
+pub struct CandidatePair {
+    /// local is the address of this peer.
+    pub local: ice.Candidate
+    /// remote is the address of the remote peer.
+    pub remote: ice.Candidate
+}
+
+/// IceTransport holds both sides of the ICE session. It also stands for the gatherer, because there is one of each.
+pub struct IceTransport {
+    /// state is the state of the agent.
+    priv state: ice.State = ice.State.New
+    /// gathering is the progress of the search for local candidates.
+    priv gathering: IceGatheringState = IceGatheringState.New
+    /// local holds the credentials of the running session.
+    priv local: ice.Credentials
+    /// next_local holds the credentials that an open exchange proposes for a restart.
+    priv next_local: Option<ice.Credentials> = .None
+    /// remote holds the credentials of the remote peer once the checks have started.
+    priv remote: Option<ice.Credentials> = .None
+    /// is_controlling reports that this peer selects the pair.
+    priv is_controlling: bool = false
+    /// candidates lists the local candidates.
+    priv candidates: Vec<ice.Candidate> = []
+    /// waiting lists the remote candidates of an exchange that is not finished.
+    priv waiting: Vec<ice.Candidate> = []
+    /// selected is the pair that carries the datagrams.
+    priv selected: Option<CandidatePair> = .None
+}
+
+/// state returns the state of the agent.
+pub fn IceTransport.state(t: IceTransport) -> ice.State { t.state }
+
+/// gathering_state returns the progress of the search for local candidates.
+pub fn IceTransport.gathering_state(t: IceTransport) -> IceGatheringState { t.gathering }
+
+/// local_candidates returns the candidates that were found so far.
+pub fn IceTransport.local_candidates(t: IceTransport) -> [ice.Candidate] { t.candidates.view_of() }
+
+/// is_controlling reports whether this peer selects the pair, or none before the checks have started.
+pub fn IceTransport.is_controlling(t: IceTransport) -> Option<bool> { if t.remote.is_some() { .Some(t.is_controlling) } else { .None } }
+
+/// selected_pair returns the path that carries the datagrams.
+pub fn IceTransport.selected_pair(t: IceTransport) -> view Option<CandidatePair> { t.selected }
+
+/// is_restart reports whether credentials of the remote peer begin a new session.
+priv fn is_restart(t: IceTransport, remote: ice.Credentials) -> bool { t.remote is .Some(old) && old != remote }
+
+/// start_ice begins or restarts the session after both peers have described it.
+priv fn start_ice(mut t: IceTransport, remote: ice.Credentials, controlling: bool, mut effects: Vec<Effect>) {
+    // The same credentials continue the session.
+    let next = std.mem.take(mut t.next_local)
+    if t.remote == .Some(remote.clone()) { return }
+    if t.remote.is_none() { t.is_controlling = controlling }
+
+    // A restart keeps the roles, as RFC 8445 section 9 asks.
+    if next is .Some(local) {
+        t.local = local.clone()
+        effects.push(.RestartIce { local: local.clone() })
+    }
+    t.remote = .Some(remote.clone())
+    effects.push(.StartIce { controlling: t.is_controlling, remote: remote.clone() })
+}
+
+/// release_candidates passes on the remote candidates that waited for the end of the exchange.
+priv fn release_candidates(mut t: IceTransport, mut effects: Vec<Effect>) {
+    for candidate in move std.mem.take(mut t.waiting) { effects.push(.AddCandidate { candidate }) }
+}

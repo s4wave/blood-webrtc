@@ -1,0 +1,299 @@
+/// Connection owns every layer of a WebRTC connection between ICE and the application.
+///
+/// It opens no socket and arms no timer. After each call the host carries out take_effects, hands take_events to the
+/// application and calls tick when next_deadline comes. Times are nanoseconds of a monotonic clock.
+namespace peer
+
+/// Exchange holds what an open exchange of descriptions needs until it ends.
+priv struct Exchange {
+    /// session_id identifies the session in every local description.
+    priv session_id: u64
+    /// session_version grows with every local description.
+    priv session_version: u64 = 2
+    /// last_offer is the newest offer that this peer made and may still apply.
+    priv last_offer: Option<Draft> = .None
+    /// last_answer is the newest answer that this peer made and may still apply.
+    priv last_answer: Option<Draft> = .None
+    /// checkpoint is the media before an open offer.
+    priv checkpoint: Option<media_pipeline.Checkpoint> = .None
+    /// remote is the transport in the open offer of the remote peer.
+    priv remote: Option<jsep.RemoteTransport> = .None
+    /// transceivers holds the transceiver of each section in that offer.
+    priv transceivers: Vec<Option<u64>> = []
+    /// is_needed reports that the application has been asked for another exchange.
+    priv is_needed: bool = false
+}
+
+/// Connection is the state machine of one peer.
+pub linear struct Connection {
+    /// config holds the settings.
+    priv config: Config
+    /// dtls_config holds the certificate for the native library.
+    priv dtls_config: blood_crypto.DtlsConfig
+    /// fingerprint names the certificate.
+    priv fingerprint: dtls.Fingerprint
+    /// signaling holds the descriptions.
+    priv signaling: jsep.Signaling
+    /// exchange holds what the open exchange needs.
+    priv exchange: Exchange
+    /// ice is the signaling side of the ICE session.
+    priv ice: IceTransport
+    /// demux tells the protocols of the received datagrams apart.
+    priv demux: mux.Mux
+    /// secure holds the DTLS connection once the peers have settled its roles, so it has at most one item.
+    priv secure: Vec<SecureTransport>
+    /// dtls_state is the progress of the handshake.
+    priv dtls_state: DtlsState
+    /// data holds the data channels.
+    priv data: SctpTransport
+    /// pipeline holds the media.
+    priv pipeline: media_pipeline.Pipeline<interceptor.standard.Standard>
+    /// state sums up the connection.
+    priv state: ConnectionState
+    /// traffic counts the datagrams.
+    priv traffic: stats.Traffic
+    /// unix_offset turns a monotonic time into the time of day.
+    priv unix_offset: u64
+    /// closes_at is the end of the patience of a graceful close.
+    priv closes_at: Option<u64>
+    /// effects waits for the host.
+    priv effects: Vec<Effect>
+    /// events waits for the application.
+    priv events: Vec<Event>
+}
+
+/// new returns a connection that has not negotiated. The seed must come from a secure random source and serve only once.
+pub fn Connection.new(move config: Config, move engine: media_engine.MediaEngine, identity: Identity, seed: [u8], start: Start) -> Connection
+    needs { blood_crypto.Native } fails { rtcerr.Error } requires seed.len() == SEED_SIZE && start.unix >= start.now {
+    // The certificate can be wrong, so it comes first.
+    let named = try dtls.Fingerprint.of_certificate(identity.certificate_pem)
+    let .Ok(fingerprint) = move named else { fail .InvalidAccess("the certificate is not usable") }
+    let loaded = try blood_crypto.DtlsConfig.new(identity.certificate_pem, identity.key_pem, config.srtp_profiles)
+    let .Ok(dtls_config) = move loaded else { fail .InvalidAccess("the certificate or its key is not usable") }
+
+    // Each random number serves one purpose.
+    let ssrc = std.bytes.load_u32_be(seed, sctp.SEED_SIZE)
+    let chain = interceptor.standard.Standard.new(interceptor.standard.Config { ssrc, ..config.interceptors })
+    let media = media_pipeline.Config { connection: config.connection, ssrc }
+    Connection {
+        dtls_config: move dtls_config, fingerprint: move fingerprint, signaling: jsep.Signaling.new(),
+        exchange: Exchange { session_id: std.bytes.load_u64_be(seed, sctp.SEED_SIZE + 4) }, ice: IceTransport { local: identity.credentials.clone() },
+        demux: mux.Mux.new(), secure: Vec.new_linear(), dtls_state: .New, data: new_data(config.sctp, seed[..sctp.SEED_SIZE].to_vec()),
+        pipeline: media_pipeline.Pipeline.new(media, move engine, move chain), state: .New, traffic: stats.Traffic {}, config: move config,
+        unix_offset: start.unix - start.now, closes_at: .None, effects: [], events: [],
+    }
+}
+
+/// free releases the native library. Close the connection first to tell the remote peer.
+pub fn Connection.free(move c: Connection) needs { blood_crypto.Native } {
+    let Connection { secure, dtls_config, .. } = move c
+    secure.drain_with { move s => free_secure(move s) }
+    dtls_config.free()
+}
+
+/// state returns the state of the connection as a whole.
+pub fn Connection.state(c: Connection) -> ConnectionState { c.state }
+
+/// signaling returns the state of the negotiation and the descriptions, without the candidates that came later.
+pub fn Connection.signaling(c: Connection) -> view jsep.Signaling { c.signaling }
+
+/// ice_transport returns the signaling side of the ICE session.
+pub fn Connection.ice_transport(c: Connection) -> view IceTransport { c.ice }
+
+/// dtls_state returns the progress of the DTLS handshake.
+pub fn Connection.dtls_state(c: Connection) -> DtlsState { c.dtls_state }
+
+/// dtls_role returns the side of this peer in the handshake once the peers have settled it.
+pub fn Connection.dtls_role(c: Connection) -> Option<dtls.Role> { if c.secure.len_linear() == 0 { .None } else { .Some(c.secure[0].role) } }
+
+/// sctp_state returns the progress of the association that carries the data channels.
+pub fn Connection.sctp_state(c: Connection) -> SctpState { c.data.state }
+
+/// transceivers returns the media transceivers by their numbers. Stopped ones keep their place.
+pub fn Connection.transceivers(c: Connection) -> [media_pipeline.Transceiver] { c.pipeline.transceivers() }
+
+/// take_effects returns the actions for the host and empties the queue.
+pub fn Connection.take_effects(mut c: Connection) -> Vec<Effect> { std.mem.take(mut c.effects) }
+
+/// take_events returns the events for the application and empties the queue.
+pub fn Connection.take_events(mut c: Connection) -> Vec<Event> { std.mem.take(mut c.events) }
+
+/// local_candidate stores a candidate that the ICE agent found, and gives it to the application.
+pub fn Connection.local_candidate(mut c: Connection, move candidate: ice.Candidate) {
+    // A restart offers the known addresses again.
+    let text = candidate.text()
+    if c.state == .Closed || c.ice.candidates.any({ known => known.text() == text }) { return }
+    c.ice.candidates.push(move candidate)
+
+    // One section stands for the transport of all of them.
+    let named = IceCandidate { candidate: "candidate:$text", username_fragment: .Some(c.ice.local.ufrag.clone()) }
+    if c.signaling.local() is .Some(description) {
+        if jsep.transport_section(description.session) is .Some(at) {
+            named.sdp_mid = .Some(jsep.mid_of(description.session.media[at]))
+            named.sdp_mline_index = .Some(at.to_u16())
+        }
+    }
+    c.events.push(.CandidateFound { candidate: move named })
+}
+
+/// gathering_done notes that the ICE agent has found all candidates.
+pub fn Connection.gathering_done(mut c: Connection) { if c.state != .Closed { set_gathering(mut c, .Complete) } }
+
+/// ice_state notes a new state of the ICE agent.
+pub fn Connection.ice_state(mut c: Connection, state: ice.State) {
+    if c.state == .Closed || c.ice.state == state { return }
+    c.ice.state = state
+    c.events.push(.IceConnectionStateChanged { state })
+    update_state(mut c)
+}
+
+/// selected notes the pair that carries the datagrams from now on.
+pub fn Connection.selected(mut c: Connection, move local: ice.Candidate, move remote: ice.Candidate, now: u64) needs { blood_crypto.Native } {
+    if c.state == .Closed { return }
+    c.ice.selected = .Some(CandidatePair { local: move local, remote: move remote })
+    begin_handshake(mut c)
+    pump(mut c, now)
+}
+
+/// receive takes a datagram of the remote peer.
+pub fn Connection.receive(mut c: Connection, move packet: Vec<u8>, now: u64) needs { blood_crypto.Native } {
+    // One look at the first bytes finds the layer.
+    if c.state == .Closed { return }
+    c.traffic.packets_received += 1
+    c.traffic.bytes_received += packet.len()
+    match move c.demux.dispatch(move packet) {
+        .Deliver { protocol, packet: inner } => deliver(mut c, protocol, move inner, now),
+        .Held => return,
+        .Dropped => c.traffic.packets_discarded += 1,
+    }
+    pump(mut c, now)
+}
+
+/// next_deadline returns the time of the next tick, or none when only a call can cause work.
+pub fn Connection.next_deadline(c: Connection, now: u64) -> Option<u64> needs { blood_crypto.Native } {
+    // Every layer has a clock of its own.
+    if c.state == .Closed { return .None }
+    let deadline = c.closes_at
+    if c.secure.len_linear() > 0 { deadline = interceptor.earliest(deadline, c.secure[0].transport.next_deadline(now)) }
+    if !c.data.associations.is_empty() { deadline = interceptor.earliest(deadline, c.data.associations[0].next_deadline()) }
+    let media = c.pipeline.next_deadline() ?? return deadline
+    interceptor.earliest(deadline, .Some(media.saturating_sub(c.unix_offset)))
+}
+
+/// tick runs everything whose time has come.
+pub fn Connection.tick(mut c: Connection, now: u64) needs { blood_crypto.Native } {
+    // The patience of a graceful close ends.
+    if c.state == .Closed { return }
+    if c.closes_at is .Some(at) { if at <= now { return c.close(now) } }
+
+    // Each layer looks at its own clock.
+    if c.secure.len_linear() > 0 { c.secure[0].transport.tick() }
+    if !c.data.associations.is_empty() { c.data.associations[0].tick(now) }
+    let unix = now + c.unix_offset
+    if (c.pipeline.next_deadline() ?? std.u64.MAX) <= unix {
+        let done: Option<()> = try c.pipeline.on_deadline(unix)
+        if done.is_none() { c.traffic.packets_discarded += 1 }
+    }
+    pump(mut c, now)
+}
+
+/// close ends the connection at once and tells the remote peer. Another call does nothing.
+pub fn Connection.close(mut c: Connection, now: u64) needs { blood_crypto.Native } {
+    // The association says goodbye inside DTLS, so DTLS closes after it.
+    if c.state == .Closed { return }
+    if !c.data.associations.is_empty() { c.data.associations[0].abort(now) }
+    pump(mut c, now)
+    if c.secure.len_linear() > 0 { c.secure[0].transport.close() }
+    pump(mut c, now)
+    finish(mut c)
+}
+
+/// shutdown ends the connection after both peers have what was queued, or when the patience of the configuration ends.
+pub fn Connection.shutdown(mut c: Connection, now: u64) needs { blood_crypto.Native } {
+    // Without an association nothing is queued.
+    if c.state == .Closed || c.closes_at.is_some() { return }
+    if c.data.state != .Connected { return c.close(now) }
+    c.closes_at = .Some(now + c.config.close_timeout)
+    c.data.associations[0].shutdown(now)
+    pump(mut c, now)
+}
+
+/// check_open fails once the connection is closing.
+priv fn check_open(c: Connection) fails { rtcerr.Error } {
+    if c.state == .Closed || c.closes_at.is_some() { fail .InvalidState("the connection is closed") }
+}
+
+/// finish enters the final states.
+priv fn finish(mut c: Connection) {
+    // The order of the events is that of the WebRTC specification.
+    if c.state == .Closed { return }
+    c.closes_at = .None
+    c.signaling.close()
+    c.pipeline.stop_all()
+    end_channels(mut c)
+
+    // The transports come after what they carried.
+    if c.dtls_state != .Failed { c.dtls_state = .Closed }
+    c.ice.state = .Closed
+    c.state = .Closed
+    c.events.push(.ConnectionStateChanged { state: .Closed })
+    c.effects.push(.CloseIce)
+}
+
+/// set_gathering notes and reports the progress of the search for candidates.
+priv fn set_gathering(mut c: Connection, state: IceGatheringState) {
+    if c.ice.gathering == state { return }
+    c.ice.gathering = state
+    c.events.push(.IceGatheringStateChanged { state })
+}
+
+/// update_state sums up the transports and reports a change.
+priv fn update_state(mut c: Connection) {
+    let state = connection_state(c.ice.state, c.dtls_state)
+    if c.state == state || c.state == .Closed { return }
+    c.state = state
+    c.events.push(.ConnectionStateChanged { state })
+}
+
+/// pump moves effects between the layers until none is left.
+priv fn pump(mut c: Connection, now: u64) needs { blood_crypto.Native } {
+    loop {
+        // DTLS is below the association.
+        let has_moved = false
+        if c.secure.len_linear() > 0 {
+            for effect in move c.secure[0].transport.take_effects() {
+                has_moved = true
+                carry_dtls_effect(mut c, move effect, now)
+            }
+        }
+        if !c.data.associations.is_empty() {
+            for effect in move c.data.associations[0].take_effects() {
+                has_moved = true
+                carry_channel_effect(mut c, move effect, now)
+            }
+        }
+
+        // Media does not wait for the data channels.
+        for datagram in move c.pipeline.take_datagrams() {
+            has_moved = true
+            protect(mut c, move datagram)
+        }
+        for event in move c.pipeline.take_events() {
+            has_moved = true
+            c.events.push(match move event {
+                .TrackStarted { transceiver, track } => .TrackStarted { transceiver, track },
+                .Media { transceiver, track, packet, is_repaired } => .Media { transceiver, track, packet: move packet, is_repaired },
+                .Control(packets) => .Control { packets: move packets },
+            })
+        }
+        if !has_moved { break }
+    }
+    report_low_queues(mut c)
+}
+
+/// transmit hands a datagram to the host.
+priv fn transmit(mut c: Connection, move packet: Vec<u8>) {
+    c.traffic.packets_sent += 1
+    c.traffic.bytes_sent += packet.len()
+    c.effects.push(.Transmit { packet: move packet })
+}

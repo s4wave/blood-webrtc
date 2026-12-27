@@ -1,0 +1,55 @@
+/// DataChannel is one channel as the application sees it.
+namespace peer
+
+/// DataChannel carries messages in both directions. Its number in the connection never changes.
+@derive(Eq, Show)
+pub struct DataChannel {
+    /// options describes the channel.
+    priv options: datachannel.Options
+    /// id is its number on the wire once it is known.
+    priv id: Option<u16> = .None
+    /// is_negotiated reports that both applications made the channel under the same id.
+    priv is_negotiated: bool = false
+    /// is_remote reports that the remote peer made the channel.
+    priv is_remote: bool = false
+    /// state is its progress.
+    priv state: DataChannelState = DataChannelState.Connecting
+    /// was_open reports that it carried messages at some time.
+    priv was_open: bool = false
+    /// low_threshold is the queue size at which BufferedAmountLow comes.
+    priv low_threshold: u64 = 0
+    /// messages_sent counts the messages of this peer.
+    priv messages_sent: u64 = 0
+    /// bytes_sent is their size.
+    priv bytes_sent: u64 = 0
+    /// messages_received counts the messages of the remote peer.
+    priv messages_received: u64 = 0
+    /// bytes_received is their size.
+    priv bytes_received: u64 = 0
+}
+
+/// options returns the label, the protocol and the reliability.
+pub fn DataChannel.options(c: DataChannel) -> view datachannel.Options { c.options }
+
+/// id returns the number on the wire once it is known.
+pub fn DataChannel.id(c: DataChannel) -> Option<u16> { c.id }
+
+/// is_negotiated reports whether both applications made the channel under the same id.
+pub fn DataChannel.is_negotiated(c: DataChannel) -> bool { c.is_negotiated }
+
+/// is_remote reports whether the remote peer made the channel.
+pub fn DataChannel.is_remote(c: DataChannel) -> bool { c.is_remote }
+
+/// state returns the progress of the channel.
+pub fn DataChannel.state(c: DataChannel) -> DataChannelState { c.state }
+
+/// from_channels translates an error of the data channel layer.
+priv fn from_channels(e: datachannel.Error) -> rtcerr.Error {
+    match e {
+        .Closed | .UnknownChannel | .Closing => .InvalidState("the data channel is not open"),
+        .InUse => .Operation("the data channel id is in use"),
+        .InvalidId => .Type("the data channel id is too large"),
+        .NoFreeId => .Operation("no data channel id is free"),
+        .TooLong => .Type("the message, or the label with its protocol, is too long"),
+    }
+}

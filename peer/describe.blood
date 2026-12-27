@@ -1,0 +1,233 @@
+/// The functions in this file write the offers and answers of this peer.
+namespace peer
+
+/// OfferOptions changes the next offer.
+@derive(Copy)
+pub struct OfferOptions {
+    /// ice_restart looks for a new path.
+    pub ice_restart: bool = false
+}
+
+/// DraftSection is what a description promises about one transceiver.
+@derive(Eq)
+priv struct DraftSection {
+    /// transceiver is the number of the transceiver.
+    priv transceiver: u64
+    /// mid names its section.
+    priv mid: str
+    /// direction is what the section says.
+    priv direction: sdp.Direction
+    /// is_rejected reports that the section carries nothing.
+    priv is_rejected: bool
+}
+
+/// Draft is a description that this peer made and has not applied.
+@derive(Eq)
+priv struct Draft {
+    /// text is the description, which must come back unchanged.
+    priv text: str
+    /// session is the same in its parsed form.
+    priv session: sdp.Session
+    /// sections lists the promises about media.
+    priv sections: Vec<DraftSection> = []
+    /// credentials are those of an ICE restart.
+    priv credentials: Option<ice.Credentials>
+    /// setup says which side starts the DTLS handshake.
+    priv setup: sdp.ConnectionRole
+}
+
+/// create_offer describes what this peer wants. It changes nothing until the offer is applied.
+///
+/// The random bytes must come from a secure source and serve only once. They name the session of an ICE restart.
+pub fn Connection.create_offer(mut c: Connection, options: OfferOptions, random: [u8]) -> jsep.SessionDescription fails { rtcerr.Error }
+    requires random.len() == ice.RANDOM_BYTES {
+    // Only a running session can restart.
+    check_open(c)?
+    let credentials: Option<ice.Credentials> = if options.ice_restart && c.ice.remote.is_some() { .Some(ice.Credentials.from_random(random)) } else { .None }
+    let local = local_transport(c, credentials, .Actpass)
+    let draft = Draft { text: "", session: new_session(mut c), credentials: credentials.clone(), setup: .Actpass }
+
+    // Sections keep their places for the life of the connection.
+    let has_data = false
+    let shared: Vec<str> = []
+    if c.signaling.current_local() is .Some(base) {
+        shared = jsep.bundled_mids(base.session)
+        for media in base.session.media {
+            let mid = jsep.mid_of(media)
+            if media.kind == jsep.KIND_DATA && !jsep.is_rejected(media) {
+                has_data = true
+                draft.session.media.push(local.new_data_section(mid))
+            } else if transceiver_named(c, mid) is .Some(index) {
+                add_media_section(c, local, index, mid, .Offer, mut draft)?
+            } else {
+                draft.session.media.push(jsep.new_rejected_section(media))
+            }
+        }
+    }
+
+    // New transceivers and data channels follow.
+    let next = next_mid(c)
+    for index in 0..c.pipeline.transceivers().len() {
+        if c.pipeline.transceivers()[index].is_stopped() || c.pipeline.transceivers()[index].mid().is_some() { continue }
+        add_media_section(c, local, index, "$next", .Offer, mut draft)?
+        next += 1
+    }
+    if !has_data && wants_data(c) { draft.session.media.push(local.new_data_section("$next")) }
+
+    // A strict bundle keeps new sections off ports of their own.
+    let bundled = [jsep.mid_of(media) for media in draft.session.media if !jsep.is_rejected(media)]
+    if c.config.bundle_policy == .MaxBundle {
+        for i in 0..draft.session.media.len() {
+            let mid = jsep.mid_of(draft.session.media[i])
+            if jsep.is_rejected(draft.session.media[i]) || mid == bundled[0] || shared.contains(mid) { continue }
+            draft.session.media[i].port = 0
+            draft.session.media[i].add_property(jsep.ATTR_BUNDLE_ONLY)
+        }
+    }
+    local.finish_session(true, bundled, mut draft.session)
+    draft.text = draft.session.marshal()
+    let made = jsep.SessionDescription { kind: .Offer, sdp: draft.text.clone() }
+    c.exchange.last_offer = .Some(move draft)
+    made
+}
+
+/// create_answer describes what this peer accepts of the open offer. It changes nothing until the answer is applied.
+///
+/// The random bytes must come from a secure source and serve only once. They name the session of an ICE restart.
+pub fn Connection.create_answer(mut c: Connection, random: [u8]) -> jsep.SessionDescription fails { rtcerr.Error } requires random.len() == ice.RANDOM_BYTES {
+    // There must be an offer to answer.
+    check_open(c)?
+    if c.signaling.state() != .HaveRemoteOffer && c.signaling.state() != .HaveLocalPranswer { fail .InvalidState("there is no remote offer to answer") }
+    let remote = c.exchange.remote.clone() ?? fail .InvalidState("there is no remote offer to answer")
+    let pending = c.signaling.pending_remote().to_owned()
+    let offer = move pending ?? fail .InvalidState("there is no remote offer to answer")
+
+    // A restart of the remote peer needs new credentials here too.
+    let credentials: Option<ice.Credentials> = if is_restart(c.ice, remote.credentials) { .Some(ice.Credentials.from_random(random)) } else { .None }
+    let setup = answer_setup(c, remote)
+    let local = local_transport(c, credentials, setup)
+    let draft = Draft { text: "", session: new_session(mut c), credentials: move credentials, setup }
+
+    // Every section answers the one at its place.
+    let offered = jsep.bundled_mids(offer.session)
+    let accepted: Vec<str> = []
+    for i in 0..offer.session.media.len() {
+        // Without a bundle there is a transport for the first section only.
+        let media: view sdp.Media = offer.session.media[i]
+        let mid = jsep.mid_of(media)
+        let has_transport = if offered.is_empty() { i == 0 } else { offered.contains(mid) }
+        let transceiver = c.exchange.transceivers[i]
+        if !has_transport || jsep.is_rejected(media) {
+            if transceiver is .Some(index) { draft.sections.push(DraftSection { transceiver: index, mid, direction: .Inactive, is_rejected: true }) }
+            draft.session.media.push(jsep.new_rejected_section(media))
+        } else if media.kind == jsep.KIND_DATA {
+            accepted.push(move mid)
+            draft.session.media.push(local.new_data_section(jsep.mid_of(media)))
+        } else if transceiver is .Some(index) && answers_media(c, index) {
+            accepted.push(mid.clone())
+            add_media_section(c, local, index, mid, .Answer, mut draft)?
+        } else {
+            if transceiver is .Some(index) { draft.sections.push(DraftSection { transceiver: index, mid, direction: .Inactive, is_rejected: true }) }
+            draft.session.media.push(jsep.new_rejected_section(media))
+        }
+    }
+
+    // The bundle keeps the order of the offer.
+    let bundled = [mid.clone() for mid in offered if accepted.contains(mid)]
+    local.finish_session(allows_mixed(offer.session), bundled, mut draft.session)
+    draft.text = draft.session.marshal()
+    let made = jsep.SessionDescription { kind: .Answer, sdp: draft.text.clone() }
+    c.exchange.last_answer = .Some(move draft)
+    made
+}
+
+/// local_description returns the newest local description with the candidates that are known by now.
+pub fn Connection.local_description(c: Connection) -> Option<jsep.SessionDescription> { with_candidates(c, c.signaling.local()) }
+
+/// with_candidates completes a local description.
+pub fn Connection.with_candidates(c: Connection, description: Option<jsep.Description>) -> Option<jsep.SessionDescription> {
+    let made = description.clone() ?? return .None
+    let session = local_transport(c, .None, .Actpass).with_candidates(made.session)
+    .Some(jsep.SessionDescription { kind: made.kind, sdp: session.marshal() })
+}
+
+/// new_session returns an empty description with the next version.
+priv fn new_session(mut c: Connection) -> sdp.Session {
+    c.exchange.session_version += 1
+    sdp.Session.new_jsep(c.exchange.session_id, c.exchange.session_version)
+}
+
+/// local_transport returns what a description says about the transport of this peer.
+priv fn local_transport(c: Connection, credentials: Option<ice.Credentials>, setup: sdp.ConnectionRole) -> jsep.LocalTransport {
+    // An application that restarted ICE in an open offer still means that session.
+    let running = c.ice.next_local.clone() ?? c.ice.local.clone()
+    jsep.LocalTransport {
+        credentials: credentials.clone() ?? move running, candidates: c.ice.candidates.clone(), is_gathered: c.ice.gathering == .Complete,
+        fingerprint: c.fingerprint.clone(), setup, repeats_fingerprint: c.config.repeats_fingerprint, max_message_size: c.config.sctp.max_receive,
+    }
+}
+
+/// add_media_section describes a transceiver.
+priv fn add_media_section(c: Connection, local: jsep.LocalTransport, index: u64, mid: str, role: media_pipeline.Role, mut draft: Draft) fails { rtcerr.Error } {
+    // The name of a new section is only proposed.
+    let t: view media_pipeline.Transceiver = c.pipeline.transceivers()[index]
+    let media = sdp.Media.new_jsep(t.kind().as_str())
+    local.write_section(mut media)
+    media.add_property(sdp.ATTR_RTCP_MUX)
+    media.add_property(sdp.ATTR_RTCP_RSIZE)
+
+    // The pipeline knows the codecs and the streams.
+    if t.mid().is_none() { media.add_value(sdp.ATTR_MID, mid) }
+    let written = try c.pipeline.write_section(index, role, mut media)
+    if written is .Err(e) { fail from_pipeline(e) }
+    if media.formats.is_empty() { fail .Operation("transceiver $index has no codec") }
+
+    // The promise binds only when the description is applied.
+    let direction = if role == .Offer { t.direction() } else { t.answer_direction() }
+    draft.sections.push(DraftSection { transceiver: index, mid: mid.clone(), direction, is_rejected: false })
+    draft.session.media.push(move media)
+}
+
+/// answers_media reports whether a transceiver shares a codec with the remote section.
+priv fn answers_media(c: Connection, index: u64) -> bool {
+    let t: view media_pipeline.Transceiver = c.pipeline.transceivers()[index]
+    !t.is_stopped() && !t.formats(c.pipeline.engine()).formats().is_empty()
+}
+
+/// answer_setup chooses the side of this peer in the DTLS handshake.
+priv fn answer_setup(c: Connection, remote: jsep.RemoteTransport) -> sdp.ConnectionRole {
+    // The roles never change, as RFC 8842 section 5.3 demands.
+    let role = if c.dtls_role().is_some() { c.dtls_role() } else { c.config.answering_role }
+    if role is .Some(r) { return if r == .Client { .Active } else { .Passive } }
+    match remote.setup {
+        .Active => .Passive,
+        .Passive => .Active,
+        .Actpass | .Holdconn => if remote.is_lite { .Passive } else { .Active },
+    }
+}
+
+/// transceiver_named returns the live transceiver of a section.
+priv fn transceiver_named(c: Connection, mid: str) -> Option<u64> {
+    c.pipeline.transceivers().find_index { t => !t.is_stopped() && t.mid() == .Some(mid.clone()) }
+}
+
+/// next_mid returns a number over every name that either peer has used.
+priv fn next_mid(c: Connection) -> u64 {
+    let next: u64 = 0
+    for known in [c.signaling.current_local().clone(), c.signaling.current_remote().clone(), c.signaling.pending_local().clone(), c.signaling.pending_remote().clone()] {
+        let .Some(description) = known else { continue }
+        for media in description.session.media {
+            let number: Option<u64> = try std.num.parse_u64(jsep.mid_of(media))
+            if number is .Some(n) { if n < std.u32.MAX.to_u64() { next = std.num.max(next, n + 1) } }
+        }
+    }
+    next
+}
+
+/// wants_data reports whether an offer needs a section for data channels.
+priv fn wants_data(c: Connection) -> bool { c.config.always_negotiates_data || !c.data.channels.is_empty() }
+
+/// allows_mixed reports whether a description lets one stream use both forms of header extensions.
+priv fn allows_mixed(session: sdp.Session) -> bool {
+    session.attribute(sdp.ATTR_EXTMAP_ALLOW_MIXED).is_some() || session.media.any({ media => media.attribute(sdp.ATTR_EXTMAP_ALLOW_MIXED).is_some() })
+}

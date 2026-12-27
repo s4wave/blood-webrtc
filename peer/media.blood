@@ -1,0 +1,137 @@
+/// The functions in this file change the media that this peer wants and move its packets.
+namespace peer
+
+/// TRACK_RANDOM_BYTES is the number of random bytes that name the streams of a track.
+pub const TRACK_RANDOM_BYTES: u64 = 10
+
+/// add_track sends a track over a transceiver that has none, or over a new one, and returns the number of the transceiver.
+///
+/// The track sends after the next exchange. Then bind it.
+pub fn Connection.add_track(mut c: Connection, move info: media_pipeline.track.TrackInfo, random: [u8]) -> u64 fails { rtcerr.Error }
+    requires random.len() == TRACK_RANDOM_BYTES {
+    // The codec decides about the kind.
+    check_open(c)?
+    let kind = info.codec.kind() ?? fail .Type("the track has no media type")
+    let free = c.pipeline.transceivers().find_index { t => !t.is_stopped() && t.kind() == kind && t.sender().encodings().is_empty() }
+    let index = free ?? c.pipeline.add_transceiver(kind, .SendRecv)
+    c.add_layer(index, move info, random)?
+    index
+}
+
+/// add_layer sends a track over a certain transceiver, or adds a simulcast layer to it.
+pub fn Connection.add_layer(mut c: Connection, index: u64, move info: media_pipeline.track.TrackInfo, random: [u8]) fails { rtcerr.Error }
+    requires random.len() == TRACK_RANDOM_BYTES {
+    // Lost video returns on a stream of its own.
+    check_open(c)?
+    let repair: Option<u32> = if info.codec.kind() == .Some(.Video) { .Some(std.bytes.load_u32_be(random, 4)) } else { .None }
+    let numbers = media_pipeline.StreamNumbers { ssrc: std.bytes.load_u32_be(random, 0), repair_ssrc: repair, repair_sequence: std.bytes.load_u16_be(random, 8) }
+    let added = try c.pipeline.add_layer(index, move info, numbers)
+    if added is .Err(e) { fail from_pipeline(e) }
+    c.set_direction(index, media_pipeline.with_sending(c.pipeline.transceivers()[index].direction(), true))?
+}
+
+/// remove_track stops sending over a transceiver. Unbind its track first.
+pub fn Connection.remove_track(mut c: Connection, index: u64) fails { rtcerr.Error } {
+    check_open(c)?
+    let removed = try c.pipeline.remove_layers(index)
+    if removed is .Err(e) { fail from_pipeline(e) }
+    c.set_direction(index, media_pipeline.with_sending(c.pipeline.transceivers()[index].direction(), false))?
+}
+
+/// add_transceiver prepares to send or receive media of a kind and returns the number of the transceiver.
+pub fn Connection.add_transceiver(mut c: Connection, kind: media_engine.MediaKind, direction: sdp.Direction) -> u64 fails { rtcerr.Error } {
+    // A section needs at least one codec.
+    check_open(c)?
+    if c.pipeline.engine().formats(kind).formats().is_empty() { fail .Operation("no codec is registered for ${kind.as_str()}") }
+    let index = c.pipeline.add_transceiver(kind, direction)
+    update_needed(mut c)
+    index
+}
+
+/// set_direction changes what this peer wants from the next exchange on.
+pub fn Connection.set_direction(mut c: Connection, index: u64, direction: sdp.Direction) fails { rtcerr.Error } {
+    check_open(c)?
+    let changed = try c.pipeline.set_direction(index, direction)
+    if changed is .Err(e) { fail from_pipeline(e) }
+    update_needed(mut c)
+}
+
+/// set_codec_preferences orders and limits the codecs of a transceiver, and an empty list allows all of them.
+pub fn Connection.set_codec_preferences(mut c: Connection, index: u64, move codecs: Vec<media_engine.Codec>) fails { rtcerr.Error } {
+    check_open(c)?
+    let changed = try c.pipeline.set_preferences(index, move codecs)
+    if changed is .Err(e) { fail from_pipeline(e) }
+}
+
+/// stop_transceiver ends a transceiver for good.
+pub fn Connection.stop_transceiver(mut c: Connection, index: u64) fails { rtcerr.Error } {
+    // Descriptions that promise its media are void.
+    check_open(c)?
+    let stopped = try c.pipeline.stop(index)
+    if stopped is .Err(e) { fail from_pipeline(e) }
+    c.exchange.last_offer = .None
+    c.exchange.last_answer = .None
+    update_needed(mut c)
+}
+
+/// bind_track lets a track send a layer that the peers have settled.
+pub fn Connection.bind_track<T: media_pipeline.track.TrackLocal>(c: Connection, index: u64, layer: u64, mut source: T) fails { rtcerr.Error } {
+    try { c.pipeline.bind_track(index, layer, mut source)? } catch {
+        media_pipeline.track.Error.UnsupportedCodec => { fail .InvalidAccess("the track has another codec than the transceiver") },
+        media_pipeline.track.Error.NoPayloader => { fail .NotSupported("the codec has no payloader") },
+        media_pipeline.track.Error.NotBound => { fail .InvalidState("the layer does not send") },
+        e => { fail from_pipeline(e) },
+    }
+}
+
+/// unbind_track ends what bind_track began and reports whether the track was bound.
+pub fn Connection.unbind_track<T: media_pipeline.track.TrackLocal>(c: Connection, index: u64, layer: u64, mut source: T) -> bool {
+    c.pipeline.unbind_track(index, layer, mut source)
+}
+
+/// write_sample sends a frame of a track that is bound to this connection alone.
+pub fn Connection.write_sample(mut c: Connection, mut source: media_pipeline.track.StaticSample, sample: media_pipeline.track.Sample, now: u64)
+    needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let written: Option<()> = try { source.write_sample(sample, mut c.pipeline, now + c.unix_offset)? }
+    if written.is_none() { fail .Operation("the sample could not be sent") }
+    pump(mut c, now)
+}
+
+/// write_rtp sends a packet of a track that is bound to this connection alone.
+pub fn Connection.write_rtp(mut c: Connection, source: media_pipeline.track.StaticRtp, move packet: rtp.Packet, now: u64)
+    needs { blood_crypto.Native } fails { rtcerr.Error } {
+    let written: Option<()> = try { source.write_rtp(move packet, mut c.pipeline, now + c.unix_offset)? }
+    if written.is_none() { fail .Operation("the packet could not be sent") }
+    pump(mut c, now)
+}
+
+/// write_rtcp sends control packets in one datagram.
+pub fn Connection.write_rtcp(mut c: Connection, packets: [rtcp.Packet], now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    check_open(c)?
+    if (try c.pipeline.write_rtcp(packets, now + c.unix_offset)).is_err() { fail .Type("the control packets are malformed") }
+    pump(mut c, now)
+}
+
+/// request_key_frame asks the remote peer for a picture that does not depend on lost ones.
+pub fn Connection.request_key_frame(mut c: Connection, index: u64, track: u64, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    check_open(c)?
+    let asked: Option<()> = try { c.pipeline.request_key_frame(index, track, now + c.unix_offset)? }
+    if asked.is_none() { fail .InvalidAccess("transceiver $index has no such track yet") }
+    pump(mut c, now)
+}
+
+/// from_pipeline translates an error of the media pipeline.
+priv fn from_pipeline(e: media_pipeline.Error) -> rtcerr.Error {
+    match e {
+        .NoTransceiver => .InvalidAccess("there is no such transceiver"),
+        .Stopped => .InvalidState("the transceiver is stopped"),
+        .NoTrack => .InvalidAccess("there is no such layer or track"),
+        .NotSending => .InvalidState("the layer does not send"),
+        .KindMismatch => .Type("the track has another kind than the transceiver"),
+        .UnsupportedCodec => .InvalidModification("the codec is not registered"),
+        .MissingRid | .DuplicateRid | .LayerMismatch => .Type("simulcast layers need names of their own and the same track"),
+        .DuplicateSsrc => .Operation("the random stream number is taken"),
+        .MidIsSet => .InvalidModification("the transceiver has another mid"),
+        .UnknownStream { .. } | .UnknownPayloadType { .. } => .Operation("the packet belongs to no track"),
+    }
+}

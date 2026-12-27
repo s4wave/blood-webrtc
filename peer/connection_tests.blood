@@ -1,0 +1,286 @@
+/// The tests in this file join two connections in memory and move data, media and statistics.
+namespace peer
+
+/// SECOND is one second in nanoseconds.
+priv const SECOND: u64 = 1_000_000_000
+
+/// Side is a connection with a host that stands for ICE.
+priv linear struct Side {
+    /// c is the connection.
+    priv c: Connection
+    /// events holds what the application learned.
+    priv events: Vec<Event>
+    /// local holds the credentials of the ICE session.
+    priv local: ice.Credentials
+    /// remote holds those that the checks use, once they have started.
+    priv remote: Option<ice.Credentials>
+    /// controlling is the role in ICE.
+    priv controlling: bool
+    /// starts counts the ICE sessions.
+    priv starts: u64
+    /// offered lists the candidates of the remote peer.
+    priv offered: Vec<ice.Candidate>
+    /// is_ended reports that ICE has to end.
+    priv is_ended: bool
+    /// draws makes every random number different.
+    priv draws: u8
+}
+
+/// new_side returns a side with its own certificate, whose random numbers begin at a value.
+priv fn new_side(move config: Config, first: u8) -> Side needs { blood_crypto.Native } fails { rtcerr.Error, blood_crypto.CryptoError } {
+    let cert = blood_crypto.ecdsa_self_signed(1)?
+    let local = ice.Credentials.from_random(Vec.filled(ice.RANDOM_BYTES, first))
+    let identity = Identity { certificate_pem: cert.certificate_pem.clone(), key_pem: cert.key_pem.clone(), credentials: local.clone() }
+    let start = Start { now: SECOND, unix: 1000 * SECOND }
+    let c = Connection.new(move config, media_engine.MediaEngine.with_defaults(), identity, Vec.filled(SEED_SIZE, first), start)?
+    Side { c: move c, events: [], local: move local, remote: .None, controlling: false, starts: 0, offered: [], is_ended: false, draws: first }
+}
+
+/// free_side releases the native library.
+priv fn free_side(move s: Side) needs { blood_crypto.Native } {
+    let Side { c, .. } = move s
+    c.free()
+}
+
+/// random returns bytes that no other call returned.
+priv fn random(mut s: Side, size: u64) -> Vec<u8> {
+    s.draws += 1
+    let first = s.draws
+    Vec.from_fn(size, { i => first.wrapping_add((i * 7).to_u8()) })
+}
+
+/// host carries out the effects of a side and returns the datagrams.
+priv fn host(mut s: Side) -> Vec<Vec<u8>> {
+    let sent: Vec<Vec<u8>> = []
+    for effect in move s.c.take_effects() {
+        match move effect {
+            .Transmit(packet) => sent.push(move packet),
+            .Gather => {
+                s.c.local_candidate(ice.Candidate.from_socket(.Host, .Udp, .None, std.sys.SocketAddr.localhost(4000 + s.local.ufrag.byte(0).to_u16())))
+                s.c.gathering_done()
+            }
+            .RestartIce(local) => {
+                s.local = move local
+                s.remote = .None
+            }
+            .StartIce { controlling, remote } => {
+                s.controlling = controlling
+                s.remote = .Some(move remote)
+                s.starts += 1
+                s.c.ice_state(.Checking)
+            }
+            .AddCandidate(candidate) => s.offered.push(move candidate),
+            .CloseIce => s.is_ended = true,
+        }
+    }
+    s.events.append_move(s.c.take_events())
+    sent
+}
+
+/// find_path connects ICE when both sides know each other.
+priv fn find_path(mut a: Side, mut b: Side, now: u64) needs { blood_crypto.Native } {
+    if a.remote != .Some(b.local.clone()) || b.remote != .Some(a.local.clone()) || a.c.ice_transport().state() == .Connected { return }
+    assert a.controlling != b.controlling
+    let left = a.c.ice_transport().local_candidates()[0].clone()
+    let right = b.c.ice_transport().local_candidates()[0].clone()
+    a.c.ice_state(.Connected)
+    b.c.ice_state(.Connected)
+    a.c.selected(left.clone(), right.clone(), now)
+    b.c.selected(move right, move left, now)
+}
+
+/// run moves datagrams between both sides and jumps from timer to timer until the time comes.
+priv fn run(mut a: Side, mut b: Side, mut now: u64, until: u64) needs { blood_crypto.Native } {
+    loop {
+        // Deliver everything that is on the way.
+        let from_a = host(mut a)
+        let from_b = host(mut b)
+        find_path(mut a, mut b, now)
+        for packet in move from_a { b.c.receive(move packet, now) }
+        for packet in move from_b { a.c.receive(move packet, now) }
+        if !a.c.effects.is_empty() || !b.c.effects.is_empty() { continue }
+
+        // Go to the next timer.
+        a.events.append_move(a.c.take_events())
+        b.events.append_move(b.c.take_events())
+        let next = std.num.min(a.c.next_deadline(now) ?? std.u64.MAX, b.c.next_deadline(now) ?? std.u64.MAX)
+        if next > until {
+            now = until
+            return
+        }
+        now = std.num.max(now, next)
+        a.c.tick(now)
+        b.c.tick(now)
+    }
+}
+
+/// negotiate lets the first side offer and the second one answer.
+priv fn negotiate(mut a: Side, mut b: Side, options: OfferOptions, now: u64) needs { blood_crypto.Native } fails { rtcerr.Error } {
+    // The empty text stands for the newest description.
+    let offer = a.c.create_offer(options, random(mut a, ice.RANDOM_BYTES))?
+    a.c.set_local_description(jsep.SessionDescription { kind: .Offer }, now)?
+    let _ = host(mut a)
+    b.c.set_remote_description(a.c.local_description() ?? move offer, now)?
+    let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+    b.c.set_local_description(answer, now)?
+    let sent = host(mut b)
+    a.c.set_remote_description(b.c.local_description() ?? move answer, now)?
+    assert sent.is_empty()
+}
+
+/// with_sides runs a conversation between two sides.
+priv fn with_sides<E>(move left: Config, move right: Config, talk: (mut Side, mut Side, mut u64) -> () fails E)
+    needs { blood_crypto.Native } fails { E, rtcerr.Error, blood_crypto.CryptoError } {
+    let a = new_side(move left, 1)?
+    defer free_side(move a)
+    let b = new_side(move right, 101)?
+    defer free_side(move b)
+    let now = 2 * SECOND
+    talk(mut a, mut b, mut now)?
+}
+
+/// camera returns the name of a video track.
+priv fn camera() -> media_pipeline.track.TrackInfo {
+    media_pipeline.track.TrackInfo { id: "camera", stream_id: "home", codec: media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000 } }
+}
+
+/// messages returns what arrived on a channel.
+priv fn messages(s: Side, number: u64) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for e in s.events { if e is .DataChannelMessage { channel, data, .. } { if channel == number { found.push(data.clone()) } } }
+    found
+}
+
+/// has reports whether an event came.
+priv fn has(s: Side, event: Event) -> bool { s.events.contains(event) }
+
+test "two connections exchange data and close together" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // A channel asks for the first exchange.
+            let chat = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            let shared = a.c.create_data_channel(datachannel.Options { label: "shared" }, .Some(100), now)?
+            let other = b.c.create_data_channel(datachannel.Options { label: "shared" }, .Some(100), now)?
+            assert a.c.take_events() == [.NegotiationNeeded] && (try a.c.send_data(chat, true, [1], now)).is_err()
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Connected && b.c.state() == .Connected && a.controlling && !b.controlling
+            assert a.c.dtls_role() == .Some(.Server) && b.c.dtls_role() == .Some(.Client) && b.c.sctp_state() == .Connected
+            assert has(a, .DataChannelOpened { channel: chat }) && has(b, .DataChannelOpened { channel: other })
+            assert has(b, .DataChannelAnnounced { channel: 1 }) && b.c.data_channels()[1].options().label == "chat" && b.c.data_channels()[1].is_remote()
+
+            // Messages travel both ways, and the queue reports when it is short.
+            a.c.set_low_threshold(chat, 10)?
+            for i in 0..50u8 { a.c.send_data(chat, false, Vec.filled(1000, i), now)? }
+            assert a.c.buffered_amount(chat) > 0 && !has(a, .BufferedAmountLow { channel: chat })
+            b.c.send_data(other, true, [7], now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert messages(b, 1).len() == 50 && messages(b, 1)[49][0] == 49 && messages(a, shared) == [[7]] && has(a, .BufferedAmountLow { channel: chat })
+
+            // One channel ends on both sides, and then the connection.
+            a.c.close_data_channel(chat, now)?
+            a.c.close_data_channel(chat, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert b.c.data_channels()[1].state() == .Closed && a.c.data_channels()[chat].state() == .Closed && b.c.data_channels()[0].state() == .Open
+            a.c.close(now)
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.state() == .Closed && b.c.state() == .Closed && a.is_ended && b.is_ended && b.c.signaling().state() == .Closed
+            assert has(b, .DataChannelClosed { channel: 0 }) && has(b, .ConnectionStateChanged { state: .Closed })
+            assert a.c.next_deadline(now) == .None && (try a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))).is_err()
+        }?
+    }
+}
+
+test "a graceful close delivers what is queued" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            let chat = a.c.create_data_channel(datachannel.Options { label: "chat" }, .None, now)?
+            assert a.c.data_channels()[chat].state() == .Open
+            for i in 0..100u8 { a.c.send_data(chat, false, Vec.filled(5000, i), now)? }
+            a.c.shutdown(now)
+            assert a.c.state() == .Connected && (try a.c.create_data_channel(datachannel.Options {}, .None, now)).is_err()
+            run(mut a, mut b, mut now, now + 2 * SECOND)
+            assert messages(b, 0).len() == 100 && a.c.state() == .Closed && b.c.state() == .Closed
+        }?
+
+        // A silent peer cannot hold the connection open.
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            a.c.shutdown(now)
+            while a.c.next_deadline(now) is .Some(at) {
+                assert at <= now + 6 * SECOND
+                now = std.num.max(now, at)
+                a.c.tick(now)
+            }
+            assert a.c.state() == .Closed
+        }?
+    }
+}
+
+test "media flows both ways and the report counts it" {
+    provide { blood_crypto.Native } {
+        with_sides<media_pipeline.track.Error>(Config {}, Config {}) { mut a, mut b, mut now =>
+            // Each side sends a camera, and the answer uses the transceiver of the offer.
+            let left = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let right = b.c.add_track(camera(), random(mut b, TRACK_RANDOM_BYTES))?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            assert b.c.transceivers().len() == 1 && b.c.transceivers()[right].mid() == .Some("0")
+            let first = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
+            let second = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
+            a.c.bind_track(left, 0, mut first)?
+            b.c.bind_track(right, 0, mut second)?
+            run(mut a, mut b, mut now, now + SECOND)
+
+            // Every frame is one packet.
+            for i in 0..30u8 {
+                a.c.write_sample(mut first, media_pipeline.track.Sample { data: [16, i, 1, 2], duration: 33_000_000 }, now)?
+                b.c.write_sample(mut second, media_pipeline.track.Sample { data: [16, i, 1, 2, 3], duration: 33_000_000 }, now)?
+                run(mut a, mut b, mut now, now + 33_000_000)
+            }
+            run(mut a, mut b, mut now, now + 3 * SECOND)
+            assert has(a, .TrackStarted { transceiver: left, track: 0 }) && has(b, .TrackStarted { transceiver: right, track: 0 })
+            assert a.events.count({ e => e is .Media { .. } }) == 30 && b.events.count({ e => e is .Media { .. } }) == 30
+            assert b.c.transceivers()[right].receiver().tracks()[0].id == "camera" && b.c.transceivers()[right].receiver().tracks()[0].stream_id == "home"
+            b.c.request_key_frame(right, 0, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+
+            // The report has every object, and the reports of the remote peer.
+            let report = a.c.get_stats(now)
+            let sent = report.of_kind("outbound-rtp")
+            assert sent.len() == 1 && report.of_kind("inbound-rtp").len() == 1 && report.of_kind("codec").len() > 3 && report.at == now + 999 * SECOND
+            if report.find(sent[0]) is .Some(.OutboundRtp(s)) {
+                assert s.counters.packets_sent == 30 && s.counters.pli_count == 1 && s.stream.mid == "0" && report.find(s.stream.codec_id).is_some()
+                if report.find("remote-inbound-rtp-${s.stream.ssrc}") is .Some(.RemoteInboundRtp(r)) { assert r.counters.packets_received == 30 } else { assert false }
+            } else { assert false }
+            if report.find("transport") is .Some(.Transport(t)) {
+                assert t.ice_role == "controlling" && t.ice_state == "connected" && t.srtp_cipher == .Some("SRTP_AEAD_AES_256_GCM") && t.traffic.packets_discarded == 0
+                assert t.traffic.packets_sent > 30 && t.traffic.bytes_received > 0 && report.find(t.selected_pair_id ?? "").is_some()
+            } else { assert false }
+        }?
+    }
+}
+
+test "a peer with another certificate than signaling named gets nothing" {
+    provide { blood_crypto.Native } {
+        with_sides<rtcerr.Error>(Config { always_negotiates_data: true }, Config {}) { mut a, mut b, mut now =>
+            // Somebody in the middle changes the fingerprint of the answer.
+            let offer = a.c.create_offer(OfferOptions {}, random(mut a, ice.RANDOM_BYTES))?
+            a.c.set_local_description(offer, now)?
+            let _ = host(mut a)
+            b.c.set_remote_description(a.c.local_description() ?? move offer, now)?
+            let answer = b.c.create_answer(random(mut b, ice.RANDOM_BYTES))?
+            b.c.set_local_description(answer, now)?
+            let _ = host(mut b)
+            let own = a.c.fingerprint.to_value()
+            let forged = (b.c.local_description() ?? move answer).sdp.replace(b.c.fingerprint.to_value(), own)
+            a.c.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: move forged }, now)?
+            run(mut a, mut b, mut now, now + SECOND)
+            assert a.c.dtls_state() == .Failed && a.c.state() == .Failed && a.c.sctp_state() == .Closed && a.c.get_stats(now).of_kind("certificate").len() == 1
+            a.c.close(now)
+            assert a.c.state() == .Closed && a.c.dtls_state() == .Failed
+        }?
+    }
+}

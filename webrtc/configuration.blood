@@ -240,4 +240,3 @@ priv fn check_change(old: Configuration, new: Configuration) fails { rtcerr.Erro
     if new.bundle_policy != old.bundle_policy { fail .InvalidModification("the bundle policy cannot change") }
     if new.rtcp_mux_policy != old.rtcp_mux_policy { fail .InvalidModification("the rtcp-mux policy cannot change") }
 }
-

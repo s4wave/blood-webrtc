@@ -115,4 +115,3 @@ pub fn PeerConnection.write_rtcp(pc: PeerConnection, packets: [rtcp.Packet]) nee
 pub fn PeerConnection.request_key_frame(pc: PeerConnection, transceiver: u64, track: u64) needs { std.sys.Clock, blood_crypto.Native } fails { rtcerr.Error } {
     act(pc) { mut c => carried(try c.connection.request_key_frame(transceiver, track, std.sys.Clock.now()), mut c) }?
 }
-

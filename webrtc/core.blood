@@ -231,4 +231,3 @@ priv fn take_event(mut c: Core, move event: ice_net.Event, now: u64) needs { blo
         .Woken => {}
     }
 }
-

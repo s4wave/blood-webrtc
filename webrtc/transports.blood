@@ -82,4 +82,3 @@ pub fn PeerConnection.sctp_transport(pc: PeerConnection) -> SctpTransport {
         SctpTransport { state: c.connection.sctp_state(), max_message_size: c.connection.max_message_size(), max_channels: sctp.MAX_STREAMS }
     }
 }
-

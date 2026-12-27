@@ -101,4 +101,3 @@ priv fn no_random() -> rtcerr.Error { .Operation("the system gave no random byte
 priv fn release_ports(move ports: std.sync.Shared<std.sync.Mutex<ice_net.Ports>>) needs { std.sys.Net } {
     ports.release_with { move last => ice_net.close(move last) }
 }
-

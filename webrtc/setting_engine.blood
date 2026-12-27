@@ -60,4 +60,3 @@ priv fn agent_config(s: SettingEngine, c: Configuration, servers: Servers, crede
         mdns: s.queries_mdns, active_tcp: s.opens_tcp, credentials: .Some(credentials.clone()), waits_to_gather: c.ice_candidate_pool_size == 0,
     }
 }
-

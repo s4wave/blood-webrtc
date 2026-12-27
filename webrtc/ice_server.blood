@@ -190,4 +190,3 @@ priv fn one_per_family(addresses: [std.sys.SocketAddr]) -> Vec<std.sys.SocketAdd
     for address in addresses { if !kept.any({ other => other.family() == address.family() }) { kept.push(address) } }
     kept
 }
-

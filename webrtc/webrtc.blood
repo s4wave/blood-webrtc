@@ -1,3 +1,4 @@
+/// The constants in this file state the version of blood-webrtc and the Pion WebRTC release that it tracks.
 namespace blood_webrtc
 
 /// VERSION is the semantic version of blood-webrtc.

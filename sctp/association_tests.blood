@@ -148,6 +148,16 @@ test "unreliable messages give up and later ones still arrive" (trial: u64) {
     }
 }
 
+test "a message without tries left is skipped at the first timeout" {
+    // Nothing else travels, so only the timeout can bring the news of the skipped chunk.
+    let l = connected_link()
+    l.lost = [l.count + 1]
+    l.a.side.send(1, 51, body(1, 100), options(true, .Retransmits { count: 0 }), l.now)?
+    run(mut l, l.now + SECOND + 3 * LATENCY)
+    assert l.b.received.is_empty() && l.b.side.inbound.cumulative == l.a.side.outbound.first_tsn
+    assert_quiet(l.a.side)
+}
+
 test "a message that expires half sent is skipped even when its first half arrived" {
     let l = connected_link()
     l.a.side.send(1, 51, body(1, 60000), options(true, .Lifetime { nanos: 25 * MS }), l.now)?

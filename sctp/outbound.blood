@@ -185,6 +185,9 @@ priv fn flush(mut a: Association, now: u64) {
         }
         if packet.len() > HEADER_SIZE { transmit(mut a, move packet) }
     }
+
+    // The loop may have given up on more chunks, and without this the peer would hear of it only after a timeout.
+    if has_data && a.outbound.skip_due { send_skip(mut a, now) }
 }
 
 /// push_lost adds lost chunks to a packet, and gives up on those whose message has no tries left.

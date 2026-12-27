@@ -51,3 +51,14 @@ test "a stream returns through packets, the writer and the reader" {
         assert r.next()?.is_none()
     }
 }
+
+
+test "mid-fragment idr does not latch has_key_frame" {
+    let w = Writer.new()
+    // FU packet (kind 49 => (49<<1)=0x62) with S=0 (0x13 = IDR_W_RADL without 0x80 start bit).
+    let mid_idr = rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: 1, timestamp: 9000, ssrc: 1 }, payload: [0x62, 0x01, 0x13, 0xaa] }
+    assert w.push(mid_idr)?.is_empty()
+    // A subsequent P-frame (kind 1 => 0x02) must still be dropped because no key frame started.
+    let p_frame = rtp.Packet { header: rtp.Header { payload_type: 96, sequence_number: 2, timestamp: 12000, ssrc: 1 }, payload: [0x02, 0x01, 0xbb] }
+    assert w.push(p_frame)?.is_empty()
+}

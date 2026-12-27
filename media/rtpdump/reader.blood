@@ -42,6 +42,7 @@ pub fn Reader.file_header(mut r: Reader) -> Option<Header> fails { media.Error }
 
 /// next returns the next packet, or none until all of it arrives or when the file has no more.
 pub fn Reader.next(mut r: Reader) -> Option<Packet> fails { media.Error } {
+    // Wait for the file header and full record length before unmarshaling.
     if r.file_header()?.is_none() || !r.input.has(PACKET_HEADER_SIZE)? { return .None }
     let size = std.bytes.load_u16_be(r.input.rest(), 0).to_u64()
     if size < PACKET_HEADER_SIZE { fail .InvalidHeader }

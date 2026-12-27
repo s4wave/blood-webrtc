@@ -39,7 +39,7 @@ pub struct SampleBuilder<D: Depacketizer> {
 }
 
 /// new returns a builder without packets.
-pub fn SampleBuilder.new<D: Depacketizer>(move depacketizer: D, options: Options) -> SampleBuilder<D> requires options.sample_rate > 0 {
+pub fn SampleBuilder.new<D: Depacketizer>(move depacketizer: D, options: Options) -> SampleBuilder<D> requires options.sample_rate > 0 && options.max_late < 32768 {
     let rate = options.sample_rate.to_u64()
     SampleBuilder {
         options,

@@ -132,6 +132,8 @@ priv fn TrackWriter.build_page(mut t: TrackWriter, segments: [u8], payload: [u8]
     out.push_byte(0)
     out.push_byte(flags)
     out.push_u64_le(position)
+
+    // Write stream serial, page sequence, placeholder checksum and segment count.
     out.push_u32_le(t.serial)
     out.push_u32_le(t.next_index)
     out.push_u32_le(0)

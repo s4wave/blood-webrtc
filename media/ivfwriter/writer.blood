@@ -56,6 +56,9 @@ pub enum Timing {
 /// CLOCK_RATE is the rate of the RTP clock of every video codec in WebRTC.
 priv const CLOCK_RATE: u64 = 90000
 
+/// MAX_FRAME_BYTES is the largest frame a writer accumulates before rejecting it.
+priv const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+
 /// Writer drops packets until the first key frame and joins the packets of each frame after it.
 pub struct Writer {
     /// options describes the file.
@@ -116,10 +119,12 @@ pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Err
     }
     if !is_used || !packet.header.marker { return [] }
 
-    // The marker ends the frame.
+    // The marker ends the frame; skip frames that carry no coded units.
     let data = std.mem.take(mut w.frame)
-    if w.options.codec == .Av1 { data = with_temporal_delimiter(data) }
     if data.is_empty() { return [] }
+    if w.options.codec == .Av1 { data = with_temporal_delimiter(data) }
+
+    // Write the twelve-byte IVF frame header and payload.
     w.frame_count += 1
     let out = std.bytes.Bytes.with_capacity(12 + data.len())
     out.push_u32_le(data.len().to_u32())
@@ -145,18 +150,23 @@ priv fn Writer.add_vp8(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error }
     // The first bit of a frame is zero for a key frame.
     if !w.has_key_frame && data[0] & 1 != 0 { return false }
     if w.frame.is_empty() && !descriptor.starts_partition { return false }
+    w.append_frame(data)?
     w.has_key_frame = true
-    w.frame.push_bytes(data)
     true
 }
 
 /// add_vp9 appends the data of a VP9 payload and reports whether it belongs to a frame that the file holds.
 priv fn Writer.add_vp9(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error } {
+    // A payload may hold only a descriptor.
     let descriptor = rtp.codecs.parse_vp9(payload)?
+    let data = payload[descriptor.size..]
+    if data.is_empty() { return false }
+
+    // Start only at a key frame and accumulate bounded frame bytes.
     if !w.has_key_frame && descriptor.predicted { return false }
     if w.frame.is_empty() && !descriptor.starts_frame { return false }
+    w.append_frame(data)?
     w.has_key_frame = true
-    w.frame.push_bytes(payload[descriptor.size..])
     true
 }
 
@@ -166,9 +176,18 @@ priv fn Writer.add_av1(mut w: Writer, payload: [u8]) -> bool fails { rtp.Error }
     let units = w.av1.push(payload)?
     let starts_sequence = !units.is_empty() && units[0] & AV1_KIND_MASK == AV1_SEQUENCE_HEADER
     if !w.has_key_frame && payload[0] & AV1_NEW_SEQUENCE == 0 && !starts_sequence { return false }
+    w.append_frame(units)?
     w.has_key_frame = true
-    w.frame.push_bytes(units)
     true
+}
+
+/// append_frame adds bytes to the buffered frame, rejecting frames above MAX_FRAME_BYTES.
+priv fn Writer.append_frame(mut w: Writer, data: [u8]) fails { rtp.Error } {
+    if data.len() > MAX_FRAME_BYTES || w.frame.len() > MAX_FRAME_BYTES - data.len() {
+        w.frame.clear()
+        fail .TooLong
+    }
+    w.frame.push_bytes(data)
 }
 
 /// with_temporal_delimiter returns the units of a frame behind the unit that starts each frame in a file.

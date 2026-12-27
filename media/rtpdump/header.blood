@@ -38,6 +38,7 @@ pub fn Header.unmarshal(data: [u8]) -> Header fails { media.Error } {
 
 /// marshal returns the binary header.
 pub fn Header.marshal(h: Header) -> Vec<u8> {
+    // Encode timestamp seconds, microseconds, address, port and padding.
     let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
     out.push_u32_be((h.start_micros / MICROS_PER_SECOND).to_u32())
     out.push_u32_be((h.start_micros % MICROS_PER_SECOND).to_u32())
@@ -49,6 +50,7 @@ pub fn Header.marshal(h: Header) -> Vec<u8> {
 
 /// start_file returns the bytes in front of the first packet, which are the line of text and the binary header.
 pub fn Header.start_file(h: Header) -> Vec<u8> {
+    // Write the text preamble line and append the binary header.
     let out = std.bytes.Bytes.with_capacity(MAX_PREAMBLE_SIZE + HEADER_SIZE)
     out.push_str(PREAMBLE_START)
     out.push_str(h.source.text())

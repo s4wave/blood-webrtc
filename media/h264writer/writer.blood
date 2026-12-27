@@ -21,9 +21,10 @@ pub fn Writer.new() -> Writer {
 /// After a failure, such as a lost fragment, the writer accepts the next packet.
 pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
     if packet.payload.is_empty() { return [] }
-    w.has_key_frame = w.has_key_frame || starts_key_frame(packet.payload)
-    if !w.has_key_frame { return [] }
-    w.depacketizer.push(packet.payload)?
+    if !w.has_key_frame && !starts_key_frame(packet.payload) { return [] }
+    let out = w.depacketizer.push(packet.payload)?
+    w.has_key_frame = true
+    out
 }
 
 /// starts_key_frame reports whether a payload starts with a sequence parameter set, alone or as the first unit of an aggregate.

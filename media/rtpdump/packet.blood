@@ -36,8 +36,11 @@ pub fn Packet.unmarshal(data: [u8]) -> Packet fails { media.Error } {
 
 /// marshal returns the record.
 pub fn Packet.marshal(p: Packet) -> Vec<u8> fails { media.Error } {
+    // Reject records whose total size overflows the 16-bit length field.
     let size = PACKET_HEADER_SIZE + p.payload.len()
     if size > MAX_RECORD_SIZE { fail .TooLong }
+
+    // Encode the 8-byte record header followed by the packet payload.
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_u16_be(size.to_u16())
     out.push_u16_be(if p.is_rtcp { 0 } else { p.payload.len().to_u16() })

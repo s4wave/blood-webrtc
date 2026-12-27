@@ -122,3 +122,16 @@ test "a file returns its frames and its patched count" {
         }
     }
 }
+
+
+test "av1 ignores empty marker packets without writing a temporal delimiter frame" {
+    let w = Writer.new(Options { codec: .Av1 })?
+    // First send a sequence header key frame.
+    let key = w.push(packet([0x10, 0x08, 1], 9000, true))?
+    assert !key.is_empty()
+    // Next send a continued fragment with marker set whose depacketizer emits no completed OBU.
+    let empty = w.push(packet([0x48, 0x02, 0x00, 0x01], 12000, true))?
+    assert empty.is_empty()
+    let patch = w.finish()
+    assert std.bytes.load_u32_le(patch.data, 0) == 1
+}

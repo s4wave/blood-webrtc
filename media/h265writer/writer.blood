@@ -24,9 +24,10 @@ pub fn Writer.new() -> Writer {
 /// After a failure, such as a lost fragment, the writer accepts the next packet.
 pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { rtp.Error } {
     if packet.payload.is_empty() { return [] }
-    w.has_key_frame = w.has_key_frame || starts_key_frame(packet.payload)
-    if !w.has_key_frame { return [] }
-    w.depacketizer.push(packet.payload)?
+    if !w.has_key_frame && !starts_key_frame(packet.payload) { return [] }
+    let out = w.depacketizer.push(packet.payload)?
+    w.has_key_frame = true
+    out
 }
 
 /// starts_key_frame reports whether a payload holds a parameter set or a part of a key frame.
@@ -34,7 +35,7 @@ priv fn starts_key_frame(payload: [u8]) -> bool {
     // A fragment names its unit in the third byte, which has no corruption bit.
     if payload.len() < 2 { return false }
     let kind = (payload[0] >> 1) & 63
-    if kind == FRAGMENT_KIND { return payload.len() > 2 && is_key_kind(payload[2] & 63) }
+    if kind == FRAGMENT_KIND { return payload.len() > 2 && payload[2] & 0x80 != 0 && is_key_kind(payload[2] & 63) }
     if kind != AGGREGATE_KIND { return is_key_kind(kind) }
 
     // Each unit of an aggregate follows its length.

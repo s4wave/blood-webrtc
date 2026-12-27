@@ -1,0 +1,112 @@
+/// FFI boundary to the browser RTCPeerConnection and RTCDataChannel host module.
+namespace blood_webrtc_wasm
+
+/// BW_OK reports a completed host operation.
+priv const BW_OK: i32 = 0
+
+/// BW_ERR_UNAVAILABLE reports that the runtime lacks browser WebRTC APIs.
+priv const BW_ERR_UNAVAILABLE: i32 = -1
+
+/// Host lists the C bridge symbols forwarded to wasm/webrtc.mjs on wasm32.
+/// A browser application provides Host once at its entrypoint.
+pub shareable extern service Host {
+    /// pc_new constructs an RTCPeerConnection from a JSON configuration and returns a handle or 0 on error.
+    priv fn pc_new(cfg: [u8]) -> u32 = "bw_pc_new"
+
+    /// pc_close closes the peer connection handle.
+    priv fn pc_close(pc: u32) = "bw_pc_close"
+
+    /// pc_free closes and removes the peer connection handle from the host table.
+    priv fn pc_free(pc: u32) = "bw_pc_free"
+
+    /// pc_create_offer starts createOffer and returns a nonzero request ID or 0 on error.
+    priv fn pc_create_offer(pc: u32, ice_restart: u32, recv_audio: u32, recv_video: u32) -> u64 = "bw_pc_create_offer"
+
+    /// pc_create_answer starts createAnswer and returns a nonzero request ID or 0 on error.
+    priv fn pc_create_answer(pc: u32) -> u64 = "bw_pc_create_answer"
+
+    /// pc_set_local_desc starts setLocalDescription and returns a nonzero request ID or 0 on error.
+    priv fn pc_set_local_desc(pc: u32, sdp_type: u32, sdp: [u8]) -> u64 = "bw_pc_set_local_desc"
+
+    /// pc_set_remote_desc starts setRemoteDescription and returns a nonzero request ID or 0 on error.
+    priv fn pc_set_remote_desc(pc: u32, sdp_type: u32, sdp: [u8]) -> u64 = "bw_pc_set_remote_desc"
+
+    /// pc_add_ice_candidate starts addIceCandidate and returns a nonzero request ID or 0 on error.
+    priv fn pc_add_ice_candidate(
+        pc: u32, candidate: [u8], sdp_mid: [u8], has_mline: u32, mline: u32, ufrag: [u8],
+    ) -> u64 = "bw_pc_add_ice_candidate"
+
+    /// pc_create_dc opens a data channel and returns a nonzero channel ID or 0 on error.
+    priv fn pc_create_dc(
+        pc: u32, label: [u8], protocol: [u8], ordered: u32, rel_kind: u32, rel_val: u32, has_id: u32, id: u32,
+    ) -> u64 = "bw_pc_create_dc"
+
+    /// dc_send sends a text or binary message on the data channel.
+    priv fn dc_send(pc: u32, channel: u64, is_text: u32, data: [u8]) -> i32 = "bw_dc_send"
+
+    /// dc_buffered_amount returns queued outbound bytes on the data channel.
+    priv fn dc_buffered_amount(pc: u32, channel: u64) -> u64 = "bw_dc_buffered_amount"
+
+    /// dc_set_low_threshold updates bufferedAmountLowThreshold on the data channel.
+    priv fn dc_set_low_threshold(pc: u32, channel: u64, threshold: u64) -> i32 = "bw_dc_set_low_threshold"
+
+    /// dc_close closes the data channel.
+    priv fn dc_close(pc: u32, channel: u64) -> i32 = "bw_dc_close"
+
+    /// pc_signaling_state returns the numeric signaling state code.
+    priv fn pc_signaling_state(pc: u32) -> u32 = "bw_pc_signaling_state"
+
+    /// pc_connection_state returns the numeric connection state code.
+    priv fn pc_connection_state(pc: u32) -> u32 = "bw_pc_connection_state"
+
+    /// pc_ice_connection_state returns the numeric ICE connection state code.
+    priv fn pc_ice_connection_state(pc: u32) -> u32 = "bw_pc_ice_connection_state"
+
+    /// pc_ice_gathering_state returns the numeric ICE gathering state code.
+    priv fn pc_ice_gathering_state(pc: u32) -> u32 = "bw_pc_ice_gathering_state"
+
+    /// pc_desc_len returns 0 if the description is absent, otherwise byte length plus 1.
+    priv fn pc_desc_len(pc: u32, is_local: u32) -> u32 = "bw_pc_desc_len"
+
+    /// pc_desc_copy copies type_byte plus UTF-8 SDP bytes into out.
+    priv fn pc_desc_copy(pc: u32, is_local: u32, mut out: [u8]) -> i32 = "bw_pc_desc_copy"
+
+    /// dc_state returns 0 if absent, otherwise 1..=4 for DataChannelState.
+    priv fn dc_state(pc: u32, channel: u64) -> u32 = "bw_dc_state"
+
+    /// dc_label_len returns 0 if absent, otherwise UTF-8 label byte length plus 1.
+    priv fn dc_label_len(pc: u32, channel: u64) -> u32 = "bw_dc_label_len"
+
+    /// dc_label_copy copies the data channel label bytes into out.
+    priv fn dc_label_copy(pc: u32, channel: u64, mut out: [u8]) -> i32 = "bw_dc_label_copy"
+
+    /// event_next_len returns the byte length of the next queued event frame, or 0 when empty.
+    priv fn event_next_len() -> u32 = "bw_event_next_len"
+
+    /// event_next_copy pops the next queued event frame into out.
+    priv fn event_next_copy(mut out: [u8]) -> i32 = "bw_event_next_copy"
+
+    /// last_error_len returns the byte length of the last host error message.
+    priv fn last_error_len() -> u32 = "bw_last_error_len"
+
+    /// last_error_copy copies the last host error message into out.
+    priv fn last_error_copy(mut out: [u8]) -> i32 = "bw_last_error_copy"
+}
+
+/// last_error reads the most recent error message from the host runtime.
+priv fn last_error() -> str needs { Host } {
+    // Fetch the error length, allocate a buffer, and copy UTF-8 bytes from the host.
+    let len = Host.last_error_len().to_u64()
+    if len == 0 { return "host WebRTC call failed" }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let rc = Host.last_error_copy(mut buf[..])
+    if rc != BW_OK { return "host WebRTC call failed" }
+    str.from_utf8_lossy(buf)
+}
+
+/// status_error converts a negative host status code into an rtcerr.Error.
+priv fn status_error(rc: i32) -> rtcerr.Error needs { Host } {
+    let detail = last_error()
+    if rc == BW_ERR_UNAVAILABLE { return .NotSupported(detail) }
+    .Operation(detail)
+}

@@ -1,0 +1,473 @@
+/// Browser WASM demo driving blood_webrtc_wasm in both loopback and manual signaling modes.
+namespace blood_webrtc_browser_demo
+
+/// ROLE_OFFERER identifies the loopback offerer in UI updates.
+priv const ROLE_OFFERER: u32 = 1
+/// ROLE_ANSWERER identifies the loopback answerer in UI updates.
+priv const ROLE_ANSWERER: u32 = 2
+/// ROLE_MANUAL identifies the manual signaling peer in UI updates.
+priv const ROLE_MANUAL: u32 = 3
+
+/// LOG_INFO marks informational log lines.
+priv const LOG_INFO: u32 = 0
+/// LOG_WARN marks warning log lines.
+priv const LOG_WARN: u32 = 1
+/// LOG_ERROR marks error log lines.
+priv const LOG_ERROR: u32 = 2
+
+/// SLOT_OFFERER_PC stores the loopback offerer PeerConnection handle.
+priv const SLOT_OFFERER_PC: u32 = 0
+/// SLOT_ANSWERER_PC stores the loopback answerer PeerConnection handle.
+priv const SLOT_ANSWERER_PC: u32 = 1
+/// SLOT_OFFERER_DC stores the loopback offerer data channel handle.
+priv const SLOT_OFFERER_DC: u32 = 2
+/// SLOT_ANSWERER_DC stores the loopback answerer data channel handle.
+priv const SLOT_ANSWERER_DC: u32 = 3
+/// SLOT_MANUAL_PC stores the manual signaling PeerConnection handle.
+priv const SLOT_MANUAL_PC: u32 = 4
+/// SLOT_MANUAL_DC stores the manual signaling data channel handle.
+priv const SLOT_MANUAL_DC: u32 = 5
+/// SLOT_MANUAL_ROLE stores 1 for offerer or 2 for answerer in manual mode.
+priv const SLOT_MANUAL_ROLE: u32 = 6
+/// SLOT_MANUAL_SIGNALED records whether the gathered manual signal was emitted.
+priv const SLOT_MANUAL_SIGNALED: u32 = 7
+/// SLOT_MANUAL_OFFER_REQ stores the pending manual create_offer request ID.
+priv const SLOT_MANUAL_OFFER_REQ: u32 = 8
+/// SLOT_MANUAL_ANSWER_REQ stores the pending manual create_answer request ID.
+priv const SLOT_MANUAL_ANSWER_REQ: u32 = 9
+/// SLOT_LOOP_OFFER_REQ stores the pending loopback create_offer request ID.
+priv const SLOT_LOOP_OFFER_REQ: u32 = 10
+/// SLOT_LOOP_ANSWER_REQ stores the pending loopback create_answer request ID.
+priv const SLOT_LOOP_ANSWER_REQ: u32 = 11
+
+/// Ui lists the host UI callbacks and scalar state slots from native/ui.c.
+pub shareable extern service Ui {
+    /// log appends one status line to the browser UI.
+    priv fn log(level: u32, msg: [u8]) = "demo_ui_log"
+
+    /// state updates one labeled state badge for a peer role.
+    priv fn state(role: u32, key: [u8], val: [u8]) = "demo_ui_state"
+
+    /// signal publishes a base64 JSON {type, sdp} string for copy/paste signaling.
+    priv fn signal(is_offer: u32, b64: [u8]) = "demo_ui_signal"
+
+    /// message appends a chat message to the loopback or manual transcript.
+    priv fn message(role: u32, from_local: u32, msg: [u8]) = "demo_ui_message"
+
+    /// slot_get reads one scalar state slot.
+    priv fn slot_get(idx: u32) -> u64 = "demo_slot_get"
+
+    /// slot_set writes one scalar state slot.
+    priv fn slot_set(idx: u32, val: u64) = "demo_slot_set"
+
+    /// in_len returns the byte length currently staged in the JS input buffer.
+    priv fn in_len() -> u32 = "demo_in_len"
+
+    /// in_copy copies the staged input bytes into out.
+    priv fn in_copy(mut out: [u8]) -> i32 = "demo_in_copy"
+
+    /// in_write reserves len bytes in the input staging buffer and returns its WASM address.
+    priv fn in_write(len: u32) -> u32 = "demo_in_write"
+}
+
+/// read_input reads the UTF-8 string staged by JS in the input buffer.
+priv fn read_input() -> str needs { Ui } {
+    // Copy the JS-staged UTF-8 payload into a Blood Vec and convert it to str.
+    let len = Ui.in_len().to_u64()
+    if len == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let rc = Ui.in_copy(mut buf[..])
+    if rc != 0 { return "" }
+    str.from_utf8_lossy(buf)
+}
+
+/// log_info writes an informational line to the UI.
+priv fn log_info(msg: str) needs { Ui } { Ui.log(LOG_INFO, std.bytes.of_str(msg)) }
+
+/// log_err writes an error line to the UI.
+priv fn log_err(msg: str) needs { Ui } { Ui.log(LOG_ERROR, std.bytes.of_str(msg)) }
+
+/// set_state updates one named state badge in the UI.
+priv fn set_state(role: u32, key: str, val: str) needs { Ui } {
+    Ui.state(role, std.bytes.of_str(key), std.bytes.of_str(val))
+}
+
+/// manual_config parses an optional comma-separated list of STUN/TURN URLs into a Configuration.
+pub fn manual_config(stun_csv: str) -> blood_webrtc_wasm.Configuration {
+    let servers: Vec<blood_webrtc_wasm.IceServer> = []
+    for raw in stun_csv.split(",") {
+        let url = raw.trim().clone()
+        if !url.is_empty() { servers.push(blood_webrtc_wasm.IceServer { urls: [url] }) }
+    }
+    blood_webrtc_wasm.Configuration { ice_servers: servers }
+}
+
+/// pc_from_slot reconstructs a PeerConnection handle from a scalar slot when nonzero.
+priv fn pc_from_slot(slot: u32) -> Option<blood_webrtc_wasm.PeerConnection> needs { Ui } {
+    let raw = Ui.slot_get(slot).to_u32()
+    if raw == 0 { return .None }
+    .Some(blood_webrtc_wasm.PeerConnection.from_handle(raw))
+}
+
+/// free_slot closes and clears a peer connection slot if occupied.
+priv fn free_slot(slot: u32) needs { blood_webrtc_wasm.Host, Ui } {
+    if pc_from_slot(slot) is .Some(pc) { pc.free() }
+    Ui.slot_set(slot, 0)
+}
+
+/// loopback_start_inner creates two PeerConnections inside Blood WASM and begins offer/answer negotiation.
+priv fn loopback_start_inner() needs { blood_webrtc_wasm.Host, Ui } fails { rtcerr.Error } {
+    // Reset any prior loopback session before opening new connections.
+    loopback_close_inner()
+    let offerer = blood_webrtc_wasm.PeerConnection.new(blood_webrtc_wasm.Configuration {})?
+    let answerer = blood_webrtc_wasm.PeerConnection.new(blood_webrtc_wasm.Configuration {})?
+    Ui.slot_set(SLOT_OFFERER_PC, offerer.handle().to_u64())
+    Ui.slot_set(SLOT_ANSWERER_PC, answerer.handle().to_u64())
+
+    // Create the chat data channel on the offerer and kick off offer creation.
+    let dc = offerer.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+    Ui.slot_set(SLOT_OFFERER_DC, dc)
+    let req = offerer.create_offer(blood_webrtc_wasm.OfferOptions {})?
+    Ui.slot_set(SLOT_LOOP_OFFER_REQ, req)
+    log_info("loopback: created offerer/answerer PeerConnections and chat channel")
+}
+
+/// loopback_close_inner tears down both loopback PeerConnections.
+priv fn loopback_close_inner() needs { blood_webrtc_wasm.Host, Ui } {
+    // Close both peer handles and reset all loopback tracking slots.
+    free_slot(SLOT_OFFERER_PC)
+    free_slot(SLOT_ANSWERER_PC)
+    Ui.slot_set(SLOT_OFFERER_DC, 0)
+    Ui.slot_set(SLOT_ANSWERER_DC, 0)
+    Ui.slot_set(SLOT_LOOP_OFFER_REQ, 0)
+    Ui.slot_set(SLOT_LOOP_ANSWER_REQ, 0)
+
+    // Reflect the closed state in both loopback peer badges.
+    set_state(ROLE_OFFERER, "connection", "closed")
+    set_state(ROLE_ANSWERER, "connection", "closed")
+}
+
+/// manual_start_peer initializes the manual signaling PeerConnection for offering (1) or answering (2).
+priv fn manual_start_peer(role: u64, stun_csv: str) -> blood_webrtc_wasm.PeerConnection needs { blood_webrtc_wasm.Host, Ui } fails { rtcerr.Error } {
+    // Replace any existing manual session with a fresh PeerConnection.
+    manual_close_inner()
+    let cfg = manual_config(stun_csv)
+    let pc = blood_webrtc_wasm.PeerConnection.new(cfg)?
+    Ui.slot_set(SLOT_MANUAL_PC, pc.handle().to_u64())
+    Ui.slot_set(SLOT_MANUAL_ROLE, role)
+    Ui.slot_set(SLOT_MANUAL_SIGNALED, 0)
+    Ui.slot_set(SLOT_MANUAL_DC, 0)
+
+    // Reset manual status badges for the new session.
+    set_state(ROLE_MANUAL, "signaling", "new")
+    set_state(ROLE_MANUAL, "connection", "new")
+    set_state(ROLE_MANUAL, "gathering", "new")
+    pc
+}
+
+/// manual_close_inner tears down the manual signaling PeerConnection.
+priv fn manual_close_inner() needs { blood_webrtc_wasm.Host, Ui } {
+    // Close the manual handle and clear all associated state slots.
+    free_slot(SLOT_MANUAL_PC)
+    Ui.slot_set(SLOT_MANUAL_DC, 0)
+    Ui.slot_set(SLOT_MANUAL_ROLE, 0)
+    Ui.slot_set(SLOT_MANUAL_SIGNALED, 0)
+    Ui.slot_set(SLOT_MANUAL_OFFER_REQ, 0)
+    Ui.slot_set(SLOT_MANUAL_ANSWER_REQ, 0)
+    set_state(ROLE_MANUAL, "connection", "closed")
+}
+
+/// emit_manual_signal encodes and publishes the gathered local description once per manual session.
+priv fn emit_manual_signal(pc: blood_webrtc_wasm.PeerConnection) needs { blood_webrtc_wasm.Host, Ui } {
+    // Encode the gathered local SDP as base64 JSON once and publish it to the UI.
+    if Ui.slot_get(SLOT_MANUAL_SIGNALED) != 0 { return }
+    let desc = pc.local_description() ?? return
+    let is_offer: u32 = if desc.kind == .Offer { 1 } else { 0 }
+    let b64 = blood_webrtc_wasm.encode_signal(desc)
+    Ui.slot_set(SLOT_MANUAL_SIGNALED, 1)
+    Ui.signal(is_offer, std.bytes.of_str(b64))
+    log_info("manual: local ${desc.kind.as_str()} gathered and encoded as base64 JSON")
+}
+
+/// handle_loopback_event routes an event belonging to either the offerer or answerer loopback peer.
+priv fn handle_loopback_event(pc_id: u32, event: blood_webrtc_wasm.Event) needs { blood_webrtc_wasm.Host, Ui } fails { rtcerr.Error } {
+    // Resolve both peer handles and UI role for the event source.
+    let offerer_id = Ui.slot_get(SLOT_OFFERER_PC).to_u32()
+    let answerer_id = Ui.slot_get(SLOT_ANSWERER_PC).to_u32()
+    let is_offerer = pc_id == offerer_id
+    let role = if is_offerer { ROLE_OFFERER } else { ROLE_ANSWERER }
+    let other_id = if is_offerer { answerer_id } else { offerer_id }
+    let self_pc = blood_webrtc_wasm.PeerConnection.from_handle(pc_id)
+    let other_pc = blood_webrtc_wasm.PeerConnection.from_handle(other_id)
+
+    // Snapshot pending request IDs so match guards stay effect-free.
+    let offer_req = Ui.slot_get(SLOT_LOOP_OFFER_REQ)
+    let answer_req = Ui.slot_get(SLOT_LOOP_ANSWER_REQ)
+
+    // Forward state transitions, signaling, ICE candidates, and data channel events.
+    match event {
+        .SignalingStateChanged { state } => set_state(role, "signaling", state.as_str()),
+        .IceGatheringStateChanged { state } => set_state(role, "gathering", state.as_str()),
+        .IceConnectionStateChanged { state } => set_state(role, "ice", state.as_str()),
+        .ConnectionStateChanged { state } => set_state(role, "connection", state.as_str()),
+        .CandidateFound { candidate } => {
+            if other_id != 0 { let _ = other_pc.add_ice_candidate(candidate)? }
+        }
+        .OfferCreated { request_id, description } if request_id == offer_req => {
+            let _ = self_pc.set_local_description(description)?
+            if other_id != 0 {
+                let _ = other_pc.set_remote_description(description)?
+                let ans_req = other_pc.create_answer()?
+                Ui.slot_set(SLOT_LOOP_ANSWER_REQ, ans_req)
+            }
+        }
+        .AnswerCreated { request_id, description } if request_id == answer_req => {
+            let _ = self_pc.set_local_description(description)?
+            if other_id != 0 { let _ = other_pc.set_remote_description(description)? }
+        }
+        .DataChannelAnnounced { channel, label, .. } => {
+            Ui.slot_set(SLOT_ANSWERER_DC, channel)
+            log_info("loopback: answerer received data channel '${label}'")
+        }
+        .DataChannelOpened { .. } => {
+            set_state(role, "datachannel", "open")
+            log_info("loopback: data channel open on role $role")
+        }
+        .DataChannelMessage { is_text, data, .. } => {
+            let text = if is_text { str.from_utf8_lossy(data) } else { "<${data.len()} binary bytes>" }
+            Ui.message(role, 0, std.bytes.of_str(text))
+            if !is_offerer && is_text && !text.starts_with("echo: ") {
+                let ch = Ui.slot_get(SLOT_ANSWERER_DC)
+                if ch != 0 { self_pc.send_text(ch, "echo: $text")? }
+            }
+        }
+        .DataChannelClosed { .. } => set_state(role, "datachannel", "closed"),
+        .OperationFailed { error, .. } => log_err("loopback: $error"),
+        _ => {}
+    }
+}
+
+/// handle_manual_event routes an event belonging to the manual signaling PeerConnection.
+priv fn handle_manual_event(pc_id: u32, event: blood_webrtc_wasm.Event) needs { blood_webrtc_wasm.Host, Ui } fails { rtcerr.Error } {
+    let pc = blood_webrtc_wasm.PeerConnection.from_handle(pc_id)
+    let offer_req = Ui.slot_get(SLOT_MANUAL_OFFER_REQ)
+    let answer_req = Ui.slot_get(SLOT_MANUAL_ANSWER_REQ)
+    match event {
+        .SignalingStateChanged { state } => set_state(ROLE_MANUAL, "signaling", state.as_str()),
+        .IceGatheringStateChanged { state } => {
+            set_state(ROLE_MANUAL, "gathering", state.as_str())
+            if state == .Complete { emit_manual_signal(pc) }
+        }
+        .IceConnectionStateChanged { state } => set_state(ROLE_MANUAL, "ice", state.as_str()),
+        .ConnectionStateChanged { state } => set_state(ROLE_MANUAL, "connection", state.as_str()),
+        .OfferCreated { request_id, description } if request_id == offer_req => {
+            let _ = pc.set_local_description(description)?
+        }
+        .AnswerCreated { request_id, description } if request_id == answer_req => {
+            let _ = pc.set_local_description(description)?
+        }
+        .DataChannelAnnounced { channel, label, .. } => {
+            Ui.slot_set(SLOT_MANUAL_DC, channel)
+            log_info("manual: remote opened data channel '${label}'")
+        }
+        .DataChannelOpened { .. } => {
+            set_state(ROLE_MANUAL, "datachannel", "open")
+            log_info("manual: data channel open")
+        }
+        .DataChannelMessage { is_text, data, .. } => {
+            let text = if is_text { str.from_utf8_lossy(data) } else { "<${data.len()} binary bytes>" }
+            Ui.message(ROLE_MANUAL, 0, std.bytes.of_str(text))
+        }
+        .DataChannelClosed { .. } => set_state(ROLE_MANUAL, "datachannel", "closed"),
+        .OperationFailed { error, .. } => log_err("manual: $error"),
+        _ => {}
+    }
+}
+
+/// drain_one_event pops and dispatches one queued event; returns false when the queue is empty.
+priv fn drain_one_event() -> bool needs { blood_webrtc_wasm.Host, Ui } {
+    // Pop the next queued event frame and report any decode error without stopping the drain.
+    let popped = try blood_webrtc_wasm.poll_event()
+    let maybe = match move popped {
+        .Ok(ev) => ev
+        .Err(err) => {
+            log_err("event decode error: $err")
+            return true
+        }
+    }
+    let (pc_id, event) = move maybe ?? return false
+
+    // Route the event to either loopback peer or the manual session.
+    let offerer_id = Ui.slot_get(SLOT_OFFERER_PC).to_u32()
+    let answerer_id = Ui.slot_get(SLOT_ANSWERER_PC).to_u32()
+    let manual_id = Ui.slot_get(SLOT_MANUAL_PC).to_u32()
+    let result: Result<(), rtcerr.Error> = if pc_id == offerer_id || pc_id == answerer_id {
+        try handle_loopback_event(pc_id, event)
+    } else if pc_id == manual_id {
+        try handle_manual_event(pc_id, event)
+    } else {
+        .Ok(())
+    }
+    if result is .Err(err) { log_err("event handler error: $err") }
+    true
+}
+
+/// demo_input_alloc allocates/resizes the JS-to-WASM staging buffer and returns its address.
+@export("demo_input_alloc")
+pub fn demo_input_alloc(len: u32) -> u32 {
+    provide { Ui } { Ui.in_write(len) }
+}
+
+/// demo_drain_events drains all currently queued browser WebRTC events and returns the count processed.
+@export("demo_drain_events")
+pub fn demo_drain_events() -> u32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        loop (count: u32 = 0) {
+            if !drain_one_event() { break count }
+            continue(count + 1)
+        }
+    }
+}
+
+/// demo_loopback_start starts an in-browser loopback session between two Blood WASM PeerConnections.
+@export("demo_loopback_start")
+pub fn demo_loopback_start() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        match try loopback_start_inner() {
+            .Ok(()) => 0
+            .Err(err) => {
+                log_err("loopback start failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_loopback_send sends the staged text message from the loopback offerer to the answerer.
+@export("demo_loopback_send")
+pub fn demo_loopback_send() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        let text = read_input()
+        let pc = pc_from_slot(SLOT_OFFERER_PC) ?? return -1
+        let ch = Ui.slot_get(SLOT_OFFERER_DC)
+        if ch == 0 {
+            log_err("loopback: data channel is not open yet")
+            return -1
+        }
+        match try pc.send_text(ch, text) {
+            .Ok(()) => {
+                Ui.message(ROLE_OFFERER, 1, std.bytes.of_str(text))
+                0
+            }
+            .Err(err) => {
+                log_err("loopback send failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_loopback_close closes both loopback PeerConnections.
+@export("demo_loopback_close")
+pub fn demo_loopback_close() {
+    provide { blood_webrtc_wasm.Host, Ui } { loopback_close_inner() }
+}
+
+/// demo_manual_create_offer starts a manual session as offerer using the staged comma-separated STUN URLs.
+@export("demo_manual_create_offer")
+pub fn demo_manual_create_offer() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        let stun = read_input()
+        let started = try {
+            let pc = manual_start_peer(1, stun)?
+            let ch = pc.create_data_channel(datachannel.Options { label: "chat" }, .None)?
+            Ui.slot_set(SLOT_MANUAL_DC, ch)
+            let req = pc.create_offer(blood_webrtc_wasm.OfferOptions {})?
+            Ui.slot_set(SLOT_MANUAL_OFFER_REQ, req)
+        }
+        match started {
+            .Ok(()) => 0
+            .Err(err) => {
+                log_err("manual offer failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_manual_accept_offer decodes the staged base64 offer, creates an answer, and gathers ICE candidates.
+@export("demo_manual_accept_offer")
+pub fn demo_manual_accept_offer() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        let b64 = read_input()
+        let accepted = try {
+            let offer = blood_webrtc_wasm.decode_signal(b64)?
+            if offer.kind != .Offer { fail rtcerr.Error.Syntax("expected offer signal, got ${offer.kind.as_str()}") }
+            let pc = manual_start_peer(2, "")?
+            let _ = pc.set_remote_description(offer)?
+            let req = pc.create_answer()?
+            Ui.slot_set(SLOT_MANUAL_ANSWER_REQ, req)
+        }
+        match accepted {
+            .Ok(()) => 0
+            .Err(err) => {
+                log_err("manual accept offer failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_manual_accept_answer decodes the staged base64 answer and applies it to the open manual offerer.
+@export("demo_manual_accept_answer")
+pub fn demo_manual_accept_answer() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        let b64 = read_input()
+        let pc = pc_from_slot(SLOT_MANUAL_PC) ?? {
+            log_err("manual: create an offer first")
+            return -1
+        }
+        let applied = try {
+            let answer = blood_webrtc_wasm.decode_signal(b64)?
+            if answer.kind != .Answer { fail rtcerr.Error.Syntax("expected answer signal, got ${answer.kind.as_str()}") }
+            let _ = pc.set_remote_description(answer)?
+        }
+        match applied {
+            .Ok(()) => 0
+            .Err(err) => {
+                log_err("manual accept answer failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_manual_send sends the staged text message over the manual data channel.
+@export("demo_manual_send")
+pub fn demo_manual_send() -> i32 {
+    provide { blood_webrtc_wasm.Host, Ui } {
+        let text = read_input()
+        let pc = pc_from_slot(SLOT_MANUAL_PC) ?? return -1
+        let ch = Ui.slot_get(SLOT_MANUAL_DC)
+        if ch == 0 {
+            log_err("manual: data channel is not open yet")
+            return -1
+        }
+        match try pc.send_text(ch, text) {
+            .Ok(()) => {
+                Ui.message(ROLE_MANUAL, 1, std.bytes.of_str(text))
+                0
+            }
+            .Err(err) => {
+                log_err("manual send failed: $err")
+                -1
+            }
+        }
+    }
+}
+
+/// demo_manual_close closes the manual signaling PeerConnection.
+@export("demo_manual_close")
+pub fn demo_manual_close() {
+    provide { blood_webrtc_wasm.Host, Ui } { manual_close_inner() }
+}

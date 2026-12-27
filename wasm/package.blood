@@ -1,0 +1,50 @@
+/// blood_webrtc_wasm wraps the browser's native RTCPeerConnection and RTCDataChannel APIs for wasm32-unknown-unknown.
+Package {
+    name: "blood_webrtc_wasm"
+    deps: [
+        Dep { name: "datachannel" }
+        Dep { name: "rtcerr" }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "bw_pc_new",
+            "bw_pc_close",
+            "bw_pc_free",
+            "bw_pc_create_offer",
+            "bw_pc_create_answer",
+            "bw_pc_set_local_desc",
+            "bw_pc_set_remote_desc",
+            "bw_pc_add_ice_candidate",
+            "bw_pc_create_dc",
+            "bw_dc_send",
+            "bw_dc_buffered_amount",
+            "bw_dc_set_low_threshold",
+            "bw_dc_close",
+            "bw_pc_signaling_state",
+            "bw_pc_connection_state",
+            "bw_pc_ice_connection_state",
+            "bw_pc_ice_gathering_state",
+            "bw_pc_desc_len",
+            "bw_pc_desc_copy",
+            "bw_dc_state",
+            "bw_dc_label_len",
+            "bw_dc_label_copy",
+            "bw_event_next_len",
+            "bw_event_next_copy",
+            "bw_last_error_len",
+            "bw_last_error_copy",
+        ]
+        common: Link {
+            c_sources: [
+                "native/bridge.c",
+            ]
+            c_flags: [
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+            ]
+        }
+    }
+}

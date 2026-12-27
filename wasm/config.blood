@@ -1,0 +1,164 @@
+/// Configuration types mirroring blood_webrtc for browser RTCPeerConnection.
+namespace blood_webrtc_wasm
+
+/// JSON_OPTIONS escapes JSON strings with standard settings.
+priv const JSON_OPTIONS: std.json.PutStrOptions = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+/// IceTransportPolicy limits the ICE candidates gathered and used by a connection.
+@derive(Copy, Eq, Show)
+pub enum IceTransportPolicy {
+    /// All uses host, server-reflexive, and relay candidates.
+    All
+    /// Relay uses only TURN relay candidates.
+    Relay
+}
+
+/// RtcpMuxPolicy controls whether RTP and RTCP share a single port.
+@derive(Copy, Eq, Show)
+pub enum RtcpMuxPolicy {
+    /// Require mandates RTP and RTCP multiplexing.
+    Require
+    /// Negotiate requests multiplexing while allowing fallback where supported.
+    Negotiate
+}
+
+/// BundlePolicy controls how media sections share transports in an initial offer.
+@derive(Copy, Eq, Show)
+pub enum BundlePolicy {
+    /// Balanced bundles media tracks onto one transport when the remote supports it.
+    Balanced
+    /// MaxCompat gives each media section its own transport for legacy peers.
+    MaxCompat
+    /// MaxBundle requires all media sections to share one transport.
+    MaxBundle
+}
+
+/// IceServer describes a STUN or TURN server entry.
+@derive(Eq, Show)
+pub struct IceServer {
+    /// urls lists server URLs such as "stun:stun.example.org:3478" or "turn:turn.example.org?transport=tcp".
+    pub urls: Vec<str>
+    /// username names the TURN account.
+    pub username: str = ""
+    /// credential holds the TURN password or token.
+    pub credential: str = ""
+}
+
+/// Configuration holds options for constructing a browser PeerConnection.
+@derive(Eq, Show)
+pub struct Configuration {
+    /// ice_servers lists STUN and TURN servers for candidate gathering.
+    pub ice_servers: Vec<IceServer> = []
+    /// ice_transport_policy restricts which candidate types are used.
+    pub ice_transport_policy: IceTransportPolicy = IceTransportPolicy.All
+    /// bundle_policy sets the transport bundling policy.
+    pub bundle_policy: BundlePolicy = BundlePolicy.Balanced
+    /// rtcp_mux_policy sets the RTCP multiplexing policy.
+    pub rtcp_mux_policy: RtcpMuxPolicy = RtcpMuxPolicy.Require
+}
+
+/// OfferOptions controls create_offer behavior.
+@derive(Copy, Eq, Show)
+pub struct OfferOptions {
+    /// ice_restart triggers new ICE credentials for the offer.
+    pub ice_restart: bool = false
+    /// offer_to_receive_audio asks the browser to offer receiving audio.
+    pub offer_to_receive_audio: bool = false
+    /// offer_to_receive_video asks the browser to offer receiving video.
+    pub offer_to_receive_video: bool = false
+}
+
+/// as_str returns the W3C WebRTC string for an IceTransportPolicy.
+pub fn IceTransportPolicy.as_str(policy: IceTransportPolicy) -> str {
+    match policy {
+        .All => "all",
+        .Relay => "relay",
+    }
+}
+
+/// as_str returns the W3C WebRTC string for a BundlePolicy.
+pub fn BundlePolicy.as_str(policy: BundlePolicy) -> str {
+    match policy {
+        .Balanced => "balanced",
+        .MaxCompat => "max-compat",
+        .MaxBundle => "max-bundle",
+    }
+}
+
+/// as_str returns the W3C WebRTC string for an RtcpMuxPolicy.
+pub fn RtcpMuxPolicy.as_str(policy: RtcpMuxPolicy) -> str {
+    match policy {
+        .Require => "require",
+        .Negotiate => "negotiate",
+    }
+}
+
+/// check_configuration validates ICE server URLs and TURN credentials before calling the host.
+pub fn check_configuration(config: Configuration) fails { rtcerr.Error } {
+    for server in config.ice_servers {
+        for url in server.urls { check_server_url(server, url)? }
+    }
+}
+
+/// check_server_url validates one STUN, STUNS, TURN, or TURNS URL.
+priv fn check_server_url(server: IceServer, url: str) fails { rtcerr.Error } {
+    // Extract and validate the RFC 7064/7065 scheme before the first colon.
+    let colon = url.find(":") ?? fail .Syntax("the server URL has no scheme: $url")
+    let scheme = url[..colon].clone().ascii_lower_str().clone()
+    let is_turn = scheme == "turn" || scheme == "turns"
+    if !is_turn && scheme != "stun" && scheme != "stuns" { fail .Syntax("the server URL has an unknown scheme: $url") }
+
+    // Require a non-empty host portion and credentials for TURN servers.
+    let rest = url[colon + 1..].clone()
+    if rest.is_empty() { fail .Syntax("the server URL has no host: $url") }
+    if is_turn && (server.username.is_empty() || server.credential.is_empty()) {
+        fail .InvalidAccess("the TURN server needs an account: $url")
+    }
+}
+
+/// configuration_to_json serializes Configuration into the W3C RTCConfiguration JSON format.
+pub fn configuration_to_json(config: Configuration) -> Vec<u8> {
+    // Open the object with the three W3C policy fields.
+    let json = std.bytes.Bytes.with_capacity(128)
+    json.push_str("{\"iceTransportPolicy\":")
+    std.json.push_str_with(mut json, config.ice_transport_policy.as_str(), JSON_OPTIONS)
+    json.push_str(",\"bundlePolicy\":")
+    std.json.push_str_with(mut json, config.bundle_policy.as_str(), JSON_OPTIONS)
+    json.push_str(",\"rtcpMuxPolicy\":")
+    std.json.push_str_with(mut json, config.rtcp_mux_policy.as_str(), JSON_OPTIONS)
+
+    // Append iceServers with optional TURN credentials.
+    json.push_str(",\"iceServers\":[")
+    loop (i: u64 = 0) {
+        if i >= config.ice_servers.len() { break }
+        if i > 0 { json.push_str(",") }
+        push_ice_server_json(mut json, config.ice_servers[i])
+        continue(i + 1)
+    }
+    json.push_str("]}")
+    json.into_vec()
+}
+
+/// push_ice_server_json writes one RTCIceServer JSON object.
+priv fn push_ice_server_json(mut json: std.bytes.Bytes, server: IceServer) {
+    // Write the URL array for this server entry.
+    json.push_str("{\"urls\":[")
+    loop (j: u64 = 0) {
+        if j >= server.urls.len() { break }
+        if j > 0 { json.push_str(",") }
+        std.json.push_str_with(mut json, server.urls[j], JSON_OPTIONS)
+        continue(j + 1)
+    }
+    json.push_str("]")
+
+    // Include TURN credentials only when populated.
+    if !server.username.is_empty() {
+        json.push_str(",\"username\":")
+        std.json.push_str_with(mut json, server.username, JSON_OPTIONS)
+    }
+    if !server.credential.is_empty() {
+        json.push_str(",\"credential\":")
+        std.json.push_str_with(mut json, server.credential, JSON_OPTIONS)
+    }
+    json.push_str("}")
+}

@@ -1,0 +1,43 @@
+/// Base64 JSON {type, sdp} signaling codec compatible with cmd/webrtc data-channel.
+namespace blood_webrtc_wasm
+
+/// encode_signal encodes a SessionDescription as standard base64 JSON.
+pub fn encode_signal(desc: SessionDescription) -> str {
+    // Build the exact {"type":...,"sdp":...} payload expected by cmd/webrtc and browser examples.
+    let json = std.bytes.Bytes.with_capacity(desc.sdp.len() + 32)
+    json.push_str("{\"type\":")
+    std.json.push_str_with(mut json, desc.kind.as_str(), JSON_OPTIONS)
+    json.push_str(",\"sdp\":")
+    std.json.push_str_with(mut json, desc.sdp, JSON_OPTIONS)
+    json.push_str("}")
+    std.enc.base64_str(json.view_of(), .Standard)
+}
+
+/// decode_signal decodes a standard base64 JSON SessionDescription, ignoring ASCII whitespace.
+pub fn decode_signal(input: str) -> SessionDescription fails { rtcerr.Error } {
+    // Strip ASCII whitespace so wrapped terminal pastes decode cleanly.
+    let compact = strip_ascii_whitespace(input)
+    if compact.is_empty() { fail .Syntax("empty signaling payload") }
+    let decoded = (try std.enc.base64_decode_vec_with(compact, .Standard, .Strict)).ok() ?? fail .Syntax("invalid base64 signaling payload")
+
+    // Parse and validate the required type and sdp JSON string fields.
+    let cursor = std.json.Cursor.new(decoded)
+    let kind_text = (try cursor.opt_str("type")).ok() ?? fail .Syntax("invalid JSON signaling payload")
+    let kind_name = kind_text ?? fail .Syntax("signaling JSON is missing type")
+    let kind = SdpType.parse(kind_name) ?? fail .Syntax("unknown SDP type: $kind_name")
+    let sdp_text = (try cursor.opt_str("sdp")).ok() ?? fail .Syntax("invalid JSON signaling payload")
+    let sdp = sdp_text ?? fail .Syntax("signaling JSON is missing sdp")
+
+    // Ensure non-empty SDP ends with LF for interoperability with blood_webrtc's SDP parser.
+    if !sdp.is_empty() && !sdp.ends_with("\n") { sdp.push("\n") }
+    SessionDescription { kind, sdp }
+}
+
+/// strip_ascii_whitespace copies input bytes while removing spaces, tabs, CR, and LF.
+priv fn strip_ascii_whitespace(input: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    for byte in std.bytes.of_str(input) {
+        if byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' { out.push(byte) }
+    }
+    out
+}

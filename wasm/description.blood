@@ -1,0 +1,269 @@
+/// Session description, candidate, and state types mirroring jsep and peer.
+namespace blood_webrtc_wasm
+
+/// SdpType identifies the negotiation role of a session description.
+@derive(Copy, Eq, Show)
+pub enum SdpType {
+    /// Offer proposes a session.
+    Offer
+    /// Pranswer provisionally accepts an offer.
+    Pranswer
+    /// Answer accepts an offer.
+    Answer
+    /// Rollback discards a pending offer.
+    Rollback
+}
+
+/// SessionDescription carries an SDP type and text across signaling.
+@derive(Eq, Show)
+pub struct SessionDescription {
+    /// kind identifies what the description does.
+    pub kind: SdpType
+    /// sdp holds the session description text.
+    pub sdp: str = ""
+}
+
+/// SignalingState reports the position of the offer/answer exchange.
+@derive(Copy, Eq, Show)
+pub enum SignalingState {
+    /// Stable has no open offer.
+    Stable
+    /// HaveLocalOffer waits for a remote answer.
+    HaveLocalOffer
+    /// HaveRemoteOffer waits for a local answer.
+    HaveRemoteOffer
+    /// HaveLocalPranswer has applied a provisional local answer.
+    HaveLocalPranswer
+    /// HaveRemotePranswer has applied a provisional remote answer.
+    HaveRemotePranswer
+    /// Closed accepts no more descriptions.
+    Closed
+}
+
+/// ConnectionState summarizes ICE and DTLS state.
+@derive(Copy, Eq, Show)
+pub enum ConnectionState {
+    /// New has not started connecting.
+    New
+    /// Connecting is checking ICE candidates or running DTLS.
+    Connecting
+    /// Connected can carry data and media.
+    Connected
+    /// Disconnected has temporarily lost connectivity.
+    Disconnected
+    /// Failed could not establish or maintain connectivity.
+    Failed
+    /// Closed has ended permanently.
+    Closed
+}
+
+/// IceConnectionState reports the browser ICE transport state.
+@derive(Copy, Eq, Show)
+pub enum IceConnectionState {
+    /// New is waiting for remote credentials.
+    New
+    /// Checking is testing candidate pairs.
+    Checking
+    /// Connected has found a usable candidate pair.
+    Connected
+    /// Completed has finished checks and found a pair.
+    Completed
+    /// Failed has no usable candidate pair.
+    Failed
+    /// Disconnected has temporarily lost checks.
+    Disconnected
+    /// Closed has stopped ICE processing.
+    Closed
+}
+
+/// IceGatheringState reports the browser ICE gathering progress.
+@derive(Copy, Eq, Show)
+pub enum IceGatheringState {
+    /// New has not begun gathering candidates.
+    New
+    /// Gathering is still collecting candidates.
+    Gathering
+    /// Complete has finished collecting candidates.
+    Complete
+}
+
+/// DataChannelState reports the lifecycle state of one data channel.
+@derive(Copy, Eq, Show)
+pub enum DataChannelState {
+    /// Connecting is opening the channel.
+    Connecting
+    /// Open can transmit messages.
+    Open
+    /// Closing is draining queued messages before close.
+    Closing
+    /// Closed has ended.
+    Closed
+}
+
+/// IceCandidate carries a trickle ICE candidate across signaling.
+@derive(Eq, Show)
+pub struct IceCandidate {
+    /// candidate holds the SDP candidate attribute text, or empty for end-of-candidates.
+    pub candidate: str
+    /// sdp_mid identifies the media section.
+    pub sdp_mid: Option<str> = .None
+    /// sdp_mline_index identifies the zero-based media section index.
+    pub sdp_mline_index: Option<u16> = .None
+    /// username_fragment identifies the ICE session.
+    pub username_fragment: Option<str> = .None
+}
+
+/// as_str returns the W3C WebRTC string name for an SdpType.
+pub fn SdpType.as_str(kind: SdpType) -> str {
+    match kind {
+        .Offer => "offer",
+        .Pranswer => "pranswer",
+        .Answer => "answer",
+        .Rollback => "rollback",
+    }
+}
+
+/// parse converts a W3C WebRTC string name to an SdpType.
+pub fn SdpType.parse(text: str) -> Option<SdpType> {
+    match text {
+        "offer" => .Some(.Offer),
+        "pranswer" => .Some(.Pranswer),
+        "answer" => .Some(.Answer),
+        "rollback" => .Some(.Rollback),
+        _ => .None,
+    }
+}
+
+/// sdp_type_code returns the wire tag for an SdpType.
+priv fn sdp_type_code(kind: SdpType) -> u32 {
+    match kind {
+        .Offer => 0,
+        .Pranswer => 1,
+        .Answer => 2,
+        .Rollback => 3,
+    }
+}
+
+/// sdp_type_from_code converts a wire tag back to an SdpType.
+priv fn sdp_type_from_code(code: u32) -> Option<SdpType> {
+    match code {
+        0 => .Some(.Offer),
+        1 => .Some(.Pranswer),
+        2 => .Some(.Answer),
+        3 => .Some(.Rollback),
+        _ => .None,
+    }
+}
+
+/// as_str returns the W3C WebRTC string name for a SignalingState.
+pub fn SignalingState.as_str(state: SignalingState) -> str {
+    match state {
+        .Stable => "stable",
+        .HaveLocalOffer => "have-local-offer",
+        .HaveRemoteOffer => "have-remote-offer",
+        .HaveLocalPranswer => "have-local-pranswer",
+        .HaveRemotePranswer => "have-remote-pranswer",
+        .Closed => "closed",
+    }
+}
+
+/// signaling_state_from_code converts a host state code to a SignalingState.
+priv fn signaling_state_from_code(code: u32) -> SignalingState {
+    match code {
+        0 => .Stable,
+        1 => .HaveLocalOffer,
+        2 => .HaveRemoteOffer,
+        3 => .HaveLocalPranswer,
+        4 => .HaveRemotePranswer,
+        _ => .Closed,
+    }
+}
+
+/// as_str returns the W3C WebRTC string name for a ConnectionState.
+pub fn ConnectionState.as_str(state: ConnectionState) -> str {
+    match state {
+        .New => "new",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .Disconnected => "disconnected",
+        .Failed => "failed",
+        .Closed => "closed",
+    }
+}
+
+/// connection_state_from_code converts a host state code to a ConnectionState.
+priv fn connection_state_from_code(code: u32) -> ConnectionState {
+    match code {
+        0 => .New,
+        1 => .Connecting,
+        2 => .Connected,
+        3 => .Disconnected,
+        4 => .Failed,
+        _ => .Closed,
+    }
+}
+
+/// as_str returns the W3C WebRTC string name for an IceConnectionState.
+pub fn IceConnectionState.as_str(state: IceConnectionState) -> str {
+    match state {
+        .New => "new",
+        .Checking => "checking",
+        .Connected => "connected",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Disconnected => "disconnected",
+        .Closed => "closed",
+    }
+}
+
+/// ice_connection_state_from_code converts a host state code to an IceConnectionState.
+priv fn ice_connection_state_from_code(code: u32) -> IceConnectionState {
+    match code {
+        0 => .New,
+        1 => .Checking,
+        2 => .Connected,
+        3 => .Completed,
+        4 => .Failed,
+        5 => .Disconnected,
+        _ => .Closed,
+    }
+}
+
+/// as_str returns the W3C WebRTC string name for an IceGatheringState.
+pub fn IceGatheringState.as_str(state: IceGatheringState) -> str {
+    match state {
+        .New => "new",
+        .Gathering => "gathering",
+        .Complete => "complete",
+    }
+}
+
+/// ice_gathering_state_from_code converts a host state code to an IceGatheringState.
+priv fn ice_gathering_state_from_code(code: u32) -> IceGatheringState {
+    match code {
+        1 => .Gathering,
+        2 => .Complete,
+        _ => .New,
+    }
+}
+
+/// as_str returns the W3C WebRTC string name for a DataChannelState.
+pub fn DataChannelState.as_str(state: DataChannelState) -> str {
+    match state {
+        .Connecting => "connecting",
+        .Open => "open",
+        .Closing => "closing",
+        .Closed => "closed",
+    }
+}
+
+/// data_channel_state_from_code converts a host code (1..=4) to a DataChannelState.
+priv fn data_channel_state_from_code(code: u32) -> Option<DataChannelState> {
+    match code {
+        1 => .Some(.Connecting),
+        2 => .Some(.Open),
+        3 => .Some(.Closing),
+        4 => .Some(.Closed),
+        _ => .None,
+    }
+}

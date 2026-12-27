@@ -1,0 +1,229 @@
+/// PeerConnection wraps a browser RTCPeerConnection handle with a blood_webrtc-like API.
+namespace blood_webrtc_wasm
+
+/// REL_RELIABLE encodes datachannel.Reliability.Reliable for the host bridge.
+priv const REL_RELIABLE: u32 = 0
+
+/// REL_RETRANSMITS encodes datachannel.Reliability.Retransmits for the host bridge.
+priv const REL_RETRANSMITS: u32 = 1
+
+/// REL_LIFETIME encodes datachannel.Reliability.Lifetime for the host bridge.
+priv const REL_LIFETIME: u32 = 2
+
+/// PeerConnection owns a handle to one browser RTCPeerConnection object.
+@derive(Copy, Eq, Show)
+pub struct PeerConnection {
+    /// id is the nonzero handle assigned by wasm/webrtc.mjs.
+    priv id: u32
+}
+
+/// new creates a browser RTCPeerConnection configured from config.
+pub fn PeerConnection.new(config: Configuration) -> PeerConnection needs { Host } fails { rtcerr.Error } {
+    // Validate and serialize configuration before creating the browser peer connection.
+    check_configuration(config)?
+    let cfg_json = configuration_to_json(config)
+    let id = Host.pc_new(cfg_json)
+    if id == 0 { fail status_error(BW_ERR_UNAVAILABLE) }
+    PeerConnection { id }
+}
+
+/// from_handle wraps an existing nonzero host peer connection handle.
+pub fn PeerConnection.from_handle(id: u32) -> PeerConnection { PeerConnection { id } }
+
+/// handle returns the numeric host handle for matching events returned by poll_event.
+pub fn PeerConnection.handle(pc: PeerConnection) -> u32 { pc.id }
+
+/// close closes the underlying RTCPeerConnection.
+pub fn PeerConnection.close(pc: PeerConnection) needs { Host } { Host.pc_close(pc.id) }
+
+/// free closes the underlying RTCPeerConnection and releases its handle slot in the host table.
+pub fn PeerConnection.free(pc: PeerConnection) needs { Host } { Host.pc_free(pc.id) }
+
+/// create_offer starts createOffer and returns the request ID reported in OfferCreated or OperationFailed.
+pub fn PeerConnection.create_offer(pc: PeerConnection, options: OfferOptions) -> u64 needs { Host } fails { rtcerr.Error } {
+    // Pack boolean offer flags for the C bridge and start createOffer.
+    let restart: u32 = if options.ice_restart { 1 } else { 0 }
+    let recv_audio: u32 = if options.offer_to_receive_audio { 1 } else { 0 }
+    let recv_video: u32 = if options.offer_to_receive_video { 1 } else { 0 }
+    let req = Host.pc_create_offer(pc.id, restart, recv_audio, recv_video)
+    if req == 0 { fail .Operation(last_error()) }
+    req
+}
+
+/// create_answer starts createAnswer and returns the request ID reported in AnswerCreated or OperationFailed.
+pub fn PeerConnection.create_answer(pc: PeerConnection) -> u64 needs { Host } fails { rtcerr.Error } {
+    let req = Host.pc_create_answer(pc.id)
+    if req == 0 { fail .Operation(last_error()) }
+    req
+}
+
+/// set_local_description starts setLocalDescription and returns the request ID reported in LocalDescriptionSet or OperationFailed.
+pub fn PeerConnection.set_local_description(pc: PeerConnection, desc: SessionDescription) -> u64 needs { Host } fails { rtcerr.Error } {
+    let req = Host.pc_set_local_desc(pc.id, sdp_type_code(desc.kind), std.bytes.of_str(desc.sdp))
+    if req == 0 { fail .Operation(last_error()) }
+    req
+}
+
+/// set_remote_description starts setRemoteDescription and returns the request ID reported in RemoteDescriptionSet or OperationFailed.
+pub fn PeerConnection.set_remote_description(pc: PeerConnection, desc: SessionDescription) -> u64 needs { Host } fails { rtcerr.Error } {
+    let req = Host.pc_set_remote_desc(pc.id, sdp_type_code(desc.kind), std.bytes.of_str(desc.sdp))
+    if req == 0 { fail .Operation(last_error()) }
+    req
+}
+
+/// add_ice_candidate starts addIceCandidate and returns the request ID reported in IceCandidateAdded or OperationFailed.
+pub fn PeerConnection.add_ice_candidate(pc: PeerConnection, candidate: IceCandidate) -> u64 needs { Host } fails { rtcerr.Error } {
+    // Flatten optional candidate fields into plain ABI arguments.
+    let mid = candidate.sdp_mid.clone() ?? ""
+    let (has_mline, mline) = match candidate.sdp_mline_index {
+        .Some(idx) => (1u32, idx.to_u32()),
+        .None => (0u32, 0u32),
+    }
+    let ufrag = candidate.username_fragment.clone() ?? ""
+
+    // Start the browser Promise and report immediate errors.
+    let req = Host.pc_add_ice_candidate(
+        pc.id,
+        std.bytes.of_str(candidate.candidate),
+        std.bytes.of_str(mid),
+        has_mline,
+        mline,
+        std.bytes.of_str(ufrag),
+    )
+    if req == 0 { fail .Operation(last_error()) }
+    req
+}
+
+/// create_data_channel opens an RTCDataChannel using datachannel.Options and returns its channel ID.
+pub fn PeerConnection.create_data_channel(
+    pc: PeerConnection, options: datachannel.Options, negotiated: Option<u16>,
+) -> u64 needs { Host } fails { rtcerr.Error } {
+    // Map reliability and optional pre-negotiated stream ID to bridge codes.
+    let ordered: u32 = if options.ordered { 1 } else { 0 }
+    let (rel_kind, rel_val) = match options.reliability {
+        .Reliable => (REL_RELIABLE, 0u32),
+        .Retransmits { count } => (REL_RETRANSMITS, count),
+        .Lifetime { millis } => (REL_LIFETIME, millis),
+    }
+    let (has_id, id) = match negotiated {
+        .Some(n) => (1u32, n.to_u32()),
+        .None => (0u32, 0u32),
+    }
+
+    // Create the channel on the host connection and return its monotonic ID.
+    let channel = Host.pc_create_dc(
+        pc.id,
+        std.bytes.of_str(options.label),
+        std.bytes.of_str(options.protocol),
+        ordered,
+        rel_kind,
+        rel_val,
+        has_id,
+        id,
+    )
+    if channel == 0 { fail .Operation(last_error()) }
+    channel
+}
+
+/// send_text sends a UTF-8 text message on the given data channel.
+pub fn PeerConnection.send_text(pc: PeerConnection, channel: u64, text: str) needs { Host } fails { rtcerr.Error } {
+    let rc = Host.dc_send(pc.id, channel, 1, std.bytes.of_str(text))
+    if rc != BW_OK { fail status_error(rc) }
+}
+
+/// send sends a binary message on the given data channel.
+pub fn PeerConnection.send(pc: PeerConnection, channel: u64, data: [u8]) needs { Host } fails { rtcerr.Error } {
+    let rc = Host.dc_send(pc.id, channel, 0, data)
+    if rc != BW_OK { fail status_error(rc) }
+}
+
+/// buffered_amount returns the number of outbound bytes currently queued on the data channel.
+pub fn PeerConnection.buffered_amount(pc: PeerConnection, channel: u64) -> u64 needs { Host } {
+    Host.dc_buffered_amount(pc.id, channel)
+}
+
+/// set_buffered_amount_low_threshold sets the queue size at which BufferedAmountLow fires.
+pub fn PeerConnection.set_buffered_amount_low_threshold(pc: PeerConnection, channel: u64, threshold: u64) needs { Host } fails { rtcerr.Error } {
+    let rc = Host.dc_set_low_threshold(pc.id, channel, threshold)
+    if rc != BW_OK { fail status_error(rc) }
+}
+
+/// close_data_channel closes the given data channel.
+pub fn PeerConnection.close_data_channel(pc: PeerConnection, channel: u64) needs { Host } fails { rtcerr.Error } {
+    let rc = Host.dc_close(pc.id, channel)
+    if rc != BW_OK { fail status_error(rc) }
+}
+
+/// signaling_state returns the current signaling state of the browser connection.
+pub fn PeerConnection.signaling_state(pc: PeerConnection) -> SignalingState needs { Host } {
+    signaling_state_from_code(Host.pc_signaling_state(pc.id))
+}
+
+/// connection_state returns the current overall connection state of the browser connection.
+pub fn PeerConnection.connection_state(pc: PeerConnection) -> ConnectionState needs { Host } {
+    connection_state_from_code(Host.pc_connection_state(pc.id))
+}
+
+/// ice_connection_state returns the current ICE connection state of the browser connection.
+pub fn PeerConnection.ice_connection_state(pc: PeerConnection) -> IceConnectionState needs { Host } {
+    ice_connection_state_from_code(Host.pc_ice_connection_state(pc.id))
+}
+
+/// ice_gathering_state returns the current ICE gathering state of the browser connection.
+pub fn PeerConnection.ice_gathering_state(pc: PeerConnection) -> IceGatheringState needs { Host } {
+    ice_gathering_state_from_code(Host.pc_ice_gathering_state(pc.id))
+}
+
+/// local_description returns the browser's current localDescription, including gathered candidates.
+pub fn PeerConnection.local_description(pc: PeerConnection) -> Option<SessionDescription> needs { Host } {
+    read_description(pc.id, 1)
+}
+
+/// remote_description returns the browser's current remoteDescription.
+pub fn PeerConnection.remote_description(pc: PeerConnection) -> Option<SessionDescription> needs { Host } {
+    read_description(pc.id, 0)
+}
+
+/// data_channel_state returns the current state of the data channel, or None if unknown.
+pub fn PeerConnection.data_channel_state(pc: PeerConnection, channel: u64) -> Option<DataChannelState> needs { Host } {
+    data_channel_state_from_code(Host.dc_state(pc.id, channel))
+}
+
+/// data_channel_label returns the label of the data channel, or None if unknown.
+pub fn PeerConnection.data_channel_label(pc: PeerConnection, channel: u64) -> Option<str> needs { Host } {
+    // Host encodes absence as 0 and presence as label_len + 1.
+    let encoded_len = Host.dc_label_len(pc.id, channel).to_u64()
+    if encoded_len == 0 { return .None }
+    let byte_len = encoded_len - 1
+    if byte_len == 0 { return .Some("") }
+    let buf: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let rc = Host.dc_label_copy(pc.id, channel, mut buf[..])
+    if rc != BW_OK { return .None }
+    .Some(str.from_utf8_lossy(buf))
+}
+
+/// poll_event pops and decodes the next queued event from the host, or returns None when empty.
+pub fn poll_event() -> Option<(u32, Event)> needs { Host } fails { rtcerr.Error } {
+    // Peek frame length, copy bytes out of JS memory, and decode the binary frame.
+    let len = Host.event_next_len().to_u64()
+    if len == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let rc = Host.event_next_copy(mut buf[..])
+    if rc != BW_OK { fail status_error(rc) }
+    .Some(decode_event_frame(buf)?)
+}
+
+/// read_description fetches either local (1) or remote (0) description bytes from the host.
+priv fn read_description(pc_id: u32, is_local: u32) -> Option<SessionDescription> needs { Host } {
+    // Host encodes absence as 0 and presence as payload_len + 1.
+    let encoded_len = Host.pc_desc_len(pc_id, is_local).to_u64()
+    if encoded_len < 2 { return .None }
+    let buf: Vec<u8> = Vec.filled(encoded_len - 1, 0u8)
+    let rc = Host.pc_desc_copy(pc_id, is_local, mut buf[..])
+    if rc != BW_OK { return .None }
+
+    // First byte is the SdpType code; remaining bytes are UTF-8 SDP text.
+    let kind = sdp_type_from_code(buf[0].to_u32()) ?? return .None
+    let sdp = str.from_utf8_lossy(buf[1..].to_vec())
+    .Some(SessionDescription { kind, sdp })
+}

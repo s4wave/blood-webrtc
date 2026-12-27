@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>blood-webrtc browser WASM demo</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #171e26;
+      --border: #2a3441;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #2ea043;
+      --warn: #d29922;
+      --err: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 20px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+      align-items: center;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #243040;
+      border: 1px solid var(--border);
+    }
+    input, textarea {
+      width: 100%;
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 13px;
+      font-family: var(--mono);
+    }
+    input.grow { flex: 1; width: auto; }
+    textarea { min-height: 76px; resize: vertical; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+      font-size: 12px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      font-family: var(--mono);
+    }
+    .badge[data-state="open"],
+    .badge[data-state="connected"],
+    .badge[data-state="completed"],
+    .badge[data-state="complete"] { border-color: var(--ok); color: #7ee787; }
+    .badge[data-state="failed"],
+    .badge[data-state="closed"] { border-color: var(--err); color: #ffa198; }
+    .log {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      min-height: 110px;
+      max-height: 220px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .line { margin-bottom: 3px; white-space: pre-wrap; word-break: break-word; }
+    .line.sent { color: #79c0ff; }
+    .line.recv { color: #7ee787; }
+    .line.warn { color: #e3b341; }
+    .line.err { color: #ffa198; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>blood-webrtc browser WASM demo</h1>
+      <div class="sub">Blood WASM driving native RTCPeerConnection and RTCDataChannel (no JSPI required)</div>
+    </div>
+    <span class="badge" id="wasm-status" data-state="new">loading...</span>
+  </header>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>In-browser loopback</h2>
+      <div class="row">
+        <button id="btn-loop-start">Start loopback</button>
+        <button id="btn-loop-close" class="secondary">Close</button>
+      </div>
+      <div class="badges">
+        <span class="badge">offerer pc: <span id="state-offerer-connection">new</span></span>
+        <span class="badge">offerer dc: <span id="state-offerer-datachannel">new</span></span>
+        <span class="badge">answerer pc: <span id="state-answerer-connection">new</span></span>
+        <span class="badge">answerer dc: <span id="state-answerer-datachannel">new</span></span>
+      </div>
+      <div class="row">
+        <input id="loop-input" class="grow" value="hello from blood wasm" />
+        <button id="btn-loop-send">Send</button>
+      </div>
+      <div id="loopback-messages" class="log"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Manual signaling (cmd/webrtc data-channel compatible)</h2>
+      <label for="manual-stun">STUN/TURN URLs (optional, comma-separated)</label>
+      <input id="manual-stun" placeholder="stun:stun.l.google.com:19302" />
+      <div class="row" style="margin-top: 10px;">
+        <button id="btn-manual-offer">Create offer</button>
+        <button id="btn-manual-accept-offer" class="secondary">Accept offer</button>
+        <button id="btn-manual-accept-answer" class="secondary">Accept answer</button>
+        <button id="btn-manual-close" class="secondary">Close</button>
+      </div>
+      <div class="badges">
+        <span class="badge">sig: <span id="state-manual-signaling">new</span></span>
+        <span class="badge">gather: <span id="state-manual-gathering">new</span></span>
+        <span class="badge">ice: <span id="state-manual-ice">new</span></span>
+        <span class="badge">pc: <span id="state-manual-connection">new</span></span>
+        <span class="badge">dc: <span id="state-manual-datachannel">new</span></span>
+      </div>
+      <label for="manual-local-signal">Local base64 JSON {type, sdp}</label>
+      <textarea id="manual-local-signal" readonly placeholder="Gathered offer or answer appears here"></textarea>
+      <div class="row" style="margin-top: 6px;">
+        <button id="btn-copy-local" class="secondary">Copy local signal</button>
+      </div>
+      <label for="manual-remote-signal">Remote base64 JSON {type, sdp}</label>
+      <textarea id="manual-remote-signal" placeholder="Paste base64 JSON offer or answer from another tab or ./webrtc data-channel"></textarea>
+      <div class="row" style="margin-top: 10px;">
+        <input id="manual-input" class="grow" value="hello over manual signaling" />
+        <button id="btn-manual-send">Send</button>
+      </div>
+      <div id="manual-messages" class="log"></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Events</h2>
+    <div id="event-log" class="log"></div>
+  </section>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

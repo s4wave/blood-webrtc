@@ -1,0 +1,12 @@
+/// Unit tests for browser demo helper logic.
+namespace blood_webrtc_browser_demo
+
+test "manual_config parses comma-separated STUN URLs" {
+    let empty = manual_config("")
+    assert empty.ice_servers.is_empty()
+
+    let cfg = manual_config(" stun:stun.l.google.com:19302 , , stun:stun.example.org ")
+    assert cfg.ice_servers.len() == 2
+    assert cfg.ice_servers[0].urls == ["stun:stun.l.google.com:19302"]
+    assert cfg.ice_servers[1].urls == ["stun:stun.example.org"]
+}

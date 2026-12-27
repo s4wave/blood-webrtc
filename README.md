@@ -164,6 +164,29 @@ The `interop/peer` suite tests full peer connections against Pion WebRTC in the
 same way, covering data channels, media, ICE restarts, rollback, and a TURN
 server.
 
+## Browser WebAssembly
+
+The `wasm/` package (`blood_webrtc_wasm`) wraps the browser's native
+`RTCPeerConnection` and `RTCDataChannel` APIs for `wasm32-unknown-unknown` with
+a Blood API mirroring `blood_webrtc`. It uses an event-driven FIFO queue in
+`wasm/webrtc.mjs` instead of JSPI, so compiled modules work in Chrome, Firefox,
+and Safari without special flags and require no `blood_crypto` imports.
+
+Build the browser demo in `examples/browser/` from the repository root:
+
+```bash
+blood build blood_webrtc_browser_demo.demo_drain_events \
+  --target wasm32-unknown-unknown \
+  --emit cdylib \
+  -o examples/browser/demo.wasm
+python3 -m http.server 8080
+```
+
+Open `http://localhost:8080/examples/browser/` to run the in-browser loopback
+demo or exchange base64 JSON `{type, sdp}` signals with another tab or
+`./webrtc data-channel`. See [examples/browser/README.md](examples/browser/README.md)
+for details.
+
 ## Command-line tool
 
 Build the `webrtc` binary from `cmd/webrtc`:

@@ -1,0 +1,44 @@
+/// blood_webrtc_browser_demo runs loopback and manual base64-SDP WebRTC data channels in a browser.
+Package {
+    name: "blood_webrtc_browser_demo"
+    deps: [
+        Dep { name: "blood_webrtc_wasm", allow_ffi: true }
+        Dep { name: "datachannel" }
+        Dep { name: "rtcerr" }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "demo_ui_log",
+            "demo_ui_state",
+            "demo_ui_signal",
+            "demo_ui_message",
+            "demo_slot_get",
+            "demo_slot_set",
+            "demo_in_len",
+            "demo_in_copy",
+            "demo_in_write",
+            "demo_input_alloc",
+            "demo_drain_events",
+            "demo_loopback_start",
+            "demo_loopback_send",
+            "demo_loopback_close",
+            "demo_manual_create_offer",
+            "demo_manual_accept_offer",
+            "demo_manual_accept_answer",
+            "demo_manual_send",
+            "demo_manual_close",
+        ]
+        common: Link {
+            c_sources: [
+                "native/ui.c",
+            ]
+            c_flags: [
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+            ]
+        }
+    }
+}

@@ -1,0 +1,172 @@
+/// Resolver asks the local network for names and answers questions about its own.
+namespace mdns
+
+/// PORT is the port of multicast DNS.
+pub const PORT: u16 = 5353
+
+/// GROUP is the IPv4 multicast address.
+pub const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0xe000_00fb }
+
+/// SECOND is one second in nanoseconds, the unit of every time in this package.
+pub const SECOND: u64 = 1_000_000_000
+
+/// QUERY_TIMEOUT is how long a query waits for an answer.
+pub const QUERY_TIMEOUT: u64 = 10 * SECOND
+
+/// MAX_QUERIES bounds the names that a remote peer can make us ask for at once.
+pub const MAX_QUERIES: u64 = 64
+
+/// Event is an input of the resolver.
+pub enum Event {
+    /// Query asks for the address of a name.
+    Query { name: str }
+    /// Register makes the resolver answer questions about a name.
+    Register { name: str, ips: Vec<std.sys.IpAddr> }
+    /// Unregister stops the answers.
+    Unregister { name: str }
+    /// Packet is a datagram that arrived.
+    Packet { from: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Timer reports that the deadline passed.
+    Timer
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Multicast sends a packet to GROUP on PORT.
+    Multicast { packet: Vec<u8> }
+    /// Unicast sends a packet to one host.
+    Unicast { to: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Resolved ends a query with the first address that the network gave.
+    Resolved { name: str, ip: std.sys.IpAddr }
+    /// Unresolved ends a query that found nothing.
+    Unresolved { name: str }
+}
+
+/// Query is a name without an address.
+priv struct Query {
+    /// name is the normalized name.
+    priv name: str
+    /// interval is the time between the last question and the next.
+    priv interval: u64
+    /// ask_at is the time of the next question.
+    priv ask_at: u64
+    /// expires_at is the time to give up.
+    priv expires_at: u64
+}
+
+/// Registration is a name that the resolver answers for.
+priv struct Registration {
+    /// name is the normalized name.
+    priv name: str
+    /// ips lists its addresses.
+    priv ips: Vec<std.sys.IpAddr>
+}
+
+/// Resolver is the state machine of one socket.
+pub struct Resolver {
+    /// queries lists the names to resolve.
+    priv queries: Vec<Query>
+    /// registrations lists our own names.
+    priv registrations: Vec<Registration>
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new returns a resolver without names.
+pub fn Resolver.new() -> Resolver {
+    Resolver { queries: [], registrations: [], effects: [] }
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Resolver.take_effects(mut r: Resolver) -> Vec<Effect> {
+    std.mem.take(mut r.effects)
+}
+
+/// next_deadline returns the time of the next Timer event, or none without a query.
+pub fn Resolver.next_deadline(r: Resolver) -> Option<u64> {
+    let deadline = std.u64.MAX
+    for query in r.queries { deadline = std.num.min(deadline, std.num.min(query.ask_at, query.expires_at)) }
+    if deadline == std.u64.MAX { .None } else { .Some(deadline) }
+}
+
+/// apply changes the state for one event at a monotonic time in nanoseconds and queues the effects.
+pub fn Resolver.apply(mut r: Resolver, move event: Event, now: u64) {
+    match move event {
+        .Query(name) => r.start(name, now),
+        .Register { name, ips } => {
+            // A second registration replaces the first.
+            let normal = normalize(name)
+            r.registrations.retain { entry => entry.name != normal }
+            if is_local(name) { r.registrations.push(Registration { name: move normal, ips: move ips }) }
+        }
+        .Unregister(name) => {
+            let normal = normalize(name)
+            r.registrations.retain { entry => entry.name != normal }
+        }
+        .Packet { from, packet } => {
+            let .Ok(message) = try decode_message(packet) else { return }
+            if message.is_response { r.learn(message) } else { r.answer(message, from) }
+        }
+        .Timer => r.tick(now),
+    }
+}
+
+/// start asks for a name at once, unless a query for it is under way.
+priv fn Resolver.start(mut r: Resolver, name: str, now: u64) {
+    // Refuse names that belong to ordinary DNS.
+    let normal = normalize(name)
+    if !is_local(name) || r.queries.len() >= MAX_QUERIES {
+        r.effects.push(.Unresolved { name: move normal })
+        return
+    }
+    if (r.queries.any { query => query.name == normal }) { return }
+
+    // The first question asks for a direct answer to spare the other hosts.
+    r.effects.push(.Multicast { packet: encode_query(normal, true) })
+    r.queries.push(Query { name: move normal, interval: SECOND, ask_at: now + SECOND, expires_at: now + QUERY_TIMEOUT })
+}
+
+/// tick repeats questions with a doubled interval and gives up on old ones.
+priv fn Resolver.tick(mut r: Resolver, now: u64) {
+    // Report the names that nobody knows.
+    let waiting: Vec<Query> = []
+    for query in move std.mem.take(mut r.queries) {
+        if now >= query.expires_at {
+            r.effects.push(.Unresolved { name: query.name.clone() })
+        } else {
+            waiting.push(query)
+        }
+    }
+
+    // Ask again for the others.
+    for query in mut waiting {
+        if now < query.ask_at { continue }
+        query.interval *= 2
+        query.ask_at = now + query.interval
+        r.effects.push(.Multicast { packet: encode_query(query.name, false) })
+    }
+    r.queries = move waiting
+}
+
+/// learn ends the queries that a response answers.
+priv fn Resolver.learn(mut r: Resolver, message: Message) {
+    for record in message.answers {
+        if !(r.queries.any { query => query.name == record.name }) { continue }
+        r.queries.retain { query => query.name != record.name }
+        r.effects.push(.Resolved { name: record.name.clone(), ip: record.ip })
+    }
+}
+
+/// answer replies to the questions about our names.
+priv fn Resolver.answer(mut r: Resolver, message: Message, from: std.sys.SocketAddr) {
+    // A plain DNS client sends from another port and hears only direct answers.
+    let legacy = from.port() != PORT
+    for question in message.questions {
+        let .Some(at) = r.registrations.find_index { entry => entry.name == question.name } else { continue }
+        let ips = r.registrations[at].ips.filter { ip => (ip is .V4(_)) == (question.kind == TYPE_A) }
+        if ips.is_empty() { continue }
+        let packet = encode_answer(message.id, question, ips, legacy)
+        r.effects.push(if legacy || question.unicast { .Unicast { to: from, packet: move packet } } else { .Multicast { packet: move packet } })
+    }
+}

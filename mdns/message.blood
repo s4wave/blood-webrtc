@@ -1,0 +1,158 @@
+/// Message reads and writes the DNS packets of address queries and their answers.
+namespace mdns
+
+/// TYPE_A marks an IPv4 address.
+priv const TYPE_A: u16 = 1
+
+/// TYPE_AAAA marks an IPv6 address.
+priv const TYPE_AAAA: u16 = 28
+
+/// CLASS_IN is the internet class.
+priv const CLASS_IN: u16 = 1
+
+/// TOP_BIT asks for a unicast answer in a question, and replaces older records in an answer.
+priv const TOP_BIT: u16 = 0x8000
+
+/// HEADER_SIZE is the size of the DNS header.
+priv const HEADER_SIZE: u64 = 12
+
+/// MAX_ENTRIES bounds the questions and records that are read from one packet.
+priv const MAX_ENTRIES: u64 = 64
+
+/// Malformed reports a packet that is not a DNS message.
+@derive(Copy, Eq, Show)
+pub struct Malformed {}
+
+/// Question asks for one kind of address of a name.
+@derive(Eq, Show)
+priv struct Question {
+    /// name is the normalized name.
+    priv name: str
+    /// kind is the record type.
+    priv kind: u16
+    /// unicast asks for an answer to the sender alone.
+    priv unicast: bool
+}
+
+/// Record states one address of a name.
+@derive(Eq, Show)
+priv struct Record {
+    /// name is the normalized name.
+    priv name: str
+    /// ip is the address.
+    priv ip: std.sys.IpAddr
+}
+
+/// Message holds the parts of a packet that matter for addresses.
+priv struct Message {
+    /// id is the identifier, which only answers to unicast queries repeat.
+    priv id: u16
+    /// is_response tells answers from queries.
+    priv is_response: bool
+    /// questions lists the address questions.
+    priv questions: Vec<Question>
+    /// answers lists the address records of the answer section.
+    priv answers: Vec<Record>
+}
+
+/// decode_message reads a packet and skips records of other types.
+priv fn decode_message(packet: [u8]) -> Message fails { Malformed } {
+    // The header counts the entries.
+    if packet.len() < HEADER_SIZE { fail Malformed {} }
+    let flags = std.bytes.load_u16_be(packet, 2)
+    let question_count = std.bytes.load_u16_be(packet, 4).to_u64()
+    let answer_count = std.bytes.load_u16_be(packet, 6).to_u64()
+    if flags & 0x780f != 0 || question_count + answer_count > MAX_ENTRIES { fail Malformed {} }
+    let message = Message { id: std.bytes.load_u16_be(packet, 0), is_response: flags & 0x8000 != 0, questions: [], answers: [] }
+
+    // Read the questions.
+    let at = HEADER_SIZE
+    for _ in 0..question_count {
+        let name = read_name(packet, at)?
+        if name.next + 4 > packet.len() { fail Malformed {} }
+        let kind = std.bytes.load_u16_be(packet, name.next)
+        let class = std.bytes.load_u16_be(packet, name.next + 2)
+        at = name.next + 4
+        if class & ~TOP_BIT != CLASS_IN || kind != TYPE_A && kind != TYPE_AAAA { continue }
+        message.questions.push(Question { name: name.text.clone(), kind, unicast: class & TOP_BIT != 0 })
+    }
+
+    // Read the answers.
+    for _ in 0..answer_count {
+        let name = read_name(packet, at)?
+        if name.next + 10 > packet.len() { fail Malformed {} }
+        let kind = std.bytes.load_u16_be(packet, name.next)
+        let class = std.bytes.load_u16_be(packet, name.next + 2)
+        let start = name.next + 10
+        at = start + std.bytes.load_u16_be(packet, name.next + 8).to_u64()
+        if at > packet.len() { fail Malformed {} }
+        if class & ~TOP_BIT != CLASS_IN { continue }
+        if read_ip(kind, packet[start..at]) is .Some(ip) { message.answers.push(Record { name: name.text.clone(), ip }) }
+    }
+
+    // The authority and additional sections do not matter for addresses.
+    message
+}
+
+/// read_ip returns the address of a record, or none for other types.
+priv fn read_ip(kind: u16, data: [u8]) -> Option<std.sys.IpAddr> {
+    // The size must match the type.
+    if kind == TYPE_A && data.len() == 4 { return .Some(.V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)))) }
+    if kind != TYPE_AAAA || data.len() != 16 { return .None }
+
+    // Copy the 16 octets.
+    let octets: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { octets[i] = data[i] }
+    .Some(.V6(std.sys.Ipv6Addr.from_octets(octets)))
+}
+
+/// encode_query returns a query for both kinds of addresses.
+priv fn encode_query(name: str, unicast: bool) -> Vec<u8> {
+    // One packet asks for both types.
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + 2 * (name.len() + 6))
+    push_header(mut out, 0, 0, 2, 0)
+    push_question(mut out, Question { name: name.clone(), kind: TYPE_A, unicast })
+    push_question(mut out, Question { name: name.clone(), kind: TYPE_AAAA, unicast })
+    out.into_vec()
+}
+
+/// encode_answer returns an answer to a question.
+///
+/// An answer to a plain DNS client repeats its identifier and question and lives for a short time, as RFC 6762 section 6.7 requires.
+priv fn encode_answer(id: u16, question: Question, ips: Vec<std.sys.IpAddr>, legacy: bool) -> Vec<u8> {
+    // The header marks an authoritative response.
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_header(mut out, if legacy { id } else { 0 }, 0x8400, if legacy { 1 } else { 0 }, ips.len().to_u16())
+    if legacy { push_question(mut out, Question { name: question.name.clone(), kind: question.kind, unicast: false }) }
+
+    // Other hosts may keep the records for two minutes.
+    for ip in ips {
+        push_name(mut out, question.name)
+        out.push_u16_be(question.kind)
+        out.push_u16_be(if legacy { CLASS_IN } else { CLASS_IN | TOP_BIT })
+        out.push_u32_be(if legacy { 10 } else { 120 })
+        match ip {
+            .V4(v4) => {
+                out.push_u16_be(4)
+                out.push_u32_be(v4.bits())
+            }
+            .V6(v6) => {
+                out.push_u16_be(16)
+                out.push_bytes(v6.octets())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// push_header writes the DNS header.
+priv fn push_header(mut out: std.bytes.Bytes, id: u16, flags: u16, questions: u16, answers: u16) {
+    for value in [id, flags, questions, answers, 0u16, 0u16] { out.push_u16_be(value) }
+}
+
+/// push_question writes a question.
+priv fn push_question(mut out: std.bytes.Bytes, question: Question) {
+    push_name(mut out, question.name)
+    out.push_u16_be(question.kind)
+    out.push_u16_be(if question.unicast { CLASS_IN | TOP_BIT } else { CLASS_IN })
+}

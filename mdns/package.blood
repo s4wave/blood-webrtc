@@ -1,0 +1,5 @@
+/// mdns resolves and answers the .local names that hide the addresses of ICE candidates.
+Package {
+    name: "mdns"
+    caps: []
+}

@@ -1,0 +1,76 @@
+/// Names are stored in lower case without the final dot.
+namespace mdns
+
+/// MAX_NAME_BYTES is the longest name in text form.
+pub const MAX_NAME_BYTES: u64 = 253
+
+/// MAX_LABEL_BYTES is the longest part between two dots.
+priv const MAX_LABEL_BYTES: u64 = 63
+
+/// is_local reports whether a name can be resolved: it ends in .local and each part has a valid length.
+pub fn is_local(name: str) -> bool {
+    let normal = normalize(name)
+    normal.len() <= MAX_NAME_BYTES && normal.ends_with(".local") && normal.split(".").all { label => !label.is_empty() && label.len() <= MAX_LABEL_BYTES }
+}
+
+/// normalize returns a name in lower case without the final dot, because names compare without regard to case.
+priv fn normalize(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".") { lower[0..lower.len() - 1].clone() } else { lower }
+}
+
+/// push_name writes a normalized name without compression.
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+}
+
+/// Name is a name and the offset behind it.
+priv struct Name {
+    /// text is the normalized name.
+    priv text: str
+    /// next is the offset of the first byte behind the name.
+    priv next: u64
+}
+
+/// read_name reads a name that may continue at an earlier offset, as RFC 1035 section 4.1.4 describes.
+priv fn read_name(packet: [u8], start: u64) -> Name fails { Malformed } {
+    // Every jump must go further back, so a hostile packet cannot loop.
+    let text = std.bytes.Bytes.with_capacity(64)
+    let at = start
+    let lowest = start
+    let next: Option<u64> = .None
+    loop {
+        // A zero length ends the name.
+        let length = byte_at(packet, at)?.to_u64()
+        if length == 0 {
+            return Name { text: normalize(text.into_str_lossy()), next: next ?? at + 1 }
+        }
+
+        // Two set bits mark a jump.
+        if length >= 0xc0 {
+            let target = (length & 0x3f) * 256 + byte_at(packet, at + 1)?.to_u64()
+            if target >= lowest { fail Malformed {} }
+            if next is .None { next = .Some(at + 2) }
+            lowest = target
+            at = target
+            continue
+        }
+
+        // Append one label.
+        let end = at + 1 + length
+        if length > MAX_LABEL_BYTES || end > packet.len() || text.len() + length > MAX_NAME_BYTES { fail Malformed {} }
+        if !text.is_empty() { text.push_byte(46) }
+        text.push_bytes(packet[at + 1..end])
+        at = end
+    }
+}
+
+/// byte_at returns one byte of a packet from the network.
+priv fn byte_at(packet: [u8], at: u64) -> u8 fails { Malformed } {
+    if at >= packet.len() { fail Malformed {} }
+    packet[at]
+}

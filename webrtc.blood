@@ -1,3 +1,5 @@
+namespace blood_webrtc
+
 /// VERSION is the semantic version of blood-webrtc.
 pub const VERSION: str = "0.1.0"
 

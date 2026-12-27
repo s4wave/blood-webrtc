@@ -30,9 +30,9 @@ test "only an open offer can be answered or taken back" {
     let arrows: Vec<(SignalingState, Side, SdpType, SignalingState)> = [
         (.Stable, .Local, .Offer, .HaveLocalOffer), (.Stable, .Remote, .Offer, .HaveRemoteOffer),
         (.HaveLocalOffer, .Remote, .Answer, .Stable), (.HaveLocalOffer, .Remote, .Pranswer, .HaveRemotePranswer),
-        (.HaveLocalOffer, .Local, .Rollback, .Stable), (.HaveLocalOffer, .Remote, .Rollback, .Stable),
+        (.HaveLocalOffer, .Local, .Rollback, .Stable),
         (.HaveRemoteOffer, .Local, .Answer, .Stable), (.HaveRemoteOffer, .Local, .Pranswer, .HaveLocalPranswer),
-        (.HaveRemoteOffer, .Local, .Rollback, .Stable), (.HaveRemoteOffer, .Remote, .Rollback, .Stable),
+        (.HaveRemoteOffer, .Remote, .Rollback, .Stable),
         (.HaveLocalPranswer, .Local, .Answer, .Stable), (.HaveRemotePranswer, .Remote, .Answer, .Stable),
     ]
     let allowed: u64 = 0
@@ -51,6 +51,18 @@ test "only an open offer can be answered or taken back" {
         }
     }
     assert allowed == arrows.len() && SdpType.parse("other") == .None
+}
+
+test "nobody takes back the offer of the other side" {
+    for (side, other) in [(Side.Local, Side.Remote), (Side.Remote, Side.Local)] {
+        let s = Signaling {}
+        s.apply(side, parse_as(.Offer, sample_offer())?)?
+        let before = s.clone()
+        let undo = Description { kind: .Rollback, session: sdp.Session.new_jsep(0, 0) }
+        assert error_name(try s.apply(other, undo.clone())) == "InvalidModificationError" && s == before
+        s.apply(side, undo)?
+        assert s.state() == .Stable
+    }
 }
 
 test "an answer makes both halves current and a rollback forgets both" {

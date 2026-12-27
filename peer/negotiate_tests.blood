@@ -98,13 +98,17 @@ test "a rollback takes an offer back on either side" {
             assert (try a.c.set_remote_description(right, now)).is_err() && a.c.signaling().state() == .HaveLocalOffer
             assert a.c.transceivers()[0].mid() == .Some("1")
 
+            // The other peer cannot take the offer back.
+            assert (try a.c.set_remote_description(undo, now)).is_err() && a.c.signaling().state() == .HaveLocalOffer
+
             // The first side gives way, and its own wish stays.
             a.c.set_local_description(undo, now)?
             assert a.c.signaling().state() == .Stable && a.c.transceivers()[0].mid() == .None && is_waiting(a)
             a.c.set_remote_description(right, now)?
             assert a.c.transceivers().len() == 2
+            assert (try a.c.set_local_description(undo, now)).is_err() && a.c.signaling().state() == .HaveRemoteOffer
 
-            // It may even take the remote offer back and accept it later.
+            // The remote peer may take its offer back and make it again.
             a.c.set_remote_description(undo, now)?
             assert a.c.signaling().state() == .Stable && a.c.transceivers().len() == 1 && !a.c.transceivers()[0].is_stopped()
             a.c.set_remote_description(right, now)?

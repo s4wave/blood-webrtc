@@ -56,7 +56,8 @@ pub fn SignalingState.as_str(state: SignalingState) -> str {
 
 /// next returns the state after a description, or fails when the state does not allow it.
 ///
-/// A rollback is possible while an offer is open. A provisional answer has started the transport, so it cannot be undone.
+/// Only the side that made the open offer can take it back. This is stricter than RFC 8829 section 5.7, which accepts a rollback
+/// from either side. A provisional answer has started the transport, so it cannot be undone.
 pub fn SignalingState.next(state: SignalingState, side: Side, kind: SdpType) -> SignalingState fails { rtcerr.Error } {
     match (state, side, kind) {
         (.Closed, _, _) => { fail .InvalidState("connection closed") },
@@ -66,7 +67,7 @@ pub fn SignalingState.next(state: SignalingState, side: Side, kind: SdpType) -> 
         (.HaveLocalOffer, .Remote, .Pranswer) => .HaveRemotePranswer,
         (.HaveRemoteOffer, .Local, .Answer) | (.HaveLocalPranswer, .Local, .Answer) => .Stable,
         (.HaveRemoteOffer, .Local, .Pranswer) => .HaveLocalPranswer,
-        (.HaveLocalOffer, _, .Rollback) | (.HaveRemoteOffer, _, .Rollback) => .Stable,
+        (.HaveLocalOffer, .Local, .Rollback) | (.HaveRemoteOffer, .Remote, .Rollback) => .Stable,
         _ => { fail .InvalidModification("cannot apply a ${side} ${kind.as_str()} in state ${state.as_str()}") },
     }
 }

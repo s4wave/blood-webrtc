@@ -1,0 +1,6 @@
+/// blood_webrtc provides a Blood implementation of the WebRTC stack,
+/// ported from Pion WebRTC (github.com/pion/webrtc/v4).
+Package {
+    name: "blood_webrtc"
+    caps: []
+}

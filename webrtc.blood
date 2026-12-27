@@ -1,0 +1,5 @@
+/// VERSION is the semantic version of blood-webrtc.
+pub const VERSION: str = "0.1.0"
+
+/// UPSTREAM_VERSION is the Pion WebRTC v4 release this port tracks.
+pub const UPSTREAM_VERSION: str = "v4.2.31"

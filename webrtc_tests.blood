@@ -1,0 +1,4 @@
+test "version constants are non-empty" {
+    assert(VERSION.len() > 0)
+    assert(UPSTREAM_VERSION == "v4.2.31")
+}

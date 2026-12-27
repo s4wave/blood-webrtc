@@ -114,11 +114,13 @@ priv fn pass_effect(mut c: Core, move effect: peer.Effect) fails { ice_net.Error
     }
 }
 
-/// publish passes the events to the application in their order. Only media may get lost.
+/// publish passes the events to the application in their order. Only media may get lost, and messages once the application closes.
 priv fn publish(mut c: Core) {
     for event in move c.connection.take_events() {
+        // A closing connection reads on, so the remote peer no longer has to wait.
         let is_media = event is .Media { .. } || event is .Control(_)
-        let is_full = is_media && c.events.with { queue => queue.len() >= MAX_UNREAD }
+        let can_drop = is_media || (c.is_closing && event is .DataChannelMessage { .. })
+        let is_full = can_drop && c.events.with { queue => queue.len() >= MAX_UNREAD }
         if !is_full { let _ = c.reports.try_send(move event) }
     }
 }

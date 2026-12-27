@@ -115,17 +115,34 @@ test "a router sends checks by name and other packets by address" {
     let r = Router.new()
     r.register("aaaa", 1)
     r.register("bbbb", 2)
-    assert r.route(a, named_check("aaaa")) == .Some(1)
-    assert r.route(a, named_check("bbbb")) == .Some(2)
-    assert r.route(a, named_check("cccc")) == .None
+    assert r.receivers(a, named_check("aaaa")) == [1]
+    assert r.receivers(a, named_check("bbbb")) == [2]
+    assert r.receivers(a, named_check("cccc")).is_empty()
 
     // Data follows the last agent that sent to the address, and a check does not change that.
-    assert r.route(a, [20, 1, 2]) == .None
+    assert r.receivers(a, [20, 1, 2]).is_empty()
     r.learn(a, 2)
-    assert r.route(a, [20, 1, 2]) == .Some(2)
-    r.unregister(2)
-    assert r.route(a, [20, 1, 2]) == .None
-    assert r.route(a, named_check("bbbb")) == .None
+    r.learn(a, 1)
+    r.learn(a, 2)
+    assert r.receivers(a, [20, 1, 2]) == [2]
+
+    // Both agents may wait for an answer from that address.
+    let answer = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Success }, [0u8; 12]).into_vec()
+    assert r.receivers(a, answer) == [1, 2]
+
+    // A restart changes the name and keeps the path.
+    r.forget("bbbb")
+    r.register("dddd", 2)
+    assert r.receivers(a, named_check("bbbb")).is_empty()
+    assert r.receivers(a, named_check("dddd")) == [2]
+    assert r.receivers(a, [20, 1, 2]) == [2]
+
+    // An agent that leaves gives the address back to the one before it.
+    r.unregister("dddd", 2)
+    assert r.receivers(a, named_check("dddd")).is_empty()
+    assert r.receivers(a, [20, 1, 2]) == [1]
+    r.unregister("aaaa", 1)
+    assert r.receivers(a, [20, 1, 2]).is_empty()
 }
 
 /// named_check returns a check for an agent.

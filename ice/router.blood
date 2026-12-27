@@ -1,42 +1,71 @@
-/// Router finds the agent of a packet when several agents share one socket.
+/// Router finds the agents of a packet when several agents share one socket.
 namespace ice
 
 /// Router maps username fragments and remote addresses to agents.
 pub struct Router {
     /// fragments maps the local username fragment to its agent.
     priv fragments: Map<str, u64>
-    /// addresses maps the remote addresses that an agent sent to.
-    priv addresses: Map<std.sys.SocketAddr, u64>
+    /// owners maps a remote address to the agents that sent to it, the latest one last.
+    priv owners: Map<std.sys.SocketAddr, Vec<u64>>
+    /// learned maps an agent to its keys in owners, so that its removal costs only its own entries.
+    priv learned: Map<u64, Vec<std.sys.SocketAddr>>
 }
 
 /// new returns a router without agents.
 pub fn Router.new() -> Router {
-    Router { fragments: Map.new(), addresses: Map.new() }
+    Router { fragments: Map.new(), owners: Map.new(), learned: Map.new() }
 }
 
-/// register sends the first checks for a username fragment to an agent.
+/// register sends the checks for a username fragment to an agent.
 pub fn Router.register(mut r: Router, ufrag: str, agent: u64) {
     r.fragments.insert(ufrag.clone(), agent)
 }
 
-/// unregister forgets an agent.
-pub fn Router.unregister(mut r: Router, agent: u64) {
-    r.fragments.retain { _, owner => owner != agent }
-    r.addresses.retain { _, owner => owner != agent }
+/// forget drops a username fragment that a restart has replaced. The addresses stay, because data still uses the old path.
+pub fn Router.forget(mut r: Router, ufrag: str) {
+    let _ = r.fragments.remove(ufrag)
 }
 
-/// learn sends later packets from a remote address to the agent that has just sent to it.
+/// unregister forgets an agent, whose current username fragment is given.
+pub fn Router.unregister(mut r: Router, ufrag: str, agent: u64) {
+    r.forget(ufrag)
+    let .Some(addresses) = r.learned.remove(agent) else { return }
+    for address in addresses {
+        // Other agents may have sent to the same address.
+        let .Some(owners) = r.owners.remove(address) else { continue }
+        owners.retain { owner => owner != agent }
+        if !owners.is_empty() { r.owners.insert(address, move owners) }
+    }
+}
+
+/// learn sends later packets from a remote address to the agent that sends to it now.
 ///
 /// Only our own packets teach the router, so a stranger cannot fill it or take over an address.
 pub fn Router.learn(mut r: Router, remote: std.sys.SocketAddr, agent: u64) {
-    if r.addresses.lookup(remote) != .Some(agent) { r.addresses.insert(remote, agent) }
+    // An address that is new to the agent has to be found again when the agent leaves.
+    let owners = r.owners.remove(remote) ?? []
+    if !owners.contains(agent) {
+        let addresses = r.learned.remove(agent) ?? []
+        addresses.push(remote)
+        r.learned.insert(agent, move addresses)
+    }
+    owners.retain { owner => owner != agent }
+    owners.push(agent)
+    r.owners.insert(remote, move owners)
 }
 
-/// route returns the agent for a packet, or none when nobody expects it.
-pub fn Router.route(r: Router, from: std.sys.SocketAddr, packet: [u8]) -> Option<u64> {
-    // A check names its receiver, even when another agent has used the address before.
-    if request_ufrag(packet) is .Some(ufrag) { return r.fragments.lookup(ufrag) }
-    r.addresses.lookup(from)
+/// receivers returns the agents for a packet, or an empty list when nobody expects it.
+///
+/// A check names its receiver. Every agent that knows the address gets a STUN answer, because each of them tells its own answers
+/// apart, as when two agents ask one server. Data carries no name and goes to the agent that learned the address last.
+pub fn Router.receivers(r: Router, from: std.sys.SocketAddr, packet: [u8]) -> Vec<u64> {
+    // The name counts even when another agent has used the address before.
+    if request_ufrag(packet) is .Some(ufrag) {
+        return if r.fragments.lookup(ufrag) is .Some(agent) { [agent] } else { [] }
+    }
+    let .Some(owners) = r.owners.get_view(from) else { return [] }
+    let first: u64 = if stun.is_message(packet) { 0 } else { owners.len() - 1 }
+    owners[first..owners.len()].to_vec()
 }
 
 /// request_ufrag returns the receiver's username fragment of a connectivity check, or none for any other packet.

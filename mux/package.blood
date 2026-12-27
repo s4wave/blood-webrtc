@@ -1,0 +1,5 @@
+/// mux tells apart the protocols that share one WebRTC socket.
+Package {
+    name: "mux"
+    caps: []
+}

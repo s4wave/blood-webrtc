@@ -1,0 +1,40 @@
+/// Protocol classifies a datagram by its first bytes, as RFC 7983 and RFC 5761 describe.
+namespace mux
+
+/// Protocol names a protocol that can share a WebRTC socket.
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    /// Stun owns first bytes 0 through 3.
+    Stun
+    /// Zrtp owns first bytes 16 through 19.
+    Zrtp
+    /// Dtls owns first bytes 20 through 63.
+    Dtls
+    /// TurnChannel owns first bytes 64 through 79.
+    TurnChannel
+    /// Rtp owns first bytes 128 through 191, except for the packet types of Rtcp.
+    Rtp
+    /// Rtcp owns first bytes 128 through 191 when the second byte is 192 through 223.
+    Rtcp
+}
+
+/// RTCP_MIN_LENGTH is the size of the RTCP common header, below which a packet counts as Rtp.
+priv const RTCP_MIN_LENGTH: u64 = 4
+
+/// classify returns the protocol of a datagram, or none when it is empty or no protocol owns its first byte.
+///
+/// It reads at most two bytes and does not check that the rest of the datagram is well formed.
+pub fn classify(packet: [u8]) -> Option<Protocol> {
+    // Every range but the last maps to one protocol.
+    if packet.len() == 0 { return .None }
+    let first = packet[0]
+    if first <= 3 { return .Some(.Stun) }
+    if first >= 16 && first <= 19 { return .Some(.Zrtp) }
+    if first >= 20 && first <= 63 { return .Some(.Dtls) }
+    if first >= 64 && first <= 79 { return .Some(.TurnChannel) }
+    if first < 128 || first > 191 { return .None }
+
+    // RFC 5761 keeps RTP payload types clear of the RTCP packet types.
+    if packet.len() >= RTCP_MIN_LENGTH && packet[1] >= 192 && packet[1] <= 223 { return .Some(.Rtcp) }
+    .Some(.Rtp)
+}

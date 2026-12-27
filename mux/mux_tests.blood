@@ -1,0 +1,74 @@
+namespace mux
+
+/// expected_owner restates the RFC 7983 ranges for a packet whose second byte is not an RTCP type.
+priv fn expected_owner(first: u64) -> Option<Protocol> {
+    match first {
+        n if n < 4 => .Some(.Stun),
+        n if n > 15 && n < 20 => .Some(.Zrtp),
+        n if n > 19 && n < 64 => .Some(.Dtls),
+        n if n > 63 && n < 80 => .Some(.TurnChannel),
+        n if n > 127 && n < 192 => .Some(.Rtp),
+        _ => .None,
+    }
+}
+
+test "every first byte maps to its RFC 7983 owner" {
+    for first in 0..256u64 {
+        assert classify([first.to_u8(), 0, 0, 0]) == expected_owner(first)
+    }
+}
+
+test "the second byte separates RTCP from RTP" {
+    for second in 0..256u64 {
+        let expected = if second >= 192 && second <= 223 { Protocol.Rtcp } else { Protocol.Rtp }
+        assert classify([128, second.to_u8(), 0, 0]) == .Some(expected)
+        assert classify([191, second.to_u8(), 0, 0]) == .Some(expected)
+    }
+}
+
+test "a packet too short for an RTCP header counts as RTP" {
+    assert classify([]).is_none()
+    assert classify([128]) == .Some(.Rtp)
+    assert classify([128, 200, 0]) == .Some(.Rtp)
+    assert classify([128, 200, 0, 0]) == .Some(.Rtcp)
+}
+
+test "an early packet waits for its endpoint" {
+    let m = Mux.new()
+    assert m.dispatch([]) == .Dropped
+    assert m.pending_len() == 0
+    assert m.dispatch([20, 1, 2, 3, 4]) == .Held
+    assert m.dispatch([0, 1, 0, 0]) == .Held
+    assert m.dispatch([20, 9]) == .Held
+    assert m.open(.Dtls) == [[20, 1, 2, 3, 4], [20, 9]]
+    assert m.pending_len() == 1
+    assert m.dispatch([22, 7]) == .Deliver { protocol: .Dtls, packet: [22, 7] }
+    assert m.open(.Stun) == [[0, 1, 0, 0]]
+    assert m.pending_len() == 0
+}
+
+test "pending packets stop at both limits" {
+    let m = Mux.new()
+    for _ in 0..100u64 {
+        let _ = m.dispatch([64, 65, 66])
+    }
+    assert m.pending_len() == MAX_PENDING_PACKETS
+    assert m.open(.TurnChannel).len() == MAX_PENDING_PACKETS
+
+    let full = Mux.new()
+    assert full.dispatch(Vec.filled(MAX_PENDING_BYTES, 20)) == .Held
+    assert full.dispatch([20]) == .Dropped
+    assert full.open(.Dtls).len() == 1
+    full.close(.Dtls)
+    assert full.dispatch([20]) == .Held
+}
+
+test "a closed endpoint stops receiving" {
+    let m = Mux.new()
+    assert m.open(.Rtp).len() == 0
+    assert m.is_open(.Rtp) && !m.is_open(.Rtcp)
+    assert m.dispatch([128, 0, 0, 0]) == .Deliver { protocol: .Rtp, packet: [128, 0, 0, 0] }
+    assert m.dispatch([128, 200, 0, 0]) == .Held
+    m.close(.Rtp)
+    assert m.dispatch([128, 0, 0, 0]) == .Held
+}

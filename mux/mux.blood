@@ -1,0 +1,91 @@
+/// Mux routes datagrams to protocol endpoints and holds early ones until their endpoint opens.
+namespace mux
+
+/// MAX_PENDING_PACKETS bounds the datagrams held for endpoints that have not opened.
+pub const MAX_PENDING_PACKETS: u64 = 15
+
+/// MAX_PENDING_BYTES bounds the total size of the held datagrams.
+pub const MAX_PENDING_BYTES: u64 = 65536
+
+/// Route is the outcome of dispatching one datagram.
+@derive(Eq, Show)
+pub enum Route {
+    /// Deliver hands the datagram to the open endpoint of its protocol.
+    Deliver { protocol: Protocol, packet: Vec<u8> }
+    /// Held keeps the datagram until its endpoint opens.
+    Held
+    /// Dropped discards a datagram that is empty, unclassified or over a pending limit.
+    Dropped
+}
+
+/// Pending is one datagram that waits for its endpoint.
+priv struct Pending {
+    /// protocol is the endpoint that the datagram waits for.
+    priv protocol: Protocol
+    /// packet is the datagram.
+    priv packet: Vec<u8>
+}
+
+/// Mux owns the set of open endpoints and the datagrams that arrived before them.
+pub struct Mux {
+    /// opened lists the protocols whose endpoints are open.
+    priv opened: Vec<Protocol>
+    /// pending holds early datagrams in arrival order.
+    priv pending: Vec<Pending>
+    /// pending_bytes is the total size of the held datagrams.
+    priv pending_bytes: u64
+}
+
+/// new returns a mux without open endpoints.
+pub fn Mux.new() -> Mux {
+    Mux { opened: [], pending: [], pending_bytes: 0 }
+}
+
+/// is_open reports whether the protocol's endpoint is open.
+pub fn Mux.is_open(m: Mux, protocol: Protocol) -> bool {
+    m.opened.contains(protocol)
+}
+
+/// pending_len returns the number of held datagrams.
+pub fn Mux.pending_len(m: Mux) -> u64 {
+    m.pending.len()
+}
+
+/// open registers a protocol's endpoint and returns the datagrams held for it in arrival order.
+pub fn Mux.open(mut m: Mux, protocol: Protocol) -> Vec<Vec<u8>> {
+    // Later datagrams of this protocol go straight to the endpoint.
+    if !m.opened.contains(protocol) { m.opened.push(protocol) }
+
+    // Take the matching datagrams and keep the others in order.
+    let ready: Vec<Vec<u8>> = []
+    let kept: Vec<Pending> = []
+    for entry in move std.mem.take(mut m.pending) {
+        if entry.protocol == protocol {
+            m.pending_bytes -= entry.packet.len()
+            ready.push(entry.packet)
+        } else {
+            kept.push(entry)
+        }
+    }
+    m.pending = move kept
+    ready
+}
+
+/// close removes a protocol's endpoint, so its later datagrams are held again.
+pub fn Mux.close(mut m: Mux, protocol: Protocol) {
+    m.opened.retain { open => open != protocol }
+}
+
+/// dispatch classifies a datagram and moves it to its endpoint or the pending queue without copying it.
+pub fn Mux.dispatch(mut m: Mux, move packet: Vec<u8>) -> Route {
+    // Route to an open endpoint.
+    let .Some(protocol) = classify(packet) else { return .Dropped }
+    if m.opened.contains(protocol) { return .Deliver { protocol, packet: move packet } }
+
+    // Hold an early datagram while both limits allow it.
+    let size = packet.len()
+    if m.pending.len() >= MAX_PENDING_PACKETS || size > MAX_PENDING_BYTES - m.pending_bytes { return .Dropped }
+    m.pending_bytes += size
+    m.pending.push(Pending { protocol, packet: move packet })
+    .Held
+}

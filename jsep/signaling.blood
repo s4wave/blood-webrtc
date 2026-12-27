@@ -1,0 +1,125 @@
+/// Signaling owns the state of the negotiation and the descriptions that both peers applied.
+namespace jsep
+
+/// SignalingState is the position between an offer and its answer.
+@derive(Copy, Eq, Show)
+pub enum SignalingState {
+    /// Stable has no open offer.
+    Stable
+    /// HaveLocalOffer waits for the answer of the remote peer.
+    HaveLocalOffer
+    /// HaveRemoteOffer waits for the answer of this peer.
+    HaveRemoteOffer
+    /// HaveLocalPranswer has answered for now.
+    HaveLocalPranswer
+    /// HaveRemotePranswer has a provisional answer of the remote peer.
+    HaveRemotePranswer
+    /// Closed takes no more descriptions.
+    Closed
+}
+
+/// Side tells whose description it is.
+@derive(Copy, Eq, Show)
+pub enum Side {
+    /// Local is this peer.
+    Local
+    /// Remote is the other peer.
+    Remote
+}
+
+/// Signaling holds up to four descriptions.
+@derive(Eq, Show)
+pub struct Signaling {
+    /// state is the position of the negotiation.
+    priv state: SignalingState = .Stable
+    /// current_local is the local half of the last finished exchange.
+    priv current_local: Option<Description> = .None
+    /// current_remote is the remote half of the last finished exchange.
+    priv current_remote: Option<Description> = .None
+    /// pending_local is the local half of the open exchange.
+    priv pending_local: Option<Description> = .None
+    /// pending_remote is the remote half of the open exchange.
+    priv pending_remote: Option<Description> = .None
+}
+
+/// as_str returns the name of the state in the WebRTC API.
+pub fn SignalingState.as_str(state: SignalingState) -> str {
+    match state {
+        .Stable => "stable",
+        .HaveLocalOffer => "have-local-offer",
+        .HaveRemoteOffer => "have-remote-offer",
+        .HaveLocalPranswer => "have-local-pranswer",
+        .HaveRemotePranswer => "have-remote-pranswer",
+        .Closed => "closed",
+    }
+}
+
+/// next returns the state after a description, or fails when the state does not allow it.
+///
+/// A rollback is possible while an offer is open. A provisional answer has started the transport, so it cannot be undone.
+pub fn SignalingState.next(state: SignalingState, side: Side, kind: SdpType) -> SignalingState fails { rtcerr.Error } {
+    match (state, side, kind) {
+        (.Closed, _, _) => { fail .InvalidState("connection closed") },
+        (.Stable, .Local, .Offer) => .HaveLocalOffer,
+        (.Stable, .Remote, .Offer) => .HaveRemoteOffer,
+        (.HaveLocalOffer, .Remote, .Answer) | (.HaveRemotePranswer, .Remote, .Answer) => .Stable,
+        (.HaveLocalOffer, .Remote, .Pranswer) => .HaveRemotePranswer,
+        (.HaveRemoteOffer, .Local, .Answer) | (.HaveLocalPranswer, .Local, .Answer) => .Stable,
+        (.HaveRemoteOffer, .Local, .Pranswer) => .HaveLocalPranswer,
+        (.HaveLocalOffer, _, .Rollback) | (.HaveRemoteOffer, _, .Rollback) => .Stable,
+        _ => { fail .InvalidModification("cannot apply a ${side} ${kind.as_str()} in state ${state.as_str()}") },
+    }
+}
+
+/// new returns a negotiation without descriptions.
+pub fn Signaling.new() -> Signaling { Signaling {} }
+
+/// state returns the position of the negotiation.
+pub fn Signaling.state(s: Signaling) -> SignalingState { s.state }
+
+/// current_local returns the local half of the last finished exchange.
+pub fn Signaling.current_local(s: Signaling) -> view Option<Description> { s.current_local }
+
+/// current_remote returns the remote half of the last finished exchange.
+pub fn Signaling.current_remote(s: Signaling) -> view Option<Description> { s.current_remote }
+
+/// pending_local returns the local half of the open exchange.
+pub fn Signaling.pending_local(s: Signaling) -> view Option<Description> { s.pending_local }
+
+/// pending_remote returns the remote half of the open exchange.
+pub fn Signaling.pending_remote(s: Signaling) -> view Option<Description> { s.pending_remote }
+
+/// local returns the newest local description.
+pub fn Signaling.local(s: Signaling) -> view Option<Description> { if s.pending_local.is_some() { s.pending_local } else { s.current_local } }
+
+/// remote returns the newest remote description.
+pub fn Signaling.remote(s: Signaling) -> view Option<Description> { if s.pending_remote.is_some() { s.pending_remote } else { s.current_remote } }
+
+/// apply stores a description and moves to the next state.
+pub fn Signaling.apply(mut s: Signaling, side: Side, move description: Description) fails { rtcerr.Error } {
+    let next = s.state.next(side, description.kind)?
+    match description.kind {
+        .Rollback => {
+            s.pending_local = .None
+            s.pending_remote = .None
+        }
+        .Offer | .Pranswer => if side == .Local { s.pending_local = .Some(move description) } else { s.pending_remote = .Some(move description) },
+        .Answer => {
+            // The answer and the offer that it accepts become current together.
+            let own: Option<Description> = .Some(move description)
+            if side == .Local {
+                s.current_remote = std.mem.take(mut s.pending_remote)
+                s.current_local = move own
+            } else {
+                s.current_local = std.mem.take(mut s.pending_local)
+                s.current_remote = move own
+            }
+            s.pending_local = .None
+            s.pending_remote = .None
+        }
+    }
+    s.state = next
+}
+
+/// close ends the negotiation and keeps the descriptions.
+pub fn Signaling.close(mut s: Signaling) { s.state = .Closed }

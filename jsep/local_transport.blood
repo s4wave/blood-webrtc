@@ -1,0 +1,84 @@
+/// LocalTransport is what this peer writes about its transport into its descriptions.
+namespace jsep
+
+/// ATTR_SCTP_PORT names the SCTP port of the data channels.
+pub const ATTR_SCTP_PORT: str = "sctp-port"
+
+/// ATTR_MAX_MESSAGE_SIZE names the largest message that a peer accepts.
+pub const ATTR_MAX_MESSAGE_SIZE: str = "max-message-size"
+
+/// LocalTransport holds the parameters of ICE, DTLS and SCTP.
+@derive(Eq)
+pub struct LocalTransport {
+    /// credentials authenticate the connectivity checks.
+    pub credentials: ice.Credentials
+    /// candidates lists the addresses that are known so far.
+    pub candidates: Vec<ice.Candidate>
+    /// is_gathered reports that no more candidates follow.
+    pub is_gathered: bool
+    /// fingerprint names the certificate.
+    pub fingerprint: dtls.Fingerprint
+    /// setup says which side starts the DTLS handshake.
+    pub setup: sdp.ConnectionRole
+    /// repeats_fingerprint writes the fingerprint into every section instead of the session.
+    pub repeats_fingerprint: bool
+    /// max_message_size is the largest message that this peer accepts.
+    pub max_message_size: u64
+}
+
+/// write_section appends the transport attributes to a section that is not rejected.
+pub fn LocalTransport.write_section(t: LocalTransport, mut media: sdp.Media) {
+    media.add_value(sdp.ATTR_SETUP, t.setup.as_str())
+    media.add_ice_credentials(t.credentials.ufrag, t.credentials.password)
+    if t.repeats_fingerprint { media.add_value(sdp.ATTR_FINGERPRINT, t.fingerprint.to_value()) }
+}
+
+/// new_data_section returns the section for data channels.
+pub fn LocalTransport.new_data_section(t: LocalTransport, mid: str) -> sdp.Media {
+    // RFC 8841 defines the media line.
+    let media = sdp.Media.new_jsep(KIND_DATA)
+    media.protocols = ["UDP", "DTLS", "SCTP"]
+    media.formats = ["webrtc-datachannel"]
+
+    // The attributes follow in the order of Pion.
+    t.write_section(mut media)
+    media.add_value(sdp.ATTR_MID, mid)
+    media.add_property("sendrecv")
+    media.add_value(ATTR_SCTP_PORT, "$SCTP_PORT")
+    media.add_value(ATTR_MAX_MESSAGE_SIZE, "${t.max_message_size}")
+    media
+}
+
+/// new_rejected_section returns a section that refuses another one and keeps its place.
+pub fn new_rejected_section(original: sdp.Media) -> sdp.Media {
+    // Firefox needs the connection line even here.
+    let media = sdp.Media.new_jsep(original.kind)
+    media.port = 0
+    media.protocols = original.protocols.clone()
+    media.formats = if original.formats.is_empty() { ["0"] } else { [original.formats[0].clone()] }
+    media.add_value(sdp.ATTR_MID, mid_of(original))
+    media.add_property("inactive")
+    media
+}
+
+/// finish_session writes the attributes that cover all sections, which must be complete.
+pub fn LocalTransport.finish_session(t: LocalTransport, allows_mixed: bool, bundled: [str], mut session: sdp.Session) {
+    // The bundle comes last, because it names the sections.
+    session.add_value(sdp.ATTR_MSID_SEMANTIC, "${sdp.SEMANTIC_MEDIA_STREAMS} *")
+    if !t.repeats_fingerprint { session.add_value(sdp.ATTR_FINGERPRINT, t.fingerprint.to_value()) }
+    session.add_ice_option("trickle")
+    if allows_mixed { session.add_property(sdp.ATTR_EXTMAP_ALLOW_MIXED) }
+    if !bundled.is_empty() { session.add_value(sdp.ATTR_GROUP, "$BUNDLE ${std.text.join(bundled.to_vec(), " ")}") }
+}
+
+/// with_candidates returns a session whose transport section lists exactly the known candidates.
+pub fn LocalTransport.with_candidates(t: LocalTransport, session: sdp.Session) -> sdp.Session {
+    // Candidates may have come after the description was made.
+    let described = session.clone()
+    let at = transport_section(described) ?? return described
+    described.media[at].attributes.retain { a => a.key != sdp.ATTR_CANDIDATE && a.key != sdp.ATTR_END_OF_CANDIDATES }
+    if is_rejected(described.media[at]) { return described }
+    for c in t.candidates { described.media[at].add_value(sdp.ATTR_CANDIDATE, c.text()) }
+    if t.is_gathered { described.media[at].add_property(sdp.ATTR_END_OF_CANDIDATES) }
+    described
+}

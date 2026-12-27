@@ -1,0 +1,69 @@
+/// SessionDescription is what the application carries from one peer to the other.
+namespace jsep
+
+/// SdpType says what a description does to the negotiation.
+@derive(Copy, Eq, Show)
+pub enum SdpType {
+    /// Offer proposes a session.
+    Offer
+    /// Pranswer accepts an offer for now and may be followed by another answer.
+    Pranswer
+    /// Answer accepts an offer for good.
+    Answer
+    /// Rollback takes back the open offer and has no text.
+    Rollback
+}
+
+/// SessionDescription is the type and the text of a description.
+@derive(Eq, Show)
+pub struct SessionDescription {
+    /// kind says what the description does.
+    pub kind: SdpType
+    /// sdp is the text.
+    pub sdp: str = ""
+}
+
+/// Description is a parsed description.
+@derive(Eq, Show)
+pub struct Description {
+    /// kind says what the description does.
+    pub kind: SdpType
+    /// session is the parsed text.
+    pub session: sdp.Session
+}
+
+/// as_str returns the name of the type in the WebRTC API.
+pub fn SdpType.as_str(kind: SdpType) -> str {
+    match kind {
+        .Offer => "offer",
+        .Pranswer => "pranswer",
+        .Answer => "answer",
+        .Rollback => "rollback",
+    }
+}
+
+/// parse returns the type that a name stands for.
+pub fn SdpType.parse(text: str) -> Option<SdpType> {
+    match text {
+        "offer" => .Some(.Offer),
+        "pranswer" => .Some(.Pranswer),
+        "answer" => .Some(.Answer),
+        "rollback" => .Some(.Rollback),
+        _ => .None,
+    }
+}
+
+/// parse reads the text of a description.
+pub fn SessionDescription.parse(d: SessionDescription) -> Description fails { rtcerr.Error } {
+    // Only the text can be wrong.
+    let parsed = try sdp.Session.unmarshal(d.sdp)
+    match move parsed {
+        .Ok(session) => Description { kind: d.kind, session: move session },
+        .Err(e) => { fail .Syntax("invalid session description: $e") },
+    }
+}
+
+/// of returns a parsed description as text for the other peer.
+pub fn SessionDescription.of(d: Description) -> SessionDescription {
+    SessionDescription { kind: d.kind, sdp: d.session.marshal() }
+}

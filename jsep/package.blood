@@ -1,0 +1,11 @@
+/// jsep negotiates session descriptions, as RFC 9429 describes.
+Package {
+    name: "jsep"
+    deps: [
+        Dep { name: "dtls", source: .Path { path: "../dtls" }, allow_ffi: true }
+        Dep { name: "ice", source: .Path { path: "../ice" }, allow_ffi: true }
+        Dep { name: "rtcerr", source: .Path { path: "../rtcerr" } }
+        Dep { name: "sdp", source: .Path { path: "../sdp" } }
+    ]
+    caps: []
+}

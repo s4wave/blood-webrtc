@@ -1,0 +1,67 @@
+/// The functions in this file answer questions about the media sections of a description.
+namespace jsep
+
+/// KIND_DATA is the media type of the section that carries data channels.
+pub const KIND_DATA: str = "application"
+
+/// ATTR_BUNDLE_ONLY marks a section with port zero that exists only inside its bundle.
+pub const ATTR_BUNDLE_ONLY: str = "bundle-only"
+
+/// BUNDLE is the semantic of a group that shares one transport.
+priv const BUNDLE: str = "BUNDLE"
+
+/// mid_of returns the name of a section, or an empty text.
+pub fn mid_of(media: sdp.Media) -> str { media.attribute(sdp.ATTR_MID) ?? "" }
+
+/// is_rejected reports whether a section carries nothing.
+pub fn is_rejected(media: sdp.Media) -> bool { media.port == 0 && media.attribute(ATTR_BUNDLE_ONLY).is_none() }
+
+/// data_section returns the place of the section for data channels that is not rejected.
+pub fn data_section(session: sdp.Session) -> Option<u64> {
+    session.media.find_index { media => media.kind == KIND_DATA && !is_rejected(media) }
+}
+
+/// section_named returns the place of a section by its name.
+pub fn section_named(session: sdp.Session, mid: str) -> Option<u64> {
+    session.media.find_index { media => mid_of(media) == mid }
+}
+
+/// bundled_mids returns the names of the sections that share one transport, the one that describes it first.
+pub fn bundled_mids(session: sdp.Session) -> Vec<str> {
+    for a in session.attributes {
+        if a.key != sdp.ATTR_GROUP { continue }
+        let words = a.value.split(" ")
+        if words[0] == BUNDLE { return [words[i].clone() for i in 1..words.len() if !words[i].is_empty()] }
+    }
+    []
+}
+
+/// transport_section returns the place of the section that describes the transport, which is the first without a bundle.
+pub fn transport_section(session: sdp.Session) -> Option<u64> {
+    let mids = bundled_mids(session)
+    if !mids.is_empty() { return section_named(session, mids[0]) }
+    if session.media.is_empty() { .None } else { .Some(0) }
+}
+
+/// check_sections fails unless every section has a name of its own and all media shares its port with RTCP.
+pub fn check_sections(session: sdp.Session) fails { rtcerr.Error } {
+    let seen: Set<str> = Set.new()
+    for media in session.media {
+        let mid = mid_of(media)
+        if mid.is_empty() { fail .InvalidAccess("a media section has no mid") }
+        if !seen.insert(mid.clone()) { fail .InvalidAccess("two media sections have the mid $mid") }
+        if media.kind == KIND_DATA || is_rejected(media) { continue }
+        if media.attribute(sdp.ATTR_RTCP_MUX).is_none() { fail .InvalidAccess("section $mid has no rtcp-mux") }
+    }
+}
+
+/// check_answer fails unless an answer has the sections of its offer in the same order.
+pub fn check_answer(offer: sdp.Session, answer: sdp.Session) fails { rtcerr.Error } {
+    // The order ties the sections to each other.
+    if offer.media.len() != answer.media.len() { fail .InvalidAccess("the answer has another number of sections than the offer") }
+    for i in 0..offer.media.len() {
+        let is_same = mid_of(offer.media[i]) == mid_of(answer.media[i]) && offer.media[i].kind == answer.media[i].kind
+        if !is_same { fail .InvalidAccess("section $i of the answer does not match the offer") }
+        if is_rejected(offer.media[i]) && !is_rejected(answer.media[i]) { fail .InvalidAccess("the answer revives section $i") }
+    }
+}

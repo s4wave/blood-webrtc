@@ -1,0 +1,39 @@
+/// TransactionIds gives every request an identifier that nobody without the seed can predict.
+namespace stun
+
+/// MIN_SEED_BYTES is the shortest seed that TransactionIds accepts.
+pub const MIN_SEED_BYTES: u64 = 16
+
+/// TransactionIds derives identifiers from one secret seed, so a state machine needs random bytes only once.
+pub struct TransactionIds {
+    /// seed is the secret key of the derivation.
+    priv seed: Vec<u8>
+    /// count is the number of values derived so far.
+    priv count: u64
+}
+
+/// new takes a seed from a secure random source, which no two instances may share.
+pub fn TransactionIds.new(move seed: Vec<u8>) -> TransactionIds requires seed.len() >= MIN_SEED_BYTES {
+    TransactionIds { seed: move seed, count: 0 }
+}
+
+/// next returns a new transaction identifier.
+pub fn TransactionIds.next(mut ids: TransactionIds) -> [u8; 12] needs { blood_crypto.Native } fails { Error } {
+    let digest = ids.derive()?
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { id[i] = digest[i] }
+    id
+}
+
+/// next_u64 returns a new number, such as an ICE tie breaker.
+pub fn TransactionIds.next_u64(mut ids: TransactionIds) -> u64 needs { blood_crypto.Native } fails { Error } {
+    std.bytes.load_u64_be(ids.derive()?, 0)
+}
+
+/// derive returns the HMAC of a counter that never repeats.
+priv fn TransactionIds.derive(mut ids: TransactionIds) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    let counter = std.bytes.Bytes.with_capacity(8)
+    counter.push_u64_be(ids.count)
+    ids.count += 1
+    blood_crypto.hmac_sha1(ids.seed, counter.view_of()) ?? fail .IntegrityUnavailable
+}

@@ -1,0 +1,24 @@
+namespace stun
+
+test "transaction identifiers repeat for one seed and never within it" {
+    provide { blood_crypto.Native } {
+        // The first value is the HMAC-SHA1 of eight zero bytes.
+        let ids = TransactionIds.new(Vec.filled(20, 0x0bu8))
+        let expected = blood_crypto.hmac_sha1(Vec.filled(20, 0x0bu8), Vec.filled(8, 0u8))?
+        assert ids.next()?[0..12].to_vec() == expected[0..12].to_vec()
+
+        // A copy of the seed gives the same sequence, and another seed another one.
+        let same = TransactionIds.new(Vec.filled(20, 0x0bu8))
+        let other = TransactionIds.new(Vec.filled(20, 0x0cu8))
+        let _ = same.next()?
+        let _ = other.next()?
+        let seen: Set<Vec<u8>> = Set.new()
+        for _ in 0..100 {
+            let id = ids.next()?
+            assert id == same.next()?
+            assert id != other.next()?
+            assert seen.insert(id[0..12].to_vec())
+        }
+        assert ids.next_u64()? == same.next_u64()?
+    }
+}

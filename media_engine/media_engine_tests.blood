@@ -149,4 +149,9 @@ test "parameters survive a session description" {
 test "malformed sections fail" {
     assert (try read_formats(video_section("50", [])?.media[0])) == .Err(Error.MissingRtpmap { payload_type: 50 })
     assert (try read_formats(video_section("300", [])?.media[0])) == .Err(Error.InvalidPayloadType)
+
+    // RTP packets have seven bits for the payload type.
+    assert read_formats(video_section("127", ["rtpmap:127 VP8/90000"])?.media[0])?[0].payload_type == 127
+    assert (try read_formats(video_section("128", ["rtpmap:128 VP8/90000"])?.media[0])) == .Err(Error.InvalidPayloadType)
+    assert (try read_formats(video_section("255", ["rtpmap:255 VP8/90000"])?.media[0])) == .Err(Error.InvalidPayloadType)
 }

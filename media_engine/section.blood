@@ -22,7 +22,7 @@ pub fn read_formats(media: sdp.Media) -> Vec<Format> fails { Error } {
     for text in media.formats {
         let number: Option<u64> = try std.num.parse_u64(text)
         let .Some(value) = number else { fail .InvalidPayloadType }
-        if value > 255 { fail .InvalidPayloadType }
+        if value > rtp.MAX_PAYLOAD_TYPE.to_u64() { fail .InvalidPayloadType }
         if formats.any({ f => f.payload_type.to_u64() == value }) { continue }
         let .Some(at) = described.find_index({ c => c.payload_type.to_u64() == value }) else { fail .MissingRtpmap { payload_type: value.to_u8() } }
         formats.push(read_format(media.kind, described[at]))

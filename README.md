@@ -36,7 +36,8 @@ Features:
 
 ## Getting Started
 
-Add `blood_webrtc` as a dependency in your `package.blood`:
+Add `blood_webrtc` and `blood_crypto` as dependencies in your `package.blood`,
+and allow both to call the native cryptography:
 
 ```blood
 Package {
@@ -45,11 +46,22 @@ Package {
         Dep {
             name: "blood_webrtc",
             source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "<commit>" },
+            allow_ffi: true,
+        }
+        Dep {
+            name: "blood_crypto",
+            source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "<commit>" },
+            allow_ffi: true,
         }
     ]
     caps: []
 }
 ```
+
+Use the `blood_crypto` commit that `package.lock` in this repository names. To
+depend on one protocol package, such as `stun`, set `name: "stun"` and add
+`path: "stun"` to its source. Provide `blood_crypto.Native` once at your
+program's entrypoint.
 
 ## Running from source
 

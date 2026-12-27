@@ -1,0 +1,15 @@
+/// Error reports why a codec, an extension or a media section was rejected.
+namespace media_engine
+
+/// Error is a failure to register or negotiate media.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// PayloadTypeTaken reports a payload type that already names another codec.
+    PayloadTypeTaken { payload_type: u8 }
+    /// InvalidPayloadType reports a payload type over 127 or a media format that is not a number.
+    InvalidPayloadType
+    /// MissingRtpmap reports a dynamic payload type that the media section does not describe.
+    MissingRtpmap { payload_type: u8 }
+    /// InvalidDirection reports an extension that may neither be sent nor received.
+    InvalidDirection
+}

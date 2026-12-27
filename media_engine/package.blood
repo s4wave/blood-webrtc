@@ -1,0 +1,11 @@
+/// media_engine negotiates which codecs, feedback and header extensions two peers share.
+Package {
+    name: "media_engine"
+    deps: [
+        Dep { name: "fmtp", source: .Path { path: "../fmtp" } }
+        Dep { name: "interceptor", source: .Path { path: "../interceptor" } }
+        Dep { name: "rtp", source: .Path { path: "../rtp" } }
+        Dep { name: "sdp", source: .Path { path: "../sdp" } }
+    ]
+    caps: []
+}

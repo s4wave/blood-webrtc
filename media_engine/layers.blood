@@ -1,0 +1,68 @@
+/// Layers are the simulcast encodings that a media section offers, as RFC 8851 and RFC 8853 describe.
+namespace media_engine
+
+/// ATTR_RID is the attribute that names a layer.
+pub const ATTR_RID: str = "rid"
+
+/// ATTR_SIMULCAST is the attribute that lists the layers in order of preference.
+pub const ATTR_SIMULCAST: str = "simulcast"
+
+/// Layer is one simulcast encoding.
+@derive(Eq, Show)
+pub struct Layer {
+    /// rid names the layer in the packets.
+    pub rid: str
+    /// is_paused reports that the peer asks not to send it for now.
+    pub is_paused: bool = false
+}
+
+/// read_layers returns the layers of a media section in the order of their rid attributes.
+pub fn read_layers(media: sdp.Media) -> Vec<Layer> {
+    // Each rid attribute starts with the name.
+    let layers: Vec<Layer> = []
+    for a in media.attributes {
+        if a.key != ATTR_RID { continue }
+        let rid = a.value.split(" ")[0].clone()
+        if !rid.is_empty() && !layers.any({ l => l.rid == rid }) { layers.push(Layer { rid: move rid }) }
+    }
+
+    // A tilde in the simulcast attribute pauses a layer.
+    let order = media.attribute(ATTR_SIMULCAST) ?? ""
+    for word in order.split(" ") {
+        for alternatives in word.split(";") {
+            for name in alternatives.split(",") {
+                for i in 0..layers.len() { if name == "~${layers[i].rid}" { layers[i].is_paused = true } }
+            }
+        }
+    }
+    layers
+}
+
+/// write_layers appends the layers for one direction, or nothing without layers.
+pub fn write_layers(layers: [Layer], direction: LayerDirection, mut media: sdp.Media) {
+    // Name each layer.
+    if layers.is_empty() { return }
+    let word = direction.as_str()
+    for l in layers { media.add_value(ATTR_RID, "${l.rid} $word") }
+
+    // List them in order.
+    let names = [if l.is_paused { "~${l.rid}" } else { l.rid.clone() } for l in layers]
+    media.add_value(ATTR_SIMULCAST, "$word ${std.text.join(names, ";")}")
+}
+
+/// LayerDirection tells who sends the layers.
+@derive(Copy, Eq, Show)
+pub enum LayerDirection {
+    /// Send means that the describing peer sends them.
+    Send
+    /// Receive means that the describing peer receives them.
+    Receive
+}
+
+/// as_str returns the word in the attributes.
+pub fn LayerDirection.as_str(direction: LayerDirection) -> str {
+    match direction {
+        .Send => "send",
+        .Receive => "recv",
+    }
+}

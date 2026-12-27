@@ -1,0 +1,152 @@
+/// Tests check the default codecs, the agreement with a remote description, and the header extensions.
+namespace media_engine
+
+/// video_section returns a video section from its media line numbers and attribute lines.
+priv fn video_section(numbers: str, lines: [str]) -> sdp.Session fails { sdp.Error } {
+    // Only the media section matters here.
+    let text = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF $numbers\r\n"
+    for l in lines { text.push("a=$l\r\n") }
+    sdp.Session.unmarshal(text)?
+}
+
+/// payload_types lists the payload types of the agreed or registered video formats.
+priv fn payload_types(engine: MediaEngine) -> Vec<u8> {
+    [f.payload_type for f in engine.formats(.Video).formats()]
+}
+
+/// id_in returns the identifier of an extension in a list, or zero.
+priv fn id_in(extensions: [interceptor.HeaderExtension], uri: str) -> u8 {
+    for e in extensions { if e.uri == uri { return e.id } }
+    0
+}
+
+test "the default codecs carry the payload types of Pion" {
+    let engine = MediaEngine.with_defaults()
+    assert [f.payload_type for f in engine.formats(.Audio).formats()] == [111, 9, 0, 8]
+    assert payload_types(engine) == [96, 97, 102, 103, 104, 105, 106, 107, 108, 109, 127, 125, 39, 40, 116, 117, 45, 46, 98, 99, 100, 101, 112, 113]
+    let video = engine.formats(.Video)
+    assert video.repair_of(96) == .Some(97) && video.repair_of(127) == .Some(125) && video.repair_of(97) == .None
+    assert engine.formats(.Video).formats()[0].codec.feedback.len() == 5
+}
+
+test "a payload type holds one codec" {
+    let engine = MediaEngine.with_defaults()
+    let vp8 = Format { payload_type: 96, codec: Codec { mime_type: "VIDEO/vp8", clock_rate: 90000 } }
+    engine.register_codec(vp8, .Video)?
+    let other = Format { payload_type: 96, codec: Codec { mime_type: MIME_VP9, clock_rate: 90000 } }
+    assert (try engine.register_codec(other, .Video)) == .Err(Error.PayloadTypeTaken { payload_type: 96 })
+    let large = Format { payload_type: 128, codec: Codec { mime_type: MIME_VP9, clock_rate: 90000 } }
+    assert (try engine.register_codec(large, .Video)) == .Err(Error.InvalidPayloadType)
+    assert (try engine.register_extension("x", .Video, .Inactive)) == .Err(Error.InvalidDirection)
+}
+
+test "the remote payload types and order win" {
+    // The retransmissions come before the original, and one of them has a second parameter.
+    let engine = MediaEngine.with_defaults()
+    let remote = video_section(
+        "121 120 98 50", [
+            "rtpmap:121 rtx/90000", "fmtp:121 apt=120;rtx-time=3000", "rtpmap:120 VP8/90000", "rtcp-fb:120 nack", "rtcp-fb:120 nack pli", "rtcp-fb:120 x-odd",
+            "rtpmap:98 VP9/90000", "fmtp:98 profile-id=0", "rtpmap:50 unknown/90000",
+        ],
+    )?
+    assert !engine.is_agreed(.Video)
+    engine.apply_remote(remote)?
+    assert engine.is_agreed(.Video) && !engine.is_agreed(.Audio)
+
+    // The second round finds the retransmissions, and the unknown codec is gone.
+    assert payload_types(engine) == [120, 98, 121]
+    assert engine.formats(.Video).repair_of(120) == .Some(121)
+    let feedback = engine.formats(.Video).formats()[0].codec.feedback.clone()
+    assert feedback == [interceptor.Feedback { kind: "nack" }, interceptor.Feedback { kind: "nack", parameter: "pli" }]
+
+    // Another connection starts over.
+    assert payload_types(engine.renewed()) == payload_types(MediaEngine.with_defaults())
+}
+
+test "a codec with other parameters counts only without an exact match" {
+    // Profile 1 of VP9 is not registered.
+    let odd = ["rtpmap:98 VP9/90000", "fmtp:98 profile-id=1"]
+    let engine = MediaEngine.with_defaults()
+    engine.apply_remote(video_section("98", odd)?)?
+    assert payload_types(engine) == [98]
+
+    // Next to an exact match it disappears.
+    let both = ["rtpmap:98 VP9/90000", "fmtp:98 profile-id=1", "rtpmap:96 VP8/90000"]
+    let strict = MediaEngine.with_defaults()
+    strict.apply_remote(video_section("98 96", both)?)?
+    assert payload_types(strict) == [96]
+}
+
+test "the first section of a kind settles its codecs" {
+    let first = video_section("96", ["rtpmap:96 VP8/90000"])?
+    let second = video_section("98", ["rtpmap:98 VP9/90000", "fmtp:98 profile-id=0"])?
+    let engine = MediaEngine.with_defaults()
+    engine.apply_remote(first)?
+    engine.apply_remote(second)?
+    assert payload_types(engine) == [96]
+
+    // An engine that reads every section adds the others.
+    let wide = MediaEngine.with_defaults()
+    wide.use_every_section()
+    wide.apply_remote(first)?
+    wide.apply_remote(second)?
+    assert payload_types(wide) == [96, 98]
+}
+
+test "a peer without a common codec settles on nothing" {
+    let engine = MediaEngine.with_defaults()
+    engine.apply_remote(video_section("50", ["rtpmap:50 unknown/90000"])?)?
+    assert engine.is_agreed(.Video) && payload_types(engine).is_empty()
+}
+
+test "extensions take the identifiers of the remote peer" {
+    // Offers number the extensions alike for both kinds.
+    let engine = MediaEngine.with_defaults()
+    let offered = engine.parameters(.Video, .SendRecv).extensions
+    assert id_in(offered, sdp.URI_TRANSPORT_CC) == 1 && offered.len() == 4
+    assert id_in(engine.parameters(.Audio, .SendRecv).extensions, sdp.URI_TRANSPORT_CC) == 1
+
+    // Unknown and malformed ones are ignored.
+    let vp8 = "rtpmap:96 VP8/90000"
+    let mid = "extmap:4 ${sdp.URI_SDES_MID}"
+    let rid = "extmap:5 ${sdp.URI_SDES_RTP_STREAM_ID}"
+    engine.apply_remote(video_section("96", [vp8.clone(), mid, rid, "extmap:6 urn:other", "extmap:x y"])?)?
+    assert engine.extension_id(sdp.URI_SDES_MID, .Video) == .Some(4) && engine.extension_id("urn:other", .Video) == .None
+    assert engine.extension_id(sdp.URI_SDES_MID, .Audio) == .None
+    assert engine.parameters(.Video, .SendRecv).extensions.len() == 2
+
+    // Two extensions may trade their identifiers.
+    let swapped = [vp8, "extmap:5 ${sdp.URI_SDES_MID}", "extmap:4 ${sdp.URI_SDES_RTP_STREAM_ID}"]
+    engine.apply_remote(video_section("96", swapped)?)?
+    assert engine.extension_id(sdp.URI_SDES_MID, .Video) == .Some(5) && engine.extension_id(sdp.URI_SDES_RTP_STREAM_ID, .Video) == .Some(4)
+}
+
+test "an extension for one direction stays out of the other" {
+    let engine = MediaEngine.new()
+    engine.register_extension("urn:only", .Video, .SendOnly)?
+    assert engine.parameters(.Video, .SendOnly).extensions.len() == 1 && engine.parameters(.Video, .SendRecv).extensions.len() == 1
+    assert engine.parameters(.Video, .RecvOnly).extensions.is_empty()
+}
+
+test "parameters survive a session description" {
+    // Write the defaults and read them back from text.
+    let engine = MediaEngine.with_defaults()
+    let parameters = engine.parameters(.Video, .SendRecv)
+    let media = sdp.Media.new_jsep("video")
+    parameters.write_to(mut media)
+    let layers = [Layer { rid: "low" }, Layer { rid: "high", is_paused: true }]
+    write_layers(layers, .Send, mut media)
+    let session = sdp.Session.new_jsep(1, 1)
+    session.media.push(move media)
+    let parsed = sdp.Session.unmarshal(session.marshal())?
+
+    // Nothing is lost.
+    let section: view sdp.Media = parsed.media[0]
+    assert read_formats(section)? == parameters.formats && read_extensions(section) == parameters.extensions
+    assert read_layers(section) == layers
+}
+
+test "malformed sections fail" {
+    assert (try read_formats(video_section("50", [])?.media[0])) == .Err(Error.MissingRtpmap { payload_type: 50 })
+    assert (try read_formats(video_section("300", [])?.media[0])) == .Err(Error.InvalidPayloadType)
+}

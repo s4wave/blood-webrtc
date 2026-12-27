@@ -1,0 +1,35 @@
+/// Kinds tells which media use an extension.
+namespace media_engine
+
+/// Kinds is the set of media kinds that use an extension.
+@derive(Copy, Eq, Show)
+pub struct Kinds {
+    /// audio reports that audio uses it.
+    pub audio: bool = false
+    /// video reports that video uses it.
+    pub video: bool = false
+}
+
+/// with returns the set with another kind.
+pub fn Kinds.with(kinds: Kinds, kind: MediaKind) -> Kinds {
+    match kind {
+        .Audio => Kinds { audio: true, ..kinds },
+        .Video => Kinds { video: true, ..kinds },
+    }
+}
+
+/// without returns the set without a kind.
+pub fn Kinds.without(kinds: Kinds, kind: MediaKind) -> Kinds {
+    match kind {
+        .Audio => Kinds { audio: false, ..kinds },
+        .Video => Kinds { video: false, ..kinds },
+    }
+}
+
+/// has reports whether the set holds a kind.
+pub fn Kinds.has(kinds: Kinds, kind: MediaKind) -> bool {
+    match kind {
+        .Audio => kinds.audio,
+        .Video => kinds.video,
+    }
+}

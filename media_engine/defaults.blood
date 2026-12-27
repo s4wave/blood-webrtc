@@ -1,0 +1,63 @@
+/// The default codecs and payload types are those that browsers and Pion use.
+namespace media_engine
+
+/// VideoDefault is one video codec with the payload types of its packets and its retransmissions.
+@derive(Copy)
+priv struct VideoDefault {
+    /// mime_type is the media type.
+    priv mime_type: view str
+    /// fmtp holds the format parameters.
+    priv fmtp: view str
+    /// payload_type is the payload type.
+    priv payload_type: u8
+    /// repair is the payload type of retransmissions.
+    priv repair: u8
+}
+
+/// default_audio lists the audio formats in order of preference.
+priv fn default_audio() -> Vec<Format> {
+    [
+        Format { payload_type: 111, codec: Codec { mime_type: MIME_OPUS, clock_rate: 48000, channels: 2, fmtp: "minptime=10;useinbandfec=1" } },
+        Format { payload_type: rtp.PAYLOAD_TYPE_G722, codec: Codec { mime_type: MIME_G722, clock_rate: 8000 } },
+        Format { payload_type: rtp.PAYLOAD_TYPE_PCMU, codec: Codec { mime_type: MIME_PCMU, clock_rate: 8000 } },
+        Format { payload_type: rtp.PAYLOAD_TYPE_PCMA, codec: Codec { mime_type: MIME_PCMA, clock_rate: 8000 } },
+    ]
+}
+
+/// default_video lists the video formats in order of preference, each followed by its retransmissions.
+priv fn default_video() -> Vec<Format> {
+    // Pion v4 defines the order and the numbers.
+    let defaults: Vec<VideoDefault> = [
+        VideoDefault { mime_type: MIME_VP8, fmtp: "", payload_type: 96, repair: 97 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", payload_type: 102, repair: 103 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", payload_type: 104, repair: 105 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", payload_type: 106, repair: 107 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", payload_type: 108, repair: 109 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f", payload_type: 127, repair: 125 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f", payload_type: 39, repair: 40 },
+        VideoDefault { mime_type: MIME_H265, fmtp: "", payload_type: 116, repair: 117 },
+        VideoDefault { mime_type: MIME_AV1, fmtp: "", payload_type: 45, repair: 46 },
+        VideoDefault { mime_type: MIME_VP9, fmtp: "profile-id=0", payload_type: 98, repair: 99 },
+        VideoDefault { mime_type: MIME_VP9, fmtp: "profile-id=2", payload_type: 100, repair: 101 },
+        VideoDefault { mime_type: MIME_H264, fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f", payload_type: 112, repair: 113 },
+    ]
+
+    // Every codec supports the same feedback, and its retransmissions support none.
+    let formats: Vec<Format> = []
+    for d in defaults {
+        let codec = Codec { mime_type: d.mime_type.to_owned(), clock_rate: 90000, fmtp: d.fmtp.to_owned(), feedback: video_feedback() }
+        formats.push(Format { payload_type: d.payload_type, codec: move codec })
+        formats.push(Format { payload_type: d.repair, codec: Codec { mime_type: MIME_RTX, clock_rate: 90000, fmtp: "apt=${d.payload_type}" } })
+    }
+    formats
+}
+
+/// video_feedback lists the feedback of the default video codecs.
+priv fn video_feedback() -> Vec<interceptor.Feedback> {
+    [
+        interceptor.Feedback { kind: "goog-remb" },
+        interceptor.Feedback { kind: "ccm", parameter: "fir" },
+        interceptor.Feedback { kind: "nack" },
+        interceptor.Feedback { kind: "nack", parameter: "pli" },
+    ]
+}

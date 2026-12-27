@@ -1,0 +1,59 @@
+/// Agreement picks the remote formats that this peer supports.
+namespace media_engine
+
+/// Candidates sorts the supported remote formats by how well they match.
+priv struct Candidates {
+    /// exact holds the formats whose parameters agree.
+    priv exact: FormatList
+    /// partial holds the formats with the same encoding only.
+    priv partial: FormatList
+}
+
+/// agree returns the remote formats that the registered ones support, under the payload types of the remote peer.
+///
+/// Formats that only share the encoding count when no format agrees in its parameters.
+priv fn agree(local: FormatList, remote: Vec<Format>) -> FormatList {
+    // A retransmission format may come before its original, so the second round finds what the first missed.
+    let candidates = Candidates { exact: FormatList.new(), partial: FormatList.new() }
+    for _ in 0..2u8 {
+        for format in remote {
+            let .Some(found) = match_remote(local, format, candidates) else { continue }
+            let shared = format.clone()
+            shared.codec.feedback = shared_feedback(local.formats()[found.index].codec.feedback, format.codec.feedback)
+            let _ = match found.quality {
+                .Exact => candidates.exact.add(shared),
+                .Partial => candidates.partial.add(shared),
+            }
+        }
+    }
+
+    // Prefer the exact ones.
+    let Candidates { exact, partial } = move candidates
+    if exact.formats().is_empty() { partial } else { exact }
+}
+
+/// match_remote finds the registered format for a remote one.
+priv fn match_remote(local: FormatList, format: Format, candidates: Candidates) -> Option<Found> {
+    // Only a retransmission format refers to another payload type.
+    if !format.codec.is(MIME_RTX) { return local.find(format.codec) }
+    let single = FormatList.new()
+    let _ = single.add(format)
+    let .Some(apt) = single.apt_at(0) else { return .None }
+
+    // The original must be accepted already.
+    let quality: Match = .Exact
+    let original: Option<Format> = .None
+    if candidates.exact.index_of(apt) is .Some(at) {
+        original = .Some(candidates.exact.formats()[at].clone())
+    } else if candidates.partial.index_of(apt) is .Some(at) {
+        quality = .Partial
+        original = .Some(candidates.partial.formats()[at].clone())
+    }
+
+    // Look for the retransmission format of the registered original.
+    let .Some(accepted) = move original else { return .None }
+    let .Some(found) = local.find(accepted.codec) else { return .None }
+    let .Some(repair) = local.repair_of(local.formats()[found.index].payload_type) else { return .None }
+    let .Some(index) = local.index_of(repair) else { return .None }
+    .Some(Found { index, quality })
+}

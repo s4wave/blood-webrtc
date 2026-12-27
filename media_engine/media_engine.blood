@@ -1,0 +1,149 @@
+/// MediaEngine owns the codecs and header extensions of a connection.
+namespace media_engine
+
+/// MediaEngine holds what this peer supports and, after the first remote description, what the peers agreed on.
+@derive(Eq)
+pub struct MediaEngine {
+    /// audio holds the registered audio formats.
+    priv audio: FormatList
+    /// video holds the registered video formats.
+    priv video: FormatList
+    /// agreed_audio holds the agreed audio formats under the payload types of the remote peer.
+    priv agreed_audio: Option<FormatList>
+    /// agreed_video holds the agreed video formats under the payload types of the remote peer.
+    priv agreed_video: Option<FormatList>
+    /// extensions holds the header extensions.
+    priv extensions: ExtensionList
+    /// every_section lets later media sections add codecs to the agreed ones.
+    priv every_section: bool
+}
+
+/// new returns an engine without codecs.
+pub fn MediaEngine.new() -> MediaEngine {
+    MediaEngine {
+        audio: FormatList.new(), video: FormatList.new(), agreed_audio: .None, agreed_video: .None, extensions: ExtensionList.new(), every_section: false,
+    }
+}
+
+/// with_defaults returns an engine with the default codecs and what the standard interceptors need.
+pub fn MediaEngine.with_defaults() -> MediaEngine {
+    // The default payload types are distinct, so adding them cannot fail.
+    let engine = MediaEngine.new()
+    for f in default_audio() { let _ = engine.audio.add(f) }
+    for f in default_video() { let _ = engine.video.add(f) }
+
+    // Transport feedback covers all media, and simulcast layers of video name themselves.
+    let transport = interceptor.Feedback { kind: "transport-cc" }
+    engine.audio.add_feedback(transport)
+    engine.video.add_feedback(transport)
+    engine.extensions.register(sdp.URI_TRANSPORT_CC, .Audio, .SendRecv)
+    for uri in [sdp.URI_TRANSPORT_CC, sdp.URI_SDES_MID, sdp.URI_SDES_RTP_STREAM_ID, sdp.URI_SDES_REPAIRED_RTP_STREAM_ID] {
+        engine.extensions.register(uri, .Video, .SendRecv)
+    }
+    engine
+}
+
+/// renewed returns an engine with the same registrations that has agreed on nothing yet.
+pub fn MediaEngine.renewed(e: MediaEngine) -> MediaEngine {
+    // Every connection negotiates on its own.
+    let fresh = e.clone()
+    fresh.agreed_audio = .None
+    fresh.agreed_video = .None
+    fresh.extensions.forget()
+    fresh
+}
+
+/// use_every_section lets every media section add codecs, instead of only the first of each kind.
+pub fn MediaEngine.use_every_section(mut e: MediaEngine) {
+    e.every_section = true
+}
+
+/// register_codec supports a codec after the registered ones, and accepts the same one twice.
+pub fn MediaEngine.register_codec(mut e: MediaEngine, format: Format, kind: MediaKind) fails { Error } {
+    if format.payload_type > rtp.MAX_PAYLOAD_TYPE { fail .InvalidPayloadType }
+    match kind {
+        .Audio => add_same(mut e.audio, format)?,
+        .Video => add_same(mut e.video, format)?,
+    }
+}
+
+/// register_feedback adds a kind of feedback to all registered codecs of a kind.
+pub fn MediaEngine.register_feedback(mut e: MediaEngine, feedback: interceptor.Feedback, kind: MediaKind) {
+    match kind {
+        .Audio => e.audio.add_feedback(feedback),
+        .Video => e.video.add_feedback(feedback),
+    }
+}
+
+/// register_extension supports a header extension in packets of a direction.
+pub fn MediaEngine.register_extension(mut e: MediaEngine, uri: str, kind: MediaKind, direction: sdp.Direction) fails { Error } {
+    if direction == .Inactive { fail .InvalidDirection }
+    e.extensions.register(uri, kind, direction)
+}
+
+/// formats returns the agreed formats of a kind, or the registered ones before the peers agreed.
+pub fn MediaEngine.formats(e: MediaEngine, kind: MediaKind) -> view FormatList {
+    match kind {
+        .Audio => {
+            if e.agreed_audio is .Some(list) { return list }
+            e.audio
+        },
+        .Video => {
+            if e.agreed_video is .Some(list) { return list }
+            e.video
+        },
+    }
+}
+
+/// is_agreed reports whether a remote description has settled a kind of media.
+pub fn MediaEngine.is_agreed(e: MediaEngine, kind: MediaKind) -> bool {
+    match kind {
+        .Audio => e.agreed_audio.is_some(),
+        .Video => e.agreed_video.is_some(),
+    }
+}
+
+/// extension_id returns the agreed identifier of a header extension.
+pub fn MediaEngine.extension_id(e: MediaEngine, uri: str, kind: MediaKind) -> Option<u8> {
+    e.extensions.id_of(uri, kind)
+}
+
+/// parameters returns the formats and extensions of a kind for packets of a direction.
+pub fn MediaEngine.parameters(e: MediaEngine, kind: MediaKind, direction: sdp.Direction) -> Parameters {
+    let extensions = if e.is_agreed(kind) { e.extensions.agreed(kind, direction) } else { e.extensions.offered(kind, direction) }
+    Parameters { formats: e.formats(kind).formats().to_vec(), extensions: move extensions }
+}
+
+/// apply_remote settles the codecs and extensions with the media sections of a remote description.
+pub fn MediaEngine.apply_remote(mut e: MediaEngine, session: sdp.Session) fails { Error } {
+    for media in session.media {
+        // Only the first section of a kind settles its codecs, but every section may add extensions.
+        let .Some(kind) = MediaKind.parse(media.kind) else { continue }
+        let settled = e.is_agreed(kind)
+        e.extensions.negotiate(read_extensions(media), kind)
+        if settled && !e.every_section { continue }
+
+        // A kind without a common codec is settled too, with nothing.
+        let shared = match kind {
+            .Audio => agree(e.audio, read_formats(media)?),
+            .Video => agree(e.video, read_formats(media)?),
+        }
+        match kind {
+            .Audio => e.agreed_audio = .Some(merge(std.mem.take(mut e.agreed_audio), shared)?),
+            .Video => e.agreed_video = .Some(merge(std.mem.take(mut e.agreed_video), shared)?),
+        }
+    }
+}
+
+/// add_same appends a format or accepts the encoding that already has its payload type.
+priv fn add_same(mut list: FormatList, format: Format) fails { Error } {
+    let at = list.add(format)
+    if !same_encoding(list.formats()[at].codec, format.codec) { fail .PayloadTypeTaken { payload_type: format.payload_type } }
+}
+
+/// merge appends formats to an agreed list.
+priv fn merge(move agreed: Option<FormatList>, added: FormatList) -> FormatList fails { Error } {
+    let list = move agreed ?? FormatList.new()
+    for f in added.formats() { add_same(mut list, f)? }
+    list
+}

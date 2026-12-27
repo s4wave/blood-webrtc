@@ -1,0 +1,83 @@
+/// Media sections carry formats and header extensions in a session description.
+namespace media_engine
+
+/// Parameters lists the formats and extensions of one media kind.
+@derive(Eq, Show)
+pub struct Parameters {
+    /// formats lists the codecs in order of preference.
+    pub formats: Vec<Format> = []
+    /// extensions lists the header extensions.
+    pub extensions: Vec<interceptor.HeaderExtension> = []
+}
+
+/// read_formats returns the formats of a media section in its order.
+pub fn read_formats(media: sdp.Media) -> Vec<Format> fails { Error } {
+    // Collect what the attributes of this section say about each payload type.
+    let session = sdp.Session.new_jsep(0, 0)
+    session.media.push(media.clone())
+    let described = session.codecs()
+
+    // Follow the order of the media line, which may repeat a payload type.
+    let formats: Vec<Format> = []
+    for text in media.formats {
+        let number: Option<u64> = try std.num.parse_u64(text)
+        let .Some(value) = number else { fail .InvalidPayloadType }
+        if value > 255 { fail .InvalidPayloadType }
+        if formats.any({ f => f.payload_type.to_u64() == value }) { continue }
+        let .Some(at) = described.find_index({ c => c.payload_type.to_u64() == value }) else { fail .MissingRtpmap { payload_type: value.to_u8() } }
+        formats.push(read_format(media.kind, described[at]))
+    }
+    formats
+}
+
+/// read_format turns one description into a format and fills in the default clock rate.
+priv fn read_format(kind: str, described: sdp.Codec) -> Format {
+    // An encoding parameter that is no number does not count channels.
+    let mime_type = "$kind/${described.name}"
+    let channels: Option<u64> = try std.num.parse_u64(described.encoding_parameters)
+    let clock_rate = if described.clock_rate == 0 { fmtp.default_clock_rate(mime_type) } else { described.clock_rate }
+
+    // Feedback is a type with an optional parameter.
+    let feedback: Vec<interceptor.Feedback> = []
+    for text in described.rtcp_feedback {
+        let parts = text.split(" ")
+        let parameter = if parts.len() == 2 { parts[1].clone() } else { "" }
+        feedback.push(interceptor.Feedback { kind: parts[0].clone(), parameter: move parameter })
+    }
+    let codec = Codec {
+        mime_type: move mime_type,
+        clock_rate,
+        channels: std.num.min(channels ?? 0, 65535).to_u16(),
+        fmtp: described.fmtp.clone(),
+        feedback: move feedback,
+    }
+    Format { payload_type: described.payload_type, codec: move codec }
+}
+
+/// read_extensions returns the header extensions of a media section and skips malformed ones.
+pub fn read_extensions(media: sdp.Media) -> Vec<interceptor.HeaderExtension> {
+    let extensions: Vec<interceptor.HeaderExtension> = []
+    for a in media.attributes {
+        if a.key != sdp.ATTR_EXTMAP { continue }
+        let parsed = try sdp.ExtMap.parse(a.value)
+        let .Ok(map) = parsed else { continue }
+        extensions.push(interceptor.HeaderExtension { id: map.id.to_u8(), uri: map.uri.clone() })
+    }
+    extensions
+}
+
+/// write_to appends the formats and extensions to a media section.
+pub fn Parameters.write_to(p: Parameters, mut media: sdp.Media) {
+    // Describe each payload type and its feedback.
+    for f in p.formats {
+        media.add_codec(f.payload_type, f.codec.name(), f.codec.clock_rate, f.codec.channels, f.codec.fmtp)
+        for b in f.codec.feedback {
+            let value = "${f.payload_type} ${b.kind}"
+            if !b.parameter.is_empty() { value.push(" ${b.parameter}") }
+            media.add_value(sdp.ATTR_RTCP_FB, value)
+        }
+    }
+
+    // Map each extension.
+    for e in p.extensions { media.add_ext_map(sdp.ExtMap { id: e.id.to_u64(), uri: e.uri.clone() }) }
+}

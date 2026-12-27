@@ -1,0 +1,129 @@
+/// FormatList finds codecs among the formats of one media kind.
+namespace media_engine
+
+/// Match tells how well two codecs agree.
+@derive(Copy, Eq, Show)
+pub enum Match {
+    /// Partial means the same encoding with other parameters.
+    Partial
+    /// Exact means that the parameters agree too.
+    Exact
+}
+
+/// Found is the result of a search.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    /// index is the place of the format in the list.
+    pub index: u64
+    /// quality tells how well it agrees.
+    pub quality: Match
+}
+
+/// FormatList holds formats with distinct payload types in order of preference.
+///
+/// It parses the parameters of each format once, because a peer chooses how long they are.
+@derive(Eq)
+pub struct FormatList {
+    /// formats holds the formats.
+    priv formats: Vec<Format>
+    /// parsed holds the parameters of the format at the same place.
+    priv parsed: Vec<fmtp.Fmtp>
+}
+
+/// new returns an empty list.
+pub fn FormatList.new() -> FormatList {
+    FormatList { formats: [], parsed: [] }
+}
+
+/// formats returns the formats in order of preference.
+pub fn FormatList.formats(list: FormatList) -> [Format] {
+    list.formats.view_of()
+}
+
+/// add appends a format unless its payload type is taken, and returns the place of that payload type.
+pub fn FormatList.add(mut list: FormatList, format: Format) -> u64 {
+    if list.index_of(format.payload_type) is .Some(at) { return at }
+    list.parsed.push(parse_codec(format.codec))
+    list.formats.push(format.clone())
+    list.formats.len() - 1
+}
+
+/// index_of returns the place of a payload type.
+pub fn FormatList.index_of(list: FormatList, payload_type: u8) -> Option<u64> {
+    for i in 0..list.formats.len() {
+        if list.formats[i].payload_type == payload_type { return .Some(i) }
+    }
+    .None
+}
+
+/// find looks for a codec with agreeing parameters first, and then for the same encoding with any.
+pub fn FormatList.find(list: FormatList, codec: Codec) -> Option<Found> {
+    // Compare the parameters under the rule of the codec.
+    let wanted = parse_codec(codec)
+    for i in 0..list.parsed.len() {
+        if wanted.matches(list.parsed[i]) { return .Some(Found { index: i, quality: .Exact }) }
+    }
+
+    // Settle for the same encoding.
+    for i in 0..list.formats.len() {
+        if same_encoding(list.formats[i].codec, codec) { return .Some(Found { index: i, quality: .Partial }) }
+    }
+    .None
+}
+
+/// matches_at reports whether the format at a place agrees with a codec in its parameters.
+pub fn FormatList.matches_at(list: FormatList, index: u64, codec: Codec) -> bool {
+    parse_codec(codec).matches(list.parsed[index])
+}
+
+/// apt_at returns the payload type that the format at a place retransmits, or none for other formats.
+pub fn FormatList.apt_at(list: FormatList, index: u64) -> Option<u8> {
+    // Read the parameter that RFC 4588 defines.
+    if !list.formats[index].codec.is(MIME_RTX) { return .None }
+    let .Some(text) = list.parsed[index].parameter("apt") else { return .None }
+
+    // A payload type has seven bits.
+    let number: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = number else { return .None }
+    if value > rtp.MAX_PAYLOAD_TYPE.to_u64() { return .None }
+    .Some(value.to_u8())
+}
+
+/// repair_of returns the payload type that retransmits another.
+pub fn FormatList.repair_of(list: FormatList, payload_type: u8) -> Option<u8> {
+    for i in 0..list.formats.len() {
+        if list.apt_at(i) == .Some(payload_type) { return .Some(list.formats[i].payload_type) }
+    }
+    .None
+}
+
+/// without_orphans returns the list without retransmission formats whose original is missing.
+pub fn FormatList.without_orphans(list: FormatList) -> FormatList {
+    let kept = FormatList.new()
+    for i in 0..list.formats.len() {
+        if list.formats[i].codec.is(MIME_RTX) {
+            let .Some(original) = list.apt_at(i) else { continue }
+            if list.index_of(original).is_none() { continue }
+        }
+        kept.formats.push(list.formats[i].clone())
+        kept.parsed.push(list.parsed[i].clone())
+    }
+    kept
+}
+
+/// add_feedback adds a kind of feedback to every format that lacks it.
+pub fn FormatList.add_feedback(mut list: FormatList, feedback: interceptor.Feedback) {
+    for i in 0..list.formats.len() {
+        if !list.formats[i].codec.feedback.contains(feedback) { list.formats[i].codec.feedback.push(feedback.clone()) }
+    }
+}
+
+/// same_encoding compares the media type, the clock rate and the channels.
+pub fn same_encoding(a: Codec, b: Codec) -> bool {
+    a.is(b.mime_type) && fmtp.clock_rates_equal(a.mime_type, a.clock_rate, b.clock_rate) && fmtp.channels_equal(a.mime_type, a.channels, b.channels)
+}
+
+/// parse_codec parses the parameters of a codec.
+priv fn parse_codec(c: Codec) -> fmtp.Fmtp {
+    fmtp.Fmtp.parse(c.mime_type, c.clock_rate, c.channels, c.fmtp)
+}

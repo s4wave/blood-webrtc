@@ -1,0 +1,106 @@
+/// Codec describes how media is encoded, and Format gives it a payload type.
+namespace media_engine
+
+/// MIME_OPUS is the media type of Opus.
+pub const MIME_OPUS: str = "audio/opus"
+
+/// MIME_G722 is the media type of G.722.
+pub const MIME_G722: str = "audio/G722"
+
+/// MIME_PCMU is the media type of G.711 with the mu law.
+pub const MIME_PCMU: str = "audio/PCMU"
+
+/// MIME_PCMA is the media type of G.711 with the A law.
+pub const MIME_PCMA: str = "audio/PCMA"
+
+/// MIME_VP8 is the media type of VP8.
+pub const MIME_VP8: str = "video/VP8"
+
+/// MIME_VP9 is the media type of VP9.
+pub const MIME_VP9: str = "video/VP9"
+
+/// MIME_H264 is the media type of H.264.
+pub const MIME_H264: str = "video/H264"
+
+/// MIME_H265 is the media type of H.265.
+pub const MIME_H265: str = "video/H265"
+
+/// MIME_AV1 is the media type of AV1.
+pub const MIME_AV1: str = "video/AV1"
+
+/// MIME_RTX is the media type of video retransmissions.
+pub const MIME_RTX: str = "video/rtx"
+
+/// MediaKind tells audio from video.
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    /// Audio is sound.
+    Audio
+    /// Video is moving pictures.
+    Video
+}
+
+/// Codec is an encoding with its parameters. Media types compare without regard to case.
+@derive(Eq, Show)
+pub struct Codec {
+    /// mime_type is the media type, such as video/VP8.
+    pub mime_type: str
+    /// clock_rate is the rate of the RTP timestamps in hertz, or zero for the default of the codec.
+    pub clock_rate: u32
+    /// channels is the number of audio channels, or zero for the default of the codec.
+    pub channels: u16 = 0
+    /// fmtp holds the format parameters.
+    pub fmtp: str = ""
+    /// feedback lists the RTCP feedback that a receiver may send.
+    pub feedback: Vec<interceptor.Feedback> = []
+}
+
+/// Format is a codec under a payload type.
+@derive(Eq, Show)
+pub struct Format {
+    /// payload_type names the codec in packets.
+    pub payload_type: u8
+    /// codec is the encoding.
+    pub codec: Codec
+}
+
+/// parse returns the kind that the media field of a section names, or none for other media.
+pub fn MediaKind.parse(text: str) -> Option<MediaKind> {
+    if std.text.eq_ignore_ascii_case(text, "audio") { return .Some(.Audio) }
+    if std.text.eq_ignore_ascii_case(text, "video") { return .Some(.Video) }
+    .None
+}
+
+/// as_str returns the media field of a section.
+pub fn MediaKind.as_str(kind: MediaKind) -> str {
+    match kind {
+        .Audio => "audio",
+        .Video => "video",
+    }
+}
+
+/// kind returns the part of the media type before the slash, or none for other media.
+pub fn Codec.kind(c: Codec) -> Option<MediaKind> {
+    let at = std.text.find_byte_in(c.mime_type, 0, c.mime_type.len(), '/')
+    let main: view str = c.mime_type[..at]
+    MediaKind.parse(main)
+}
+
+/// name returns the encoding name after the slash.
+pub fn Codec.name(c: Codec) -> str {
+    let at = std.text.find_byte_in(c.mime_type, 0, c.mime_type.len(), '/')
+    if at >= c.mime_type.len() { return "" }
+    c.mime_type[at + 1..].clone()
+}
+
+/// is reports whether the codec has the media type.
+pub fn Codec.is(c: Codec, mime_type: str) -> bool {
+    std.text.eq_ignore_ascii_case(c.mime_type, mime_type)
+}
+
+/// shared_feedback returns the feedback that both sides support, in the order of the first.
+pub fn shared_feedback(a: [interceptor.Feedback], b: [interceptor.Feedback]) -> Vec<interceptor.Feedback> {
+    let shared: Vec<interceptor.Feedback> = []
+    for f in a { if b.any({ x => x == f }) { shared.push(f.clone()) } }
+    shared
+}

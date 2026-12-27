@@ -1,0 +1,156 @@
+/// ExtensionList negotiates the identifiers of RTP header extensions.
+namespace media_engine
+
+/// Supported is an extension that this peer supports.
+@derive(Eq, Show)
+priv struct Supported {
+    /// uri names the extension.
+    priv uri: str
+    /// kinds is the media that uses it.
+    priv kinds: Kinds
+    /// direction is the direction of the packets that carry it.
+    priv direction: sdp.Direction
+}
+
+/// Negotiated is an extension with the identifier that the remote peer chose.
+@derive(Eq, Show)
+priv struct Negotiated {
+    /// id is the identifier.
+    priv id: u8
+    /// uri names the extension.
+    priv uri: str
+    /// kinds is the media that uses it under this identifier.
+    priv kinds: Kinds
+}
+
+/// ExtensionList holds what this peer supports and what the peers agreed on.
+@derive(Eq)
+pub struct ExtensionList {
+    /// supported lists the registered extensions with distinct names.
+    priv supported: Vec<Supported>
+    /// negotiated lists the agreed extensions with distinct identifiers.
+    priv negotiated: Vec<Negotiated>
+}
+
+/// new returns a list without extensions.
+pub fn ExtensionList.new() -> ExtensionList {
+    ExtensionList { supported: [], negotiated: [] }
+}
+
+/// register supports an extension for a kind of media, and the last direction counts for all kinds.
+pub fn ExtensionList.register(mut list: ExtensionList, uri: str, kind: MediaKind, direction: sdp.Direction) {
+    for i in 0..list.supported.len() {
+        if list.supported[i].uri != uri { continue }
+        list.supported[i].kinds = list.supported[i].kinds.with(kind)
+        list.supported[i].direction = direction
+        return
+    }
+    list.supported.push(Supported { uri: uri.clone(), kinds: Kinds {}.with(kind), direction })
+}
+
+/// negotiate accepts the identifiers that the remote peer gave to the supported extensions of one media section.
+pub fn ExtensionList.negotiate(mut list: ExtensionList, mapped: [interceptor.HeaderExtension], kind: MediaKind) {
+    // An extension that moved to another identifier gives up its old one first, so that two can trade places.
+    for m in mapped {
+        for i in 0..list.negotiated.len() {
+            if list.negotiated[i].uri == m.uri && list.negotiated[i].id != m.id { list.negotiated[i].kinds = list.negotiated[i].kinds.without(kind) }
+        }
+    }
+    list.negotiated.retain { n => n.kinds != Kinds {} }
+
+    // Then every supported extension takes its identifier.
+    for m in mapped { list.accept(m, kind) }
+}
+
+/// accept adds one agreed identifier.
+priv fn ExtensionList.accept(mut list: ExtensionList, mapped: interceptor.HeaderExtension, kind: MediaKind) {
+    // Ignore what this peer does not support.
+    let .Some(at) = list.support_of(mapped.uri) else { return }
+    if !list.supported[at].kinds.has(kind) { return }
+
+    // The first extension of an identifier keeps it, because audio and video share one transport.
+    for i in 0..list.negotiated.len() {
+        if list.negotiated[i].id != mapped.id { continue }
+        if list.negotiated[i].uri == mapped.uri { list.negotiated[i].kinds = list.negotiated[i].kinds.with(kind) }
+        return
+    }
+    list.negotiated.push(Negotiated { id: mapped.id, uri: mapped.uri.clone(), kinds: Kinds {}.with(kind) })
+}
+
+/// forget drops what the peers agreed on.
+pub fn ExtensionList.forget(mut list: ExtensionList) {
+    list.negotiated.clear()
+}
+
+/// id_of returns the agreed identifier of an extension for a kind of media.
+pub fn ExtensionList.id_of(list: ExtensionList, uri: str, kind: MediaKind) -> Option<u8> {
+    for n in list.negotiated {
+        if n.uri == uri && n.kinds.has(kind) { return .Some(n.id) }
+    }
+    .None
+}
+
+/// agreed lists the agreed extensions of a kind that packets of a direction may carry.
+pub fn ExtensionList.agreed(list: ExtensionList, kind: MediaKind, direction: sdp.Direction) -> Vec<interceptor.HeaderExtension> {
+    let out: Vec<interceptor.HeaderExtension> = []
+    for n in list.negotiated {
+        let .Some(at) = list.support_of(n.uri) else { continue }
+        if n.kinds.has(kind) && overlaps(list.supported[at].direction, direction) { out.push(interceptor.HeaderExtension { id: n.id, uri: n.uri.clone() }) }
+    }
+    out
+}
+
+/// offered lists the supported extensions of a kind with their agreed identifiers or free ones.
+///
+/// Extensions that find no identifier under 15 are left out, because one byte headers cannot carry them.
+pub fn ExtensionList.offered(list: ExtensionList, kind: MediaKind, direction: sdp.Direction) -> Vec<interceptor.HeaderExtension> {
+    // The identifiers do not depend on the kind, so that audio and video offer the same ones.
+    let out: Vec<interceptor.HeaderExtension> = []
+    let next: u8 = 1
+    for s in list.supported {
+        // Prefer an agreed identifier, and otherwise take the next free one.
+        let id = next
+        if list.any_id_of(s.uri) is .Some(agreed) {
+            id = agreed
+        } else {
+            while list.is_taken(id) { id += 1 }
+            if id > rtp.MAX_ONE_BYTE_ID { continue }
+            next = id + 1
+        }
+
+        // List it if the kind and the direction use it.
+        if s.kinds.has(kind) && overlaps(s.direction, direction) { out.push(interceptor.HeaderExtension { id, uri: s.uri.clone() }) }
+    }
+    out
+}
+
+/// support_of returns the place of a supported extension.
+priv fn ExtensionList.support_of(list: ExtensionList, uri: str) -> Option<u64> {
+    for i in 0..list.supported.len() {
+        if list.supported[i].uri == uri { return .Some(i) }
+    }
+    .None
+}
+
+/// any_id_of returns the agreed identifier of an extension for any kind of media.
+priv fn ExtensionList.any_id_of(list: ExtensionList, uri: str) -> Option<u8> {
+    for n in list.negotiated { if n.uri == uri { return .Some(n.id) } }
+    .None
+}
+
+/// is_taken reports whether an identifier is agreed for any extension.
+priv fn ExtensionList.is_taken(list: ExtensionList, id: u8) -> bool {
+    for n in list.negotiated { if n.id == id { return true } }
+    false
+}
+
+/// overlaps reports whether two directions share sending or receiving.
+priv fn overlaps(a: sdp.Direction, b: sdp.Direction) -> bool {
+    match (a, b) {
+        (.Inactive, _) => false,
+        (_, .Inactive) => false,
+        (.SendOnly, .RecvOnly) => false,
+        (.RecvOnly, .SendOnly) => false,
+        _ => true,
+    }
+}

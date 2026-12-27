@@ -313,3 +313,49 @@ priv fn talk(left: std.sync.Mutex<Ports>, right: std.sync.Mutex<Ports>, n: u8) -
     }
     false
 }
+
+test "ephemeral udp port range binds inside bounds, skips busy ports, and fails when exhausted" {
+    provide { std.sys.Host } {
+        // Invalid ranges fail immediately with EINVAL.
+        for bad in [PortRange { min: 0, max: 10 }, PortRange { min: 50000, max: 49999 }] {
+            assert (try validate_port_range(bad)).is_err()
+        }
+
+        // Probe a free loopback port, then occupy it and require a 2-port range to pick the sibling.
+        let probe = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move probe)
+        let base = std.sys.Net.local_port(probe)?
+        let range = if base < 65535 { PortRange { min: base, max: base + 1 } } else { PortRange { min: base - 1, max: base } }
+
+        let ports = open(PortsConfig { udp: [std.sys.SocketAddr.localhost(0)], udp_port_range: .Some(range) })?
+        let bound = udp_addresses(ports)[0].port()
+        assert bound >= range.min && bound <= range.max && bound != base
+
+        // A second open on the same 2-port range has no free port left.
+        let exhausted = try open(PortsConfig { udp: [std.sys.SocketAddr.localhost(0)], udp_port_range: .Some(range) })
+        assert exhausted.is_err()
+        if move exhausted is .Ok(extra) { close(move extra) }
+        close(move ports)
+    }
+}
+
+test "host_interfaces and host_addresses_filtered exclude loopback, unspecified, and link-local addresses" {
+    provide { std.sys.Host, std.Unsafe, IfAddrsSys } {
+        let interfaces = host_interfaces()?
+        assert !interfaces.is_empty()
+        for iface in interfaces {
+            assert !is_unspecified_ip(iface.ip)
+        }
+        for address in host_addresses_filtered(HostFilter {})? {
+            assert address.port() == 0
+            assert !is_loopback_ip(address.ip())
+            assert !is_unspecified_ip(address.ip())
+            assert !is_link_local_ip(address.ip())
+        }
+        for address in host_addresses()? {
+            assert address.port() == 0
+            assert !is_loopback_ip(address.ip())
+            assert !is_unspecified_ip(address.ip())
+        }
+    }
+}

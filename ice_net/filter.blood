@@ -1,0 +1,166 @@
+/// Filter selects which network interfaces, IP addresses, transports, and ports ICE may gather or contact.
+namespace ice_net
+
+/// NetworkType names one combination of transport protocol and IP address family.
+@derive(Copy, Eq, Show)
+pub enum NetworkType {
+    /// Udp4 allows UDP over IPv4.
+    Udp4
+    /// Udp6 allows UDP over IPv6.
+    Udp6
+    /// Tcp4 allows TCP over IPv4.
+    Tcp4
+    /// Tcp6 allows TCP over IPv6.
+    Tcp6
+}
+
+/// HostInterface describes one IP address assigned to a local network interface.
+@derive(Eq, Show)
+pub struct HostInterface {
+    /// name is the operating system interface name, such as eth0 or lo.
+    pub name: str
+    /// ip is the IPv4 or IPv6 address on that interface.
+    pub ip: std.sys.IpAddr
+    /// is_loopback reports whether the interface or address is loopback.
+    pub is_loopback: bool = false
+}
+
+/// HostFilter restricts which local interfaces and addresses host gathering returns.
+pub struct HostFilter {
+    /// include_loopback allows loopback addresses such as 127.0.0.1 and ::1.
+    pub include_loopback: bool = false
+    /// include_link_local allows link-local addresses such as 169.254.0.0/16 and fe80::/10.
+    pub include_link_local: bool = false
+    /// network_types limits allowed transport and IP family combinations. Empty allows all four.
+    pub network_types: Vec<NetworkType> = []
+    /// skip_interfaces excludes interfaces matching any exact name or trailing-wildcard prefix such as docker*.
+    pub skip_interfaces: Vec<str> = []
+    /// allow_interfaces restricts gathering to matching interface names when non-empty.
+    pub allow_interfaces: Vec<str> = []
+    /// skip_ips excludes these exact IP addresses.
+    pub skip_ips: Vec<std.sys.IpAddr> = []
+    /// allow_ips restricts gathering to these exact IP addresses when non-empty.
+    pub allow_ips: Vec<std.sys.IpAddr> = []
+}
+
+/// IpFilter restricts which IP addresses and network types an agent accepts from a remote peer.
+pub struct IpFilter {
+    /// network_types limits allowed transport and IP family combinations. Empty allows all four.
+    pub network_types: Vec<NetworkType> = []
+    /// skip_ips rejects remote candidates with these IP addresses.
+    pub skip_ips: Vec<std.sys.IpAddr> = []
+    /// allow_ips accepts only remote candidates with these IP addresses when non-empty.
+    pub allow_ips: Vec<std.sys.IpAddr> = []
+}
+
+/// PortRange bounds ephemeral UDP port allocation for ICE host sockets, inclusive.
+@derive(Copy, Eq, Show)
+pub struct PortRange {
+    /// min is the lowest port to try, which must be greater than zero.
+    pub min: u16
+    /// max is the highest port to try, which must be at least min.
+    pub max: u16
+}
+
+/// validate_port_range fails with EINVAL unless min is positive and no greater than max.
+pub fn validate_port_range(r: PortRange) fails { std.sys.IoError } {
+    if r.min == 0 || r.min > r.max {
+        fail std.sys.io_of(std.os.EINVAL, "port range ${r.min}-${r.max}")
+    }
+}
+
+/// matches reports whether a transport and IP address belong to this network type.
+pub fn NetworkType.matches(t: NetworkType, transport: ice.Transport, ip: std.sys.IpAddr) -> bool {
+    match t {
+        .Udp4 => transport == .Udp && ip is .V4(_),
+        .Udp6 => transport == .Udp && ip is .V6(_),
+        .Tcp4 => transport == .Tcp && ip is .V4(_),
+        .Tcp6 => transport == .Tcp && ip is .V6(_),
+    }
+}
+
+/// network_types_allow reports whether a list of network types permits a transport and IP address.
+pub fn network_types_allow(types: [NetworkType], transport: ice.Transport, ip: std.sys.IpAddr) -> bool {
+    if types.is_empty() { return true }
+    types.any { kind => kind.matches(transport, ip) }
+}
+
+/// is_loopback_ip reports whether an address is in 127.0.0.0/8 or equals ::1.
+pub fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => v6.hi == 0 && v6.lo == 1,
+    }
+}
+
+/// is_unspecified_ip reports whether an address is 0.0.0.0 or ::.
+pub fn is_unspecified_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.bits() == 0,
+        .V6(v6) => v6.hi == 0 && v6.lo == 0,
+    }
+}
+
+/// is_link_local_ip reports whether an address is in 169.254.0.0/16 or fe80::/10.
+pub fn is_link_local_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let octets = v4.octets()
+            octets[0] == 169 && octets[1] == 254
+        }
+        .V6(v6) => (v6.hi >> 54) == 0x3fa,
+    }
+}
+
+/// pattern_matches reports whether text matches an exact name or a prefix ending with a single *.
+pub fn pattern_matches(pattern: str, text: str) -> bool {
+    if pattern.ends_with("*") {
+        let prefix = pattern[0..pattern.len() - 1]
+        return text.starts_with(prefix)
+    }
+    pattern == text
+}
+
+/// matches_any_pattern reports whether name matches at least one pattern in the list.
+priv fn matches_any_pattern(patterns: [str], name: str) -> bool {
+    patterns.any { pattern => pattern_matches(pattern, name) }
+}
+
+/// allows_interface reports whether a local interface address passes every rule of the filter for a transport.
+pub fn HostFilter.allows_interface(f: HostFilter, iface: HostInterface, transport: ice.Transport) -> bool {
+    // Reject unspecified addresses and apply loopback and link-local defaults.
+    if is_unspecified_ip(iface.ip) { return false }
+    let loopback = iface.is_loopback || is_loopback_ip(iface.ip)
+    if loopback && !f.include_loopback { return false }
+    if is_link_local_ip(iface.ip) && !f.include_link_local { return false }
+
+    // Apply transport and IP family filters.
+    if !network_types_allow(f.network_types, transport, iface.ip) { return false }
+
+    // Apply interface name allow and skip rules.
+    if !f.allow_interfaces.is_empty() && !matches_any_pattern(f.allow_interfaces, iface.name) { return false }
+    if matches_any_pattern(f.skip_interfaces, iface.name) { return false }
+
+    // Apply exact IP allow and skip rules.
+    if !f.allow_ips.is_empty() && !f.allow_ips.contains(iface.ip) { return false }
+    !f.skip_ips.contains(iface.ip)
+}
+
+/// filter_addresses returns unique socket addresses with port 0 for all interfaces that pass the filter.
+pub fn filter_addresses(interfaces: [HostInterface], filter: HostFilter, transport: ice.Transport) -> Vec<std.sys.SocketAddr> {
+    let found: Vec<std.sys.SocketAddr> = []
+    for iface in interfaces {
+        if !filter.allows_interface(iface, transport) { continue }
+        let address = std.sys.SocketAddr.from_ip(iface.ip, 0)
+        if !found.contains(address) { found.push(address) }
+    }
+    found
+}
+
+/// allows_candidate reports whether a remote candidate passes the IP and network-type rules.
+pub fn allows_candidate(f: IpFilter, candidate: ice.Candidate) -> bool {
+    let .Ip(ip) = candidate.address else { return true }
+    if !network_types_allow(f.network_types, candidate.transport, ip) { return false }
+    if !f.allow_ips.is_empty() && !f.allow_ips.contains(ip) { return false }
+    !f.skip_ips.contains(ip)
+}

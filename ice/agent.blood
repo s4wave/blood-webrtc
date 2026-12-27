@@ -35,6 +35,8 @@ pub struct Config {
     pub peer_reflexive_wait: u64 = 1_000_000_000
     /// relay_wait delays the nomination of a relayed candidate.
     pub relay_wait: u64 = 2_000_000_000
+    /// lite runs the agent in ICE lite mode, where it stays controlled and only answers connectivity checks.
+    pub lite: bool = false
 }
 
 /// State is the progress of the connection.
@@ -179,6 +181,11 @@ pub fn Agent.is_controlling(a: Agent) -> bool {
     a.controlling
 }
 
+/// is_lite reports whether this agent runs in ICE lite mode.
+pub fn Agent.is_lite(a: Agent) -> bool {
+    a.config.lite
+}
+
 /// credentials returns our credentials.
 pub fn Agent.credentials(a: Agent) -> Credentials {
     a.local_credentials.clone()
@@ -249,7 +256,8 @@ pub fn Agent.next_deadline(a: Agent) -> Option<u64> {
     if is_active(a) {
         // A selected pair is watched, and its absence has a limit.
         if a.selected is .Some(_) {
-            deadline = std.num.min(deadline, std.num.min(a.keepalive_at, a.consent_at + a.config.consent_timeout))
+            deadline = std.num.min(deadline, a.consent_at + a.config.consent_timeout)
+            if !a.config.lite { deadline = std.num.min(deadline, a.keepalive_at) }
             if a.state == .Connected { deadline = std.num.min(deadline, a.heard_at + a.config.disconnected_timeout) }
         } else {
             deadline = std.num.min(deadline, a.started_at + a.config.checking_timeout)
@@ -267,12 +275,14 @@ priv fn is_active(a: Agent) -> bool {
 
 /// start begins the checks. A second Start without a restart is ignored.
 priv fn start(mut a: Agent, controlling: bool, move remote: Credentials, now: u64) {
-    // The pairs that formed earlier are ready to be checked.
+    // A lite agent stays controlled regardless of the requested role.
     if a.remote_credentials is .Some(_) || a.state == .Failed { return }
     a.remote_credentials = .Some(move remote)
     a.started_at = now
-    set_role(mut a, controlling)
-    for pair in mut a.pairs { pair.check_at = now }
+    set_role(mut a, if a.config.lite { false } else { controlling })
+    if !a.config.lite {
+        for pair in mut a.pairs { pair.check_at = now }
+    }
     change_state(mut a, .Checking)
 }
 

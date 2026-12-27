@@ -52,10 +52,16 @@ priv fn receive_request(mut a: Agent, link: u64, from: std.sys.SocketAddr, messa
     }
     let .Some(at) = add_pair(mut a, local, remote, now) else { return }
     send_answer(mut a, message, link, from)?
-    if is_selected_remote(a, remote) { a.heard_at = now }
+    if is_selected_remote(a, remote) {
+        a.heard_at = now
+        if a.config.lite { a.consent_at = now }
+    }
 
-    // RFC 8445 section 7.3.1.4 checks the pair in return, even when it had failed.
-    if a.pairs[at].state != .Succeeded {
+    // A lite agent accepts the check as proof without sending a triggered check back.
+    if a.config.lite {
+        a.pairs[at].state = .Succeeded
+    } else if a.pairs[at].state != .Succeeded {
+        // RFC 8445 section 7.3.1.4 checks the pair in return, even when it had failed.
         a.pairs[at].checks = 0
         if a.pairs[at].state != .InProgress || a.pairs[at].check_at == std.u64.MAX { a.pairs[at].check_at = now }
         if a.pairs[at].state == .Failed { a.pairs[at].state = .Waiting }
@@ -108,6 +114,15 @@ priv fn receive_failure(mut a: Agent, link: u64, from: std.sys.SocketAddr, messa
 
 /// settle_roles resolves a conflict and reports whether the request still needs an answer.
 priv fn settle_roles(mut a: Agent, message: stun.Message, link: u64, from: std.sys.SocketAddr) -> bool needs { blood_crypto.Native } fails { Error } {
+    // A lite agent stays controlled and asks a controlled peer to switch.
+    if a.config.lite {
+        if (try message.get(stun.ATTR_ICE_CONTROLLED)).is_ok() {
+            send_conflict(mut a, message, link, from)?
+            return false
+        }
+        return true
+    }
+
     // The attribute names the peer's role, which must differ from ours.
     let kind = if a.controlling { stun.ATTR_ICE_CONTROLLING } else { stun.ATTR_ICE_CONTROLLED }
     let .Ok(value) = try message.get(kind) else { return true }

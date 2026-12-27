@@ -33,6 +33,16 @@ pub struct Config {
     pub credentials: Option<ice.Credentials> = .None
     /// waits_to_gather holds the candidates back until gather is called.
     pub waits_to_gather: bool = false
+    /// mdns_mode selects disabled, query-only, or query-and-gather mDNS handling. When none, mdns selects QueryOnly or Disabled.
+    pub mdns_mode: Option<MulticastDnsMode> = .None
+    /// mdns_hostname sets the .local name registered in QueryAndGather mode, or generates one from the session seed when none.
+    pub mdns_hostname: Option<str> = .None
+    /// rewrite_rules rewrites or appends external public IPs on emitted local candidates.
+    pub rewrite_rules: Vec<AddressRewriteRule> = []
+    /// remote_filter rejects remote candidates that fail its IP or network-type rules.
+    pub remote_filter: Option<IpFilter> = .None
+    /// network_types limits which transport and IP family combinations are gathered and accepted. Empty allows all four.
+    pub network_types: Vec<NetworkType> = []
 }
 
 /// Event is what an agent reports to its user.
@@ -182,8 +192,12 @@ pub fn new_credentials() -> ice.Credentials needs { std.sys.Random } fails { Err
 /// local_sockets lists the shared sockets for a new session.
 priv fn local_sockets(p: Ports) -> Vec<LocalSocket> {
     let sockets: Vec<LocalSocket> = []
-    for index in 0..p.udp.len_linear() { sockets.push(LocalSocket { link: .Udp { index }, address: p.udp[index].address }) }
-    for index in 0..p.tcp.len_linear() { sockets.push(LocalSocket { link: .Listener { index }, address: p.tcp[index].address }) }
+    for index in 0..p.udp.len_linear() {
+        sockets.push(LocalSocket { link: .Udp { index }, address: p.udp[index].address, interface_name: p.udp[index].interface_name.clone() })
+    }
+    for index in 0..p.tcp.len_linear() {
+        sockets.push(LocalSocket { link: .Listener { index }, address: p.tcp[index].address, interface_name: p.tcp[index].interface_name.clone() })
+    }
     sockets
 }
 

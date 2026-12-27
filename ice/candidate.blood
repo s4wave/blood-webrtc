@@ -107,6 +107,12 @@ pub fn Candidate.peer_reflexive_priority(c: Candidate) -> u32 {
     type_preference(.PeerReflexive, c.transport) << 24 | c.priority & 0xff_ffff
 }
 
+/// recompute updates foundation and priority after rewriting the address or kind of a candidate.
+pub fn Candidate.recompute(mut c: Candidate) {
+    c.foundation = foundation(c)
+    c.priority = priority(c, 0)
+}
+
 /// is_same_socket reports whether two candidates of one agent stand for the same endpoint.
 priv fn is_same_socket(a: Candidate, b: Candidate) -> bool {
     a.transport == b.transport && a.port == b.port && a.tcp_type == b.tcp_type && a.address == b.address

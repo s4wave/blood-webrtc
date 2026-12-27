@@ -87,12 +87,13 @@ priv enum Action {
 }
 
 /// LocalSocket is a shared socket that a session may use.
-@derive(Copy)
 priv struct LocalSocket {
     /// link names the socket, which is Udp or Listener.
     priv link: Link
     /// address is where it receives.
     priv address: std.sys.SocketAddr
+    /// interface_name is the OS interface name matching address, when known.
+    priv interface_name: Option<str> = .None
 }
 
 /// Offer is a local candidate that a restart offers again.
@@ -127,8 +128,12 @@ priv struct Session {
     priv resolver: mdns.Resolver
     /// is_hidden keeps every address of our own from the peer.
     priv is_hidden: bool
-    /// uses_mdns allows questions to the local network.
-    priv uses_mdns: bool
+    /// mdns_mode controls querying and local .local candidate registration.
+    priv mdns_mode: MulticastDnsMode
+    /// local_mdns_name is the .local hostname registered for local host candidates when gathering with mDNS.
+    priv local_mdns_name: str
+    /// registered_ips lists the local IP addresses currently registered under local_mdns_name.
+    priv registered_ips: Vec<std.sys.IpAddr>
     /// is_mdns_open reports whether the driver has been asked for the socket.
     priv is_mdns_open: bool
     /// uses_active_tcp allows us to open TCP connections to the peer.
@@ -137,6 +142,12 @@ priv struct Session {
     priv sockets: Vec<LocalSocket>
     /// stun_servers lists the servers to ask.
     priv stun_servers: Vec<std.sys.SocketAddr>
+    /// rewrite_rules rewrites or appends external IPs on emitted local candidates.
+    priv rewrite_rules: Vec<AddressRewriteRule>
+    /// remote_filter restricts accepted remote candidates.
+    priv remote_filter: Option<IpFilter>
+    /// network_types limits gathered and accepted transport/family combinations.
+    priv network_types: Vec<NetworkType>
     /// offers lists every local candidate so far.
     priv offers: Vec<Offer>
     /// learned lists the remote addresses that the shared sockets know.
@@ -156,8 +167,16 @@ priv struct Session {
 /// new_session returns a session that has not begun, where each state machine takes one part of the seed.
 priv fn new_session(move config: Config, move sockets: Vec<LocalSocket>, credentials: ice.Credentials, seed: [u8]) -> Session
     needs { blood_crypto.Native } fails { ice.Error } requires seed.len() == seed_bytes(config) {
-    // The agent and the gatherer always exist.
-    let Config { agent: timing, stun_servers, turn_servers, relay_only, mdns: uses_mdns, active_tcp: uses_active_tcp, credentials: _, waits_to_gather } = move config
+    // Unpack configuration and resolve the effective mDNS mode and local hostname.
+    let Config {
+        agent: timing, stun_servers, turn_servers, relay_only, mdns: uses_mdns, active_tcp: uses_active_tcp, credentials: _, waits_to_gather,
+        mdns_mode: raw_mdns_mode, mdns_hostname, rewrite_rules, remote_filter, network_types,
+    } = move config
+    let fallback_mode = if uses_mdns { MulticastDnsMode.QueryOnly } else { MulticastDnsMode.Disabled }
+    let mdns_mode = if relay_only { MulticastDnsMode.Disabled } else { raw_mdns_mode ?? fallback_mode }
+    let local_mdns_name = resolve_mdns_name(mdns_mode, move mdns_hostname, seed[0..16])?
+
+    // Build the ICE agent and STUN gatherer from their slices of the seed.
     let agent = ice.Agent.new(move timing, credentials.clone(), seed[0..SEED_BYTES].to_vec())?
     let gatherer = ice.Gatherer.new(seed[SEED_BYTES..2 * SEED_BYTES].to_vec())
 
@@ -172,9 +191,22 @@ priv fn new_session(move config: Config, move sockets: Vec<LocalSocket>, credent
     }
     Session {
         agent: move agent, gatherer: move gatherer, relays: move relays, resolver: mdns.Resolver.new(), is_hidden: relay_only,
-        uses_mdns: uses_mdns && !relay_only, is_mdns_open: false, uses_active_tcp,
-        sockets: if relay_only { [] } else { sockets }, stun_servers: move stun_servers, offers: [], learned: Set.new(),
+        mdns_mode, local_mdns_name: move local_mdns_name, registered_ips: [], is_mdns_open: false, uses_active_tcp,
+        sockets: if relay_only { [] } else { move sockets }, stun_servers: move stun_servers, rewrite_rules: move rewrite_rules,
+        remote_filter: move remote_filter, network_types: move network_types, offers: [], learned: Set.new(),
         is_gathering: false, deadline: std.u64.MAX, is_over: false, waits_to_gather, actions: [],
+    }
+}
+
+/// resolve_mdns_name validates a configured .local hostname or generates one when gathering with mDNS.
+priv fn resolve_mdns_name(mode: MulticastDnsMode, move configured: Option<str>, seed: [u8]) -> str fails { ice.Error } requires seed.len() >= 16 {
+    if mode != .QueryAndGather { return "" }
+    match move configured {
+        .Some(name) => {
+            if !mdns.is_local(name) { fail .InvalidCandidate }
+            move name
+        }
+        .None => generate_mdns_hostname(seed),
     }
 }
 
@@ -233,7 +265,10 @@ priv fn advance(mut s: Session, move input: Input, is_data: bool, now: u64) need
 priv fn handle(mut s: Session, move input: Input, now: u64) needs { blood_crypto.Native, turn.PasswordHash } fails { ice.Error } {
     match move input {
         .Gather => gather(mut s, now)?,
-        .AddRemote(candidate) => s.agent.apply(.AddRemote { candidate: move candidate }, now)?,
+        .AddRemote(candidate) => {
+            if !allows_remote(s, candidate) { return }
+            s.agent.apply(.AddRemote { candidate: move candidate }, now)?
+        }
         .Start { controlling, remote } => s.agent.apply(.Start { controlling, remote: move remote }, now)?,
         .Restart(local) => {
             // The addresses are still ours, and only their session is new.
@@ -246,10 +281,21 @@ priv fn handle(mut s: Session, move input: Input, now: u64) needs { blood_crypto
         .Packet { link, from, packet } => receive(mut s, link, from, move packet, now)?,
         .Timer => {}
         .Close => {
+            if s.mdns_mode == .QueryAndGather && !s.local_mdns_name.is_empty() {
+                s.resolver.apply(.Unregister { name: s.local_mdns_name.clone() }, now)
+                s.registered_ips.clear()
+            }
             for relay in mut s.relays { relay.client.apply(.Close, now) }
             s.agent.apply(.Close, now)?
         }
     }
+}
+
+/// allows_remote reports whether a signaled remote candidate passes network_types and remote_filter.
+priv fn allows_remote(s: Session, candidate: ice.Candidate) -> bool {
+    if candidate.address is .Ip(ip) && !network_types_allow(s.network_types, candidate.transport, ip) { return false }
+    if s.remote_filter is .Some(filter) && !allows_candidate(filter, candidate) { return false }
+    true
 }
 
 /// gather offers the addresses of the shared sockets and asks every server for more.
@@ -258,24 +304,30 @@ priv fn gather(mut s: Session, now: u64) needs { blood_crypto.Native, turn.Passw
     s.is_gathering = true
     let dialing: Set<std.sys.IpAddr> = Set.new()
     for at in 0..s.sockets.len() {
-        let socket = s.sockets[at]
-        if socket.link is .Udp(_) {
-            offer(mut s, ice.Candidate.from_socket(.Host, .Udp, .None, socket.address), socket.link, now)?
+        let link = s.sockets[at].link
+        let address = s.sockets[at].address
+        if link is .Udp(_) {
+            if network_types_allow(s.network_types, .Udp, address.ip()) {
+                offer(mut s, ice.Candidate.from_socket(.Host, .Udp, .None, address), link, now)?
+            }
             continue
         }
-        offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Passive), socket.address), socket.link, now)?
+        if !network_types_allow(s.network_types, .Tcp, address.ip()) { continue }
+        offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Passive), address), link, now)?
 
         // RFC 6544 section 4.5 gives active candidates port 9, because their real port is not known yet.
-        if s.uses_active_tcp && dialing.insert(socket.address.ip()) {
-            offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Active), socket.address.with_port(9)), .Dialer, now)?
+        if s.uses_active_tcp && dialing.insert(address.ip()) {
+            offer(mut s, ice.Candidate.from_socket(.Host, .Tcp, .Some(.Active), address.with_port(9)), .Dialer, now)?
         }
     }
 
     // A server can answer only sockets of its own address family.
-    for socket in s.sockets {
-        if !(socket.link is .Udp(_)) { continue }
+    for at in 0..s.sockets.len() {
+        let link = s.sockets[at].link
+        let address = s.sockets[at].address
+        if !(link is .Udp(_)) || !network_types_allow(s.network_types, .Udp, address.ip()) { continue }
         for server in s.stun_servers {
-            if server.family() == socket.address.family() { s.gatherer.apply(.Ask { link: link_number(socket.link), server }, now)? }
+            if server.family() == address.family() { s.gatherer.apply(.Ask { link: link_number(link), server }, now)? }
         }
     }
     for relay in mut s.relays { relay.client.apply(.Allocate, now) }

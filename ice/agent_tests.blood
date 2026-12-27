@@ -530,3 +530,67 @@ test "a gatherer reports the mapped address once and gives up on silent servers"
         assert g.take_effects().len() == 4
     }
 }
+
+test "an ice lite agent stays controlled, sends no checks, and connects to a full peer" {
+    provide { blood_crypto.Native } {
+        let n = network(Config {}, Config { lite: true })?
+        n.open(0, 1, .Host, ip4(1, 1, 1000), ip4(1, 1, 1000))?
+        n.open(1, 1, .Host, ip4(1, 2, 2000), ip4(1, 2, 2000))?
+
+        // Even when started as controlling, the lite agent forces controlled mode and sends nothing.
+        n.apply(1, .Start { controlling: true, remote: login(0, 0) })?
+        assert n.agents[1].is_lite()
+        assert !n.agents[1].is_controlling()
+        assert n.sent == 0
+        n.run(SECOND)?
+        assert n.sent == 0
+
+        // The full controlling peer connects, nominates, and exchanges data.
+        n.apply(0, .Start { controlling: true, remote: login(1, 0) })?
+        n.run(2 * SECOND)?
+        assert n.states(0) == [.Checking, .Connected]
+        assert n.states(1) == [.Checking, .Connected]
+        assert n.agree()
+        n.apply(0, .Send { data: [7, 1] })?
+        n.apply(1, .Send { data: [8, 1] })?
+        n.run(3 * SECOND)?
+        assert n.data(1) == [7]
+        assert n.data(0) == [8]
+
+        // Peer keepalives alone keep the lite agent connected past consent_timeout.
+        n.run(45 * SECOND)?
+        assert n.agents[1].state() == .Connected
+        assert n.states(1) == [.Checking, .Connected]
+
+        // Once the peer stops checking, consent expires on the lite agent too.
+        n.down.push(ip4(1, 1, 1000))
+        n.run(85 * SECOND)?
+        assert n.agents[1].state() == .Failed
+    }
+}
+
+test "an ice lite agent sends role conflict to a controlled peer without switching roles" {
+    provide { blood_crypto.Native } {
+        let lite = Agent.new(Config { lite: true }, login(1, 0), Vec.filled(16, 9u8))?
+        lite.apply(.AddLocal { candidate: Candidate.from_socket(.Host, .Udp, .None, ip4(1, 2, 2000)), link: 1 }, 0)?
+        lite.apply(.Start { controlling: false, remote: login(0, 0) }, 0)?
+        let _ = lite.take_effects()
+
+        // A Binding request carrying ICE-CONTROLLED triggers a 487 Role Conflict error.
+        let req = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [3u8; 12])
+        req.add_text(stun.ATTR_USERNAME, "user10:user00")?
+        req.add(stun.ATTR_PRIORITY, be32(100))?
+        req.add(stun.ATTR_ICE_CONTROLLED, be64(0xffff_ffff_ffff_ffff))?
+        req.add_integrity(std.bytes.of_str(login(1, 0).password))?
+        req.add_fingerprint()?
+        lite.apply(.Packet { link: 1, from: ip4(1, 1, 1000), packet: req.into_vec() }, 10)?
+
+        assert !lite.is_controlling()
+        let effects = lite.take_effects()
+        assert effects.len() == 1
+        let .Transmit { packet, .. } = effects[0] else { assert false; return }
+        let reply = stun.Message.decode(packet)?
+        assert reply.kind().class == .Failure
+        assert reply.error_code()?.code == stun.CODE_ROLE_CONFLICT
+    }
+}

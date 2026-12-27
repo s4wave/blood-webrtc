@@ -48,18 +48,64 @@ priv fn carry_agent_effect(mut s: Session, move effect: ice.Effect, now: u64) ->
             other => transmit(mut s, other, to, move packet),
         }
         .Data(packet) => s.actions.push(.Emit { event: .Data { packet: move packet } }),
-        .Gathered(candidate) => s.actions.push(.Emit { event: .Candidate { candidate: move candidate } }),
+        .Gathered(candidate) => emit_gathered(mut s, move candidate, now),
         .Resolve(name) => {
             // The peer decides whether we need the socket at all.
-            if !s.uses_mdns { return false }
-            if !s.is_mdns_open { s.actions.push(.OpenMdns) }
-            s.is_mdns_open = true
+            if s.mdns_mode == .Disabled { return false }
+            ensure_mdns_open(mut s)
             s.resolver.apply(.Query { name: move name }, now)
         }
         .Changed(state) => s.actions.push(.Emit { event: .State { state } }),
         .Selected { local, remote } => s.actions.push(.Emit { event: .Selected { local: move local, remote: move remote } }),
     }
     false
+}
+
+/// emit_gathered applies NAT 1:1 rewrite rules and optional mDNS host masking before emitting local candidates.
+priv fn emit_gathered(mut s: Session, move candidate: ice.Candidate, now: u64) {
+    let iface = local_interface_for(s, candidate)
+    for entry in move rewrite_candidate(candidate, iface, s.rewrite_rules) {
+        let emitted = if !entry.is_rewritten && should_mask_mdns(s, entry.candidate) {
+            mask_with_mdns(mut s, move entry.candidate, now)
+        } else {
+            move entry.candidate
+        }
+        s.actions.push(.Emit { event: .Candidate { candidate: move emitted } })
+    }
+}
+
+/// local_interface_for returns the OS interface name matching a host candidate's IP address, when known.
+priv fn local_interface_for(s: Session, candidate: ice.Candidate) -> Option<str> {
+    let .Ip(ip) = candidate.address else { return .None }
+    for socket in s.sockets {
+        if socket.address.ip() == ip { return socket.interface_name.clone() }
+    }
+    .None
+}
+
+/// should_mask_mdns reports whether a host candidate should be hidden behind the local .local hostname.
+priv fn should_mask_mdns(s: Session, candidate: ice.Candidate) -> bool {
+    if s.mdns_mode != .QueryAndGather || candidate.kind != .Host || s.local_mdns_name.is_empty() { return false }
+    let .Ip(ip) = candidate.address else { return false }
+    !is_loopback_ip(ip)
+}
+
+/// mask_with_mdns registers a candidate's real IP under local_mdns_name and returns the masked candidate.
+priv fn mask_with_mdns(mut s: Session, move candidate: ice.Candidate, now: u64) -> ice.Candidate {
+    if candidate.address is .Ip(ip) && !s.registered_ips.contains(ip) {
+        s.registered_ips.push(ip)
+        s.resolver.apply(.Register { name: s.local_mdns_name.clone(), ips: s.registered_ips.clone() }, now)
+    }
+    ensure_mdns_open(mut s)
+    candidate.address = .Name(s.local_mdns_name.clone())
+    move candidate
+}
+
+/// ensure_mdns_open requests the mDNS socket from the driver once.
+priv fn ensure_mdns_open(mut s: Session) {
+    if s.is_mdns_open { return }
+    s.actions.push(.OpenMdns)
+    s.is_mdns_open = true
 }
 
 /// carry_gather_effect passes on one effect of the gatherer.

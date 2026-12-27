@@ -159,7 +159,7 @@ priv fn add_pair(mut a: Agent, local: u64, remote: u64, now: u64) -> Option<u64>
     if find_pair(a, local, remote) is .Some(at) { return .Some(at) }
     if a.pairs.len() >= MAX_PAIRS { return .None }
     let priority = pair_priority(a.controlling, a.locals[local].candidate.priority, a.remotes[remote].candidate.priority)
-    let wanted = is_active(a) && (a.selected is .None || a.config.nomination == .Aggressive && is_better(a, priority))
+    let wanted = !a.config.lite && is_active(a) && (a.selected is .None || a.config.nomination == .Aggressive && is_better(a, priority))
     let check_at = if wanted { now } else { std.u64.MAX }
     a.pairs.push(Pair { local, remote, priority, state: .Waiting, checks: 0, check_at, nominated: false, round_trip: .None })
     .Some(a.pairs.len() - 1)

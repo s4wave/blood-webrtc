@@ -151,3 +151,17 @@ priv fn named_check(ufrag: str) -> Vec<u8> {
     let _ = message.add_text(stun.ATTR_USERNAME, "${ufrag}:peer") ?? ()
     message.into_vec()
 }
+
+test "recompute updates foundation and priority after rewriting address or type" {
+    let original = Candidate.from_socket(.Host, .Udp, .None, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 5]), 5000))
+    let rewritten = original.clone()
+    rewritten.address = .Ip(std.sys.IpAddr.parse("203.0.113.9")?)
+    rewritten.kind = .ServerReflexive
+    rewritten.recompute()
+    assert rewritten.foundation != original.foundation
+    assert rewritten.priority == priority(rewritten, 0)
+    assert rewritten.priority < original.priority
+    let expected = Candidate.from_socket(.ServerReflexive, .Udp, .None, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 9]), 5000))
+    assert rewritten.foundation == expected.foundation
+    assert rewritten.priority == expected.priority
+}

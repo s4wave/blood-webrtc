@@ -232,3 +232,210 @@ test "frames come out of a stream whole" {
     assert frame.len() == 8 && turn.channel_payload(frame)? == [7, 8]
     assert stream.len() == 1
 }
+
+test "host filter selects ipv4, ipv6, interfaces, and ips" {
+    let lan4 = std.sys.IpAddr.parse("192.0.2.10")?
+    let lan6 = std.sys.IpAddr.parse("2001:db8::10")?
+    let ll6 = std.sys.IpAddr.parse("fe80::1")?
+    let lo4 = std.sys.IpAddr.parse("127.0.0.1")?
+    let lo6 = std.sys.IpAddr.parse("::1")?
+    let docker4 = std.sys.IpAddr.parse("172.17.0.1")?
+    let veth4 = std.sys.IpAddr.parse("10.200.0.2")?
+    let br4 = std.sys.IpAddr.parse("10.201.0.1")?
+    let interfaces: Vec<HostInterface> = [
+        HostInterface { name: "eth0", ip: lan4 },
+        HostInterface { name: "eth0", ip: lan6 },
+        HostInterface { name: "eth0", ip: ll6 },
+        HostInterface { name: "lo", ip: lo4, is_loopback: true },
+        HostInterface { name: "lo", ip: lo6, is_loopback: true },
+        HostInterface { name: "docker0", ip: docker4 },
+        HostInterface { name: "veth123", ip: veth4 },
+        HostInterface { name: "br-abc", ip: br4 },
+    ]
+
+    // Skip container bridges and keep both IPv4 and IPv6 LAN addresses.
+    let clean = filter_addresses(interfaces, HostFilter { skip_interfaces: ["docker*", "veth*", "br-*"] }, .Udp)
+    assert clean == [std.sys.SocketAddr.from_ip(lan4, 0), std.sys.SocketAddr.from_ip(lan6, 0)]
+
+    // Network type Udp6 keeps only IPv6 addresses.
+    let only6 = filter_addresses(interfaces, HostFilter { network_types: [.Udp6], skip_interfaces: ["docker*"] }, .Udp)
+    assert only6 == [std.sys.SocketAddr.from_ip(lan6, 0)]
+
+    // Allow-list on interface and include_loopback/include_link_local include expected addresses.
+    let eth_all = filter_addresses(interfaces, HostFilter { allow_interfaces: ["eth0"], include_link_local: true }, .Udp)
+    assert eth_all == [std.sys.SocketAddr.from_ip(lan4, 0), std.sys.SocketAddr.from_ip(lan6, 0), std.sys.SocketAddr.from_ip(ll6, 0)]
+    let with_lo = filter_addresses(interfaces, HostFilter { allow_interfaces: ["lo"], include_loopback: true }, .Udp)
+    assert with_lo == [std.sys.SocketAddr.from_ip(lo4, 0), std.sys.SocketAddr.from_ip(lo6, 0)]
+
+    // Exact IP skip and allow rules override interface matches.
+    let skipped_ip = filter_addresses(interfaces, HostFilter { allow_interfaces: ["eth0"], skip_ips: [lan4] }, .Udp)
+    assert skipped_ip == [std.sys.SocketAddr.from_ip(lan6, 0)]
+    let allowed_ip = filter_addresses(interfaces, HostFilter { allow_ips: [docker4] }, .Udp)
+    assert allowed_ip == [std.sys.SocketAddr.from_ip(docker4, 0)]
+}
+
+test "session filters gathered and remote candidates by network type and ip" {
+    provide { blood_crypto.Native, TestHash } {
+        let v6_host = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("2001:db8::5")?, 4001)
+        let seed = Vec.filled(seed_bytes(Config {}), 1u8)
+        let sockets: Vec<LocalSocket> = [
+            LocalSocket { link: .Udp { index: 0 }, address: HOST, interface_name: .Some("eth0") },
+            LocalSocket { link: .Udp { index: 1 }, address: v6_host, interface_name: .Some("eth0") },
+        ]
+        let s = new_session(
+            Config {
+                network_types: [.Udp6],
+                remote_filter: .Some(IpFilter { skip_ips: [v6_host.ip()] }),
+            },
+            move sockets,
+            login("mine"),
+            seed,
+        )?
+        step(mut s, .Gather, 0)
+        let gathered = hear(mut s)
+        let candidates: Vec<ice.Candidate> = []
+        for event in gathered.events {
+            if event is .Candidate(c) { candidates.push(c.clone()) }
+        }
+        assert candidates.len() == 1 && candidates[0].address == .Ip(v6_host.ip())
+
+        // Remote IPv4 and skipped IPv6 are dropped while another IPv6 remote is accepted.
+        let allowed_v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("2001:db8::9")?, 5000)
+        step(mut s, .Start { controlling: true, remote: login("peer") }, 0)
+        step(mut s, .AddRemote { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, OUTSIDE) }, 0)
+        step(mut s, .AddRemote { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, v6_host) }, 0)
+        step(mut s, .AddRemote { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, allowed_v6) }, 0)
+        let checked = hear(mut s)
+        assert checked.sent.len() == 1 && checked.sent[0].1 == allowed_v6
+    }
+}
+
+test "mdns query and gather masks host candidates, answers queries, and unregisters on close" {
+    provide { blood_crypto.Native, TestHash } {
+        let v6_host = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("2001:db8::7")?, 4002)
+        let seed = Vec.filled(seed_bytes(Config {}), 5u8)
+        let sockets: Vec<LocalSocket> = [
+            LocalSocket { link: .Udp { index: 0 }, address: HOST },
+            LocalSocket { link: .Udp { index: 1 }, address: v6_host },
+        ]
+        let s = new_session(
+            Config { mdns_mode: .Some(.QueryAndGather), mdns_hostname: .Some("node.local") },
+            move sockets,
+            login("mine"),
+            seed,
+        )?
+        step(mut s, .Gather, 0)
+        let gathered = hear(mut s)
+        assert gathered.others == [Action.OpenMdns]
+        let names: Vec<ice.Address> = []
+        for event in gathered.events {
+            if event is .Candidate(c) { names.push(c.address.clone()) }
+        }
+        assert names == [.Name("node.local"), .Name("node.local")]
+
+        // A peer querying node.local receives valid A and AAAA answers with both local addresses.
+        let peer_mdns = mdns.Resolver.new()
+        peer_mdns.apply(.Query { name: "node.local" }, 0)
+        let query_pkt: Vec<u8> = []
+        for effect in move peer_mdns.take_effects() {
+            if effect is .Multicast(p) { query_pkt = move p }
+        }
+        step(mut s, .Packet { link: .Mdns, from: SERVER.with_port(mdns.PORT), packet: query_pkt.clone() }, 1)
+        let answered = hear(mut s)
+        assert answered.sent.len() == 2
+        let resolved_ips: Vec<std.sys.IpAddr> = []
+        for (_, _, packet) in answered.sent {
+            let reader = mdns.Resolver.new()
+            reader.apply(.Query { name: "node.local" }, 0)
+            let _ = reader.take_effects()
+            reader.apply(.Packet { from: HOST.with_port(mdns.PORT), packet: packet.clone() }, 2)
+            for effect in reader.take_effects() {
+                if effect is .Resolved { ip, .. } { resolved_ips.push(ip) }
+            }
+        }
+        assert resolved_ips.contains(HOST.ip()) && resolved_ips.contains(v6_host.ip())
+
+        // Closing unregisters node.local so further queries stay silent.
+        step(mut s, .Close, 3)
+        let _ = hear(mut s)
+        assert s.registered_ips.is_empty()
+
+        // Invalid custom hostname is rejected.
+        let bad_seed = Vec.filled(seed_bytes(Config {}), 2u8)
+        let bad = try new_session(Config { mdns_mode: .Some(.QueryAndGather), mdns_hostname: .Some("not-local.example") }, [], login("mine"), bad_seed)
+        assert bad.is_err()
+
+        // Generated hostname is a valid UUID-shaped .local name.
+        let auto_name = generate_mdns_hostname(Vec.filled(16, 0xabu8))
+        assert mdns.is_local(auto_name) && auto_name.ends_with(".local") && auto_name.len() == 42
+    }
+}
+
+test "relay_only overrides mdns query and gather mode" {
+    provide { blood_crypto.Native, TestHash } {
+        let s = new_test_session(Config { mdns_mode: .Some(.QueryAndGather), mdns_hostname: .Some("hidden.local"), relay_only: true })?
+        step(mut s, .Gather, 0)
+        let heard = hear(mut s)
+        assert heard.others.is_empty() && heard.sent.is_empty()
+    }
+}
+
+test "nat 1to1 rules rewrite host or append srflx candidates without masking rewritten ips" {
+    provide { blood_crypto.Native, TestHash } {
+        let public4 = std.sys.IpAddr.parse("203.0.113.42")?
+        let seed = Vec.filled(seed_bytes(Config {}), 7u8)
+        let sockets_host: Vec<LocalSocket> = [LocalSocket { link: .Udp { index: 0 }, address: HOST, interface_name: .Some("eth0") }]
+        let sockets_srflx: Vec<LocalSocket> = [LocalSocket { link: .Udp { index: 0 }, address: HOST, interface_name: .Some("eth0") }]
+
+        // Host Replace mode rewrites the emitted candidate and skips mDNS masking for it.
+        let s_host = new_session(
+            Config {
+                mdns_mode: .Some(.QueryAndGather),
+                mdns_hostname: .Some("local.local"),
+                rewrite_rules: nat_1to1_rules([public4], .Host),
+            },
+            move sockets_host,
+            login("mine"),
+            seed.clone(),
+        )?
+        step(mut s_host, .Gather, 0)
+        let h_heard = hear(mut s_host)
+        assert h_heard.others.is_empty()
+        let h_cands: Vec<ice.Candidate> = []
+        for event in h_heard.events { if event is .Candidate(c) { h_cands.push(c.clone()) } }
+        assert h_cands.len() == 1 && h_cands[0].kind == .Host && h_cands[0].address == .Ip(public4) && h_cands[0].port == HOST.port()
+
+        // ServerReflexive Append mode keeps the original Host (mDNS-masked) and appends a srflx candidate with raddr/rport.
+        let s_srflx = new_session(
+            Config {
+                mdns_mode: .Some(.QueryAndGather),
+                mdns_hostname: .Some("local.local"),
+                rewrite_rules: nat_1to1_rules([public4], .ServerReflexive),
+            },
+            move sockets_srflx,
+            login("mine"),
+            seed,
+        )?
+        step(mut s_srflx, .Gather, 0)
+        let srflx_cands: Vec<ice.Candidate> = []
+        for event in hear(mut s_srflx).events { if event is .Candidate(c) { srflx_cands.push(c.clone()) } }
+        assert srflx_cands.len() == 2
+        assert srflx_cands[0].kind == .Host && srflx_cands[0].address == .Name("local.local")
+        assert srflx_cands[1].kind == .ServerReflexive && srflx_cands[1].address == .Ip(public4)
+        assert srflx_cands[1].related == .Some(ice.Related { address: HOST.ip().text(), port: HOST.port() })
+    }
+}
+
+test "address rewrite rule respects interface and local ip selectors and address family" {
+    let local4 = HOST.ip()
+    let ext4 = std.sys.IpAddr.parse("198.51.100.7")?
+    let ext6 = std.sys.IpAddr.parse("2001:db8::99")?
+    let cand = ice.Candidate.from_socket(.Host, .Udp, .None, HOST)
+    let rules: Vec<AddressRewriteRule> = [
+        AddressRewriteRule { external: [ext6, ext4], local: .Some(local4), interfaces: ["eth*"], as_type: .Some(.Host), mode: .Replace },
+    ]
+    let skipped = rewrite_candidate(cand, .Some("docker0"), rules)
+    assert skipped.len() == 1 && !skipped[0].is_rewritten && skipped[0].candidate.address == .Ip(local4)
+    let matched = rewrite_candidate(cand, .Some("eth0"), rules)
+    assert matched.len() == 1 && matched[0].is_rewritten && matched[0].candidate.address == .Ip(ext4)
+}

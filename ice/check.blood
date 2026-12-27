@@ -21,6 +21,9 @@ priv struct Pending {
 
 /// run_checks sends every check that is due and the keepalive of the selected pair.
 priv fn run_checks(mut a: Agent, now: u64) needs { blood_crypto.Native } fails { Error } {
+    // A lite agent never initiates checks or keepalives.
+    if a.config.lite { return }
+
     // Forget the checks that nobody will answer.
     a.pending.retain { pending => now < pending.sent_at + PENDING_TIMEOUT }
 

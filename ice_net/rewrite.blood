@@ -1,0 +1,135 @@
+/// Rewrite holds multicast DNS modes and NAT 1:1 address rewrite rules for emitted local candidates.
+namespace ice_net
+
+/// MulticastDnsMode controls how an agent handles .local hostnames over multicast DNS.
+@derive(Copy, Eq, Show)
+pub enum MulticastDnsMode {
+    /// Disabled neither queries remote .local names nor masks local host candidates.
+    Disabled
+    /// QueryOnly resolves remote .local names without masking local host candidates.
+    QueryOnly
+    /// QueryAndGather masks local host candidates behind a .local name and resolves remote .local names.
+    QueryAndGather
+}
+
+/// AddressRewriteMode says whether a rewrite rule replaces a candidate or adds a rewritten copy.
+@derive(Copy, Eq, Show)
+pub enum AddressRewriteMode {
+    /// Replace substitutes the rewritten candidate in place of the original.
+    Replace
+    /// Append keeps the original candidate and emits each rewritten copy after it.
+    Append
+}
+
+/// AddressRewriteRule rewrites or duplicates local candidates with external public IP addresses.
+@derive(Eq, Show)
+pub struct AddressRewriteRule {
+    /// external lists the public IP addresses to substitute or append.
+    pub external: Vec<std.sys.IpAddr>
+    /// local restricts the rule to candidates with this local IP, or matches any IP of the same family when none.
+    pub local: Option<std.sys.IpAddr> = .None
+    /// interfaces restricts the rule to candidates gathered on matching interface names when non-empty.
+    pub interfaces: Vec<str> = []
+    /// candidate_types lists candidate types matched by this rule. Empty matches Host only.
+    pub candidate_types: Vec<ice.CandidateType> = []
+    /// as_type overrides the emitted candidate type, or preserves the original type when none.
+    pub as_type: Option<ice.CandidateType> = .None
+    /// mode chooses whether to replace the original candidate or append rewritten copies.
+    pub mode: AddressRewriteMode = AddressRewriteMode.Replace
+}
+
+/// Rewritten is one candidate emitted after applying rewrite rules, along with whether any rule changed it.
+priv struct Rewritten {
+    /// candidate is the candidate to signal.
+    priv candidate: ice.Candidate
+    /// is_rewritten reports whether a rule produced or modified this candidate.
+    priv is_rewritten: bool
+}
+
+/// nat_1to1_rules builds rewrite rules matching Pion SetNAT1To1IPs for Host or ServerReflexive candidates.
+pub fn nat_1to1_rules(ips: [std.sys.IpAddr], candidate_type: ice.CandidateType) -> Vec<AddressRewriteRule> {
+    let mode = if candidate_type == .ServerReflexive { AddressRewriteMode.Append } else { AddressRewriteMode.Replace }
+    [
+        AddressRewriteRule {
+            external: ips.to_vec(),
+            candidate_types: [.Host],
+            as_type: .Some(candidate_type),
+            mode,
+        },
+    ]
+}
+
+/// rewrite_candidate applies the first matching rewrite rule to a candidate, or leaves it unchanged.
+priv fn rewrite_candidate(candidate: ice.Candidate, iface: Option<str>, rules: [AddressRewriteRule]) -> Vec<Rewritten> {
+    // Only candidates with concrete IP addresses can match address rewrite rules.
+    let .Ip(orig_ip) = candidate.address else { return [Rewritten { candidate: candidate.clone(), is_rewritten: false }] }
+    for rule in rules {
+        if !rule_matches(rule, candidate.kind, orig_ip, iface) { continue }
+        let emitted = apply_rule(candidate, orig_ip, rule)
+        if !emitted.is_empty() { return emitted }
+    }
+    [Rewritten { candidate: candidate.clone(), is_rewritten: false }]
+}
+
+/// rule_matches reports whether a rewrite rule applies to a candidate's type, address, and interface.
+priv fn rule_matches(rule: AddressRewriteRule, kind: ice.CandidateType, orig_ip: std.sys.IpAddr, iface: Option<str>) -> bool {
+    // Check candidate type, optional local IP, and optional interface pattern list.
+    let type_ok = if rule.candidate_types.is_empty() { kind == .Host } else { rule.candidate_types.contains(kind) }
+    if !type_ok { return false }
+    if rule.local is .Some(local_ip) && local_ip != orig_ip { return false }
+    if !rule.interfaces.is_empty() {
+        let .Some(name) = iface else { return false }
+        if !matches_any_pattern(rule.interfaces, name) { return false }
+    }
+    true
+}
+
+/// apply_rule produces the emitted candidates for one matching rule, skipping external IPs of another family.
+priv fn apply_rule(orig: ice.Candidate, orig_ip: std.sys.IpAddr, rule: AddressRewriteRule) -> Vec<Rewritten> {
+    // Build rewritten candidates for every matching-family external IP.
+    let rewritten: Vec<Rewritten> = []
+    for ext_ip in rule.external {
+        if (ext_ip is .V4(_)) != (orig_ip is .V4(_)) { continue }
+        let next = orig.clone()
+        next.address = .Ip(ext_ip)
+        if rule.as_type is .Some(kind) {
+            if kind == .ServerReflexive && orig.kind == .Host {
+                next.related = .Some(ice.Related { address: orig_ip.text(), port: orig.port })
+            }
+            next.kind = kind
+        }
+        next.recompute()
+        rewritten.push(Rewritten { candidate: move next, is_rewritten: true })
+    }
+
+    // Return original plus copies in Append mode, or only the rewritten candidates in Replace mode.
+    if rewritten.is_empty() { return [] }
+    if rule.mode == .Replace { return rewritten }
+    let out: Vec<Rewritten> = [Rewritten { candidate: orig.clone(), is_rewritten: false }]
+    for entry in move rewritten { out.push(move entry) }
+    out
+}
+
+/// HEX_DIGITS maps a 4-bit nibble to its lowercase hexadecimal character.
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+/// generate_mdns_hostname builds a deterministic RFC 4122 version 4 UUID .local name from 16 or more seed bytes.
+pub fn generate_mdns_hostname(seed: [u8]) -> str requires seed.len() >= 16 {
+    // Set the RFC 4122 version 4 and variant 10xx bits.
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { raw[i] = seed[i] }
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+
+    // Format as 8-4-4-4-12 lowercase hex followed by .local.
+    let out = ""
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let hi = (raw[i] >> 4).to_u64()
+        let lo = (raw[i] & 0x0f).to_u64()
+        out.push(HEX_DIGITS[hi..hi + 1])
+        out.push(HEX_DIGITS[lo..lo + 1])
+    }
+    out.push(".local")
+    out
+}

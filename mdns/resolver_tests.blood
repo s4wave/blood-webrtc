@@ -138,3 +138,324 @@ test "hostile packets fail instead of looping or reading past the end" {
     assert decode_message(answer)?.answers.len() == 1
     for end in 0..answer.len() { assert (try decode_message(answer[0..end])).is_err() }
 }
+
+/// filler returns a label of the given length.
+priv fn filler(n: u64) -> str {
+    std.text.join(Vec.filled(n, "a"), "")
+}
+
+/// question_packet returns a query that asks for one name and kind.
+priv fn question_packet(name: str, kind: u16, unicast: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 0, 1, 0)
+    push_question(mut out, Question { name: name.clone(), kind, unicast })
+    out.into_vec()
+}
+
+/// answer_packet returns a response with one A record for a name.
+priv fn answer_packet(name: str, ip: [u8; 4]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 0x8400, 0, 1)
+    push_name(mut out, name)
+    out.push_u16_be(TYPE_A)
+    out.push_u16_be(CLASS_IN)
+    out.push_u32_be(120)
+    out.push_u16_be(4)
+    for byte in ip { out.push_byte(byte) }
+    out.into_vec()
+}
+
+/// header returns a DNS message holding only a header.
+priv fn header(counts: (u16, u16)) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 0, counts.0, counts.1)
+    out.into_vec()
+}
+
+test "a local name may be up to 253 characters and labels up to 63" {
+    assert is_local("${filler(63)}.local")
+    assert !is_local("${filler(64)}.local")
+    let base = "${filler(63)}.${filler(63)}.${filler(63)}"
+    assert base.len() == 191
+    let at_limit = "${base}.${filler(55)}.local"
+    assert at_limit.len() == 253 && is_local(at_limit)
+    let over = "${base}.${filler(55)}a.local"
+    assert over.len() == 254 && !is_local(over)
+}
+
+test "empty labels and trailing dots are refused or dropped" {
+    for name in ["", ".", "local", ".local", "a..local", "host.local.."] {
+        assert !is_local(name)
+    }
+    assert is_local("HOST.LOCAL.")
+    assert is_local("Host.Local")
+    assert is_local("a.local")
+}
+
+test "a header shorter than twelve bytes is not a message" {
+    for size in 0..HEADER_SIZE {
+        let out = std.bytes.Bytes.new()
+        for _ in 0..size { out.push_byte(0) }
+        let packet = out.into_vec()
+        assert packet.len() == size
+        assert (try decode_message(packet)).is_err()
+    }
+}
+
+test "the opcode and reserved flag bits are refused, others are read" {
+    for flags in [0x4000u16, 0x2000, 0x1000, 0x0800, 0x0008, 0x0004, 0x0002, 0x0001, 0x7fff, 0x780f] {
+        let out = std.bytes.Bytes.new()
+        push_header(mut out, 0, flags, 0, 0)
+        assert (try decode_message(out.into_vec())).is_err()
+    }
+
+    // The remaining flag bits and the response bit are read rather than refused.
+    for flags in [0x0400u16, 0x0200, 0x0100, 0x0080, 0x8000] {
+        let out = std.bytes.Bytes.new()
+        push_header(mut out, 7, flags, 0, 0)
+        assert (try decode_message(out.into_vec())) is .Ok(_)
+    }
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 7, 0x8400, 0, 0)
+    let message = decode_message(out.into_vec())?
+    assert message.is_response && message.id == 7
+}
+
+test "more than sixty four questions and answers together are refused" {
+    for counts in [(65u16, 0u16), (0, 65), (40, 25), (64, 1), (65535, 65535)] {
+        assert (try decode_message(header(counts))).is_err()
+    }
+
+    // Sixty four questions with bodies are read, and one more is refused.
+    let full = std.bytes.Bytes.new()
+    push_header(mut full, 0, 0, 64, 0)
+    for _ in 0..64 { push_question(mut full, Question { name: "a.local", kind: TYPE_A, unicast: false }) }
+    assert decode_message(full.view_of())?.questions.len() == 64
+    let over = std.bytes.Bytes.new()
+    push_header(mut over, 0, 0, 65, 0)
+    for _ in 0..65 { push_question(mut over, Question { name: "a.local", kind: TYPE_A, unicast: false }) }
+    assert (try decode_message(over.into_vec())).is_err()
+}
+
+test "questions of other kinds and classes are skipped" {
+    let other_kind = decode_message(question_packet("a.local", 16, false))?
+    assert other_kind.questions.is_empty()
+    let other_class = std.bytes.Bytes.new()
+    push_header(mut other_class, 0, 0, 1, 0)
+    push_name(mut other_class, "a.local")
+    other_class.push_u16_be(TYPE_A)
+    other_class.push_u16_be(2)
+    assert decode_message(other_class.into_vec())?.questions.is_empty()
+    let unicast = decode_message(question_packet("a.local", TYPE_A, true))?
+    assert unicast.questions.len() == 1 && unicast.questions[0].unicast
+    let aaaa = decode_message(question_packet("a.local", TYPE_AAAA, false))?
+    assert aaaa.questions.len() == 1 && aaaa.questions[0].kind == TYPE_AAAA
+}
+
+test "answer records of another class or size are skipped" {
+    let ok = decode_message(answer_packet("a.local", [192, 0, 2, 5]))?
+    assert ok.answers == [Record { name: "a.local", ip: host(5, 0).ip() }]
+
+    let with_top = std.bytes.Bytes.new()
+    push_header(mut with_top, 0, 0x8400, 0, 1)
+    push_name(mut with_top, "a.local")
+    with_top.push_u16_be(TYPE_A)
+    with_top.push_u16_be(CLASS_IN | TOP_BIT)
+    with_top.push_u32_be(120)
+    with_top.push_u16_be(4)
+    with_top.push_bytes([192, 0, 2, 5])
+    assert decode_message(with_top.into_vec())?.answers.len() == 1
+
+    for tail in [[0u8, 0, 0, 0, 0], [0, 0, 0, 0, 1]] {
+        let short = std.bytes.Bytes.new()
+        push_header(mut short, 0, 0x8400, 0, 1)
+        push_name(mut short, "a.local")
+        short.push_u16_be(TYPE_A)
+        short.push_u16_be(CLASS_IN)
+        short.push_u32_be(120)
+        for byte in tail { short.push_byte(byte) }
+        assert decode_message(short.into_vec())?.answers.is_empty()
+    }
+
+    let aaaa_short = std.bytes.Bytes.new()
+    push_header(mut aaaa_short, 0, 0x8400, 0, 1)
+    push_name(mut aaaa_short, "a.local")
+    aaaa_short.push_u16_be(TYPE_AAAA)
+    aaaa_short.push_u16_be(CLASS_IN)
+    aaaa_short.push_u32_be(120)
+    aaaa_short.push_u16_be(4)
+    aaaa_short.push_bytes([1, 2, 3, 4])
+    assert decode_message(aaaa_short.into_vec())?.answers.is_empty()
+}
+
+test "a name that runs past the end or too long is refused" {
+    let cut = std.bytes.Bytes.new()
+    push_header(mut cut, 0, 0, 1, 0)
+    cut.push_bytes([3, 97, 98, 99])
+    assert (try decode_message(cut.into_vec())).is_err()
+
+    let long = filler(63)
+    let many = std.text.join([long.clone(), long.clone(), long.clone(), long.clone(), long].to_vec(), ".")
+    assert many.len() == 319
+    let over = std.bytes.Bytes.new()
+    push_header(mut over, 0, 0, 1, 0)
+    push_name(mut over, many)
+    over.push_u16_be(TYPE_A)
+    over.push_u16_be(CLASS_IN)
+    assert (try decode_message(over.into_vec())).is_err()
+}
+
+test "the resolver ignores a duplicate query and a malformed packet" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "a.local" }, 0)
+    r.apply(.Query { name: "A.LOCAL." }, 0)
+    let effects = r.take_effects()
+    assert effects.len() == 1
+    let .Multicast { packet } = effects[0] else { assert false; return }
+    let question = decode_message(packet)?
+    assert question.questions.len() == 2 && question.questions[0].name == "a.local"
+
+    let clean = Resolver.new()
+    clean.apply(.Register { name: "a.local", ips: [host(1, 0).ip()] }, 0)
+    clean.apply(.Packet { from: host(2, PORT), packet: [1, 2, 3] }, 0)
+    assert clean.take_effects().is_empty()
+    assert clean.next_deadline() == .None
+}
+
+test "a query for another domain is refused at once" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "example.org" }, 0)
+    assert r.take_effects() == [.Unresolved { name: "example.org" }]
+    assert r.next_deadline() == .None
+}
+
+test "a second response after the first is ignored" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "a.local" }, 0)
+    let _ = r.take_effects()
+    let response = answer_packet("a.local", [192, 0, 2, 7])
+    r.apply(.Packet { from: host(2, PORT), packet: response.clone() }, 0)
+    assert r.take_effects() == [.Resolved { name: "a.local", ip: host(7, 0).ip() }]
+    r.apply(.Packet { from: host(2, PORT), packet: response }, 0)
+    assert r.take_effects().is_empty()
+    assert r.next_deadline() == .None
+    r.apply(.Timer, QUERY_TIMEOUT + SECOND)
+    assert r.take_effects().is_empty()
+}
+
+test "an answer for another name leaves the query waiting" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "a.local" }, 0)
+    let _ = r.take_effects()
+    r.apply(.Packet { from: host(2, PORT), packet: answer_packet("b.local", [192, 0, 2, 7]) }, 0)
+    assert r.take_effects().is_empty()
+    assert r.next_deadline() is .Some(_)
+}
+
+test "a registration replaces the addresses of the same name" {
+    let r = Resolver.new()
+    r.apply(.Register { name: "Host.LOCAL.", ips: [host(1, 0).ip()] }, 0)
+    r.apply(.Register { name: "host.local", ips: [host(2, 0).ip()] }, 0)
+    r.apply(.Packet { from: host(3, PORT), packet: question_packet("host.local", TYPE_A, false) }, 0)
+    let effects = r.take_effects()
+    assert effects.len() == 1
+    let .Multicast { packet } = effects[0] else { assert false; return }
+    assert decode_message(packet)?.answers[0].ip == host(2, 0).ip()
+    r.apply(.Unregister { name: "HOST.local." }, 0)
+    r.apply(.Packet { from: host(3, PORT), packet: question_packet("host.local", TYPE_A, false) }, 0)
+    assert r.take_effects().is_empty()
+}
+
+test "a registration of another domain is never answered" {
+    let r = Resolver.new()
+    r.apply(.Register { name: "example.org", ips: [host(1, 0).ip()] }, 0)
+    r.apply(.Packet { from: host(2, PORT), packet: question_packet("example.org", TYPE_A, false) }, 0)
+    assert r.take_effects().is_empty()
+}
+
+test "a unicast question is answered directly even on the mdns port" {
+    let r = Resolver.new()
+    r.apply(.Register { name: "a.local", ips: [host(1, 0).ip()] }, 0)
+    r.apply(.Packet { from: host(2, PORT), packet: question_packet("a.local", TYPE_A, true) }, 0)
+    let effects = r.take_effects()
+    assert effects.len() == 1 && effects[0] is .Unicast { to: _, packet: _ }
+    r.apply(.Packet { from: host(2, PORT), packet: question_packet("a.local", TYPE_A, false) }, 0)
+    assert r.take_effects()[0] is .Multicast { packet: _ }
+}
+
+test "a client on another port hears a legacy answer" {
+    let r = Resolver.new()
+    r.apply(.Register { name: "a.local", ips: [host(1, 0).ip()] }, 0)
+    r.apply(.Packet { from: host(2, 40000), packet: question_packet("a.local", TYPE_A, false) }, 0)
+    let effects = r.take_effects()
+    assert effects.len() == 1
+    let .Unicast { to, packet } = effects[0] else { assert false; return }
+    assert to == host(2, 40000)
+    let message = decode_message(packet)?
+    assert message.questions.len() == 1 && message.answers.len() == 1
+}
+
+test "a registration with only one address family answers only that family" {
+    let v6 = std.sys.IpAddr.parse("2001:db8::1")?
+    let only6 = Resolver.new()
+    only6.apply(.Register { name: "a.local", ips: [v6] }, 0)
+    only6.apply(.Packet { from: host(2, PORT), packet: encode_query("a.local", false) }, 0)
+    let effects = only6.take_effects()
+    assert effects.len() == 1
+    let .Multicast { packet } = effects[0] else { assert false; return }
+    assert decode_message(packet)?.answers == [Record { name: "a.local", ip: v6 }]
+    only6.apply(.Packet { from: host(2, PORT), packet: question_packet("a.local", TYPE_A, false) }, 0)
+    assert only6.take_effects().is_empty()
+}
+
+test "the name cap accepts the last slot and refuses the next" {
+    let r = Resolver.new()
+    for i in 0..MAX_QUERIES { r.apply(.Query { name: "h${i}.local" }, 0) }
+    assert r.take_effects().len() == MAX_QUERIES
+    r.apply(.Query { name: "extra.local" }, 0)
+    assert r.take_effects() == [.Unresolved { name: "extra.local" }]
+    r.apply(.Timer, SECOND)
+    assert r.take_effects().len() == MAX_QUERIES
+}
+
+test "a timer before the next question sends nothing" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "a.local" }, 0)
+    let _ = r.take_effects()
+    r.apply(.Timer, SECOND - 1)
+    assert r.take_effects().is_empty()
+    r.apply(.Timer, SECOND)
+    let effects = r.take_effects()
+    assert effects.len() == 1 && effects[0] is .Multicast { packet: _ }
+}
+
+test "a response ends only the query that names the record" {
+    let r = Resolver.new()
+    r.apply(.Query { name: "a.local" }, 0)
+    r.apply(.Query { name: "b.local" }, 0)
+    let _ = r.take_effects()
+    r.apply(.Packet { from: host(2, PORT), packet: answer_packet("a.local", [192, 0, 2, 7]) }, 0)
+    assert r.take_effects() == [.Resolved { name: "a.local", ip: host(7, 0).ip() }]
+    assert r.next_deadline() is .Some(_)
+}
+
+test "compressed names longer than a direct pointer are followed" {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 0x8400, 1, 2)
+    push_question(mut out, Question { name: "a.local", kind: TYPE_A, unicast: false })
+    out.push_bytes([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 10, 0, 1, 0])
+    out.push_bytes([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 0, 2, 5])
+    let message = decode_message(out.view_of())?
+    assert message.answers == [Record { name: "a.local", ip: host(5, 0).ip() }]
+    assert message.questions.len() == 1
+}
+
+test "a name that ends early leaves the question type to the next bytes" {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 0, 1, 0)
+    out.push_byte(0)
+    out.push_u16_be(TYPE_A)
+    out.push_u16_be(CLASS_IN)
+    let message = decode_message(out.into_vec())?
+    assert message.questions.len() == 1 && message.questions[0].name == ""
+}

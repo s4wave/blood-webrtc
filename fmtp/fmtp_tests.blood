@@ -108,3 +108,92 @@ test "omitted clock rates and channels follow the codec" {
     assert default_clock_rate("audio/multiopus") == 90000 && default_channels("audio/multiopus") == 1
     assert default_clock_rate("video/vp8") == 90000 && default_channels("video/vp8") == 0
 }
+
+test "an empty parameter line still yields one empty key" {
+    assert Parameters.parse("").len() == 1
+    assert Parameters.parse(";;").len() == 1
+    let p = Parameters.parse("=v")
+    assert p.get("") == .Some("v")
+    assert Parameters.parse("k").get("k") == .Some("")
+    assert Parameters.parse("k=").get("k") == .Some("")
+    assert Parameters.parse("k=a=b").get("k") == .Some("a=b")
+    assert Parameters.parse("k=v;").len() == 2
+}
+
+test "parameter lookups are exact and values may hold any case" {
+    let p = Parameters.parse("k=v")
+    assert p.get("K").is_none()
+    assert p.get("k") == .Some("v")
+    assert Parameters.parse("k=V").agrees(Parameters.parse("K=v"))
+    assert !Parameters.parse("k=1").agrees(Parameters.parse("k=2"))
+    assert Fmtp.parse("generic", 0, 0, "").parameter("x").is_none()
+}
+
+test "agreement only compares the keys that both sides name" {
+    assert Parameters.parse("a=1").agrees(Parameters.parse("b=2"))
+    assert Parameters.parse("a=1").agrees(Parameters.parse(""))
+    assert Parameters.parse("a=1").agrees(Parameters.parse("a=1;b=2"))
+    assert !Parameters.parse("a=1").agrees(Parameters.parse("a=1;a=2"))
+}
+
+test "h264 profile identifiers must be four or six hexadecimal digits" {
+    let one = video("video/h264", "packetization-mode=1;profile-level-id=42e01f")
+    let same = video("video/h264", "packetization-mode=1;profile-level-id=42e01f")
+    assert both_ways(one, same, true)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42E01F"), true)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42e0ff"), true)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42e0f"), false)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id="), false)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42e"), false)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42e0f0f"), false)
+    assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=42e0ff;x=1"), true)
+}
+
+test "h264 rejects a profile identifier whose level byte is malformed" {
+    let one = video("video/h264", "packetization-mode=1;profile-level-id=42e01f")
+    for bad in ["42e0zz", "42e0g0", "42e0 0", "-2e01", "42e01f0"] {
+        assert both_ways(one, video("video/h264", "packetization-mode=1;profile-level-id=${bad}"), false)
+    }
+}
+
+test "h264 ignores case in the packetization mode and the format line" {
+    let a = video("video/h264", "Packetization-Mode=1;Profile-Level-Id=42e01f")
+    let b = video("video/h264", "packetization-mode=1;profile-level-id=42e01f")
+    assert both_ways(a, b, true)
+    let wide = video("video/h264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f")
+    let swapped = video("video/h264", "packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1")
+    assert both_ways(wide, swapped, true)
+}
+
+test "h265, vp9 and av1 apply their defaults for absent keys" {
+    assert both_ways(video("video/h265", ""), video("video/h265", "profile-id=1;tier-flag=0;tx-mode=SRST"), true)
+    assert both_ways(video("video/h265", "tier-flag=HIGH"), video("video/h265", "tier-flag=high"), true)
+    assert both_ways(video("video/h265", "tx-mode=mrst"), video("video/h265", "tx-mode=MRST"), true)
+    assert both_ways(video("video/h265", "tx-mode=MRST"), video("video/h265", "tx-mode=XXXX"), false)
+    assert both_ways(video("video/vp9", "profile-id=0"), video("video/vp9", ""), true)
+    assert both_ways(video("video/vp9", "profile-id=2"), video("video/vp9", ""), false)
+    assert both_ways(video("video/av1", "profile=0"), video("video/av1", ""), true)
+    assert both_ways(video("video/av1", "profile=2"), video("video/av1", ""), false)
+}
+
+test "the mime type sets one kind regardless of ASCII case" {
+    assert both_ways(video("video/h264", "packetization-mode=1;profile-level-id=42e01f"), video("VIDEO/H264", "packetization-mode=1;profile-level-id=42e01f"), true)
+    assert both_ways(generic("Generic/Type", 0, 0, "k=v"), generic("generic/type", 0, 0, "k=v"), true)
+    assert both_ways(generic("generic", 0, 0, "k=v"), generic("generic ", 0, 0, "k=v"), false)
+    assert Kind.of_mime_type("video/h264 ") is .Generic
+}
+
+test "clock rates and channels fall back to the codec default" {
+    assert clock_rates_equal("video/vp9", 0, 90000)
+    assert !clock_rates_equal("video/vp9", 0, 48000)
+    assert clock_rates_equal("video/vp9", 0, 0)
+    assert default_clock_rate("AUDIO/PCMU") == 8000
+    assert default_clock_rate("text/plain") == 90000
+    assert channels_equal("audio/opus", 0, 2)
+    assert !channels_equal("audio/opus", 0, 1)
+    assert channels_equal("audio/multiopus", 0, 1)
+    assert !channels_equal("audio/multiopus", 0, 2)
+    assert channels_equal("video/x", 0, 1)
+    assert !channels_equal("video/x", 0, 2)
+    assert channels_equal("video/x", 3, 3)
+}

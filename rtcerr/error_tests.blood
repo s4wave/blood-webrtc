@@ -35,3 +35,52 @@ test "kinds and causes tell errors apart" {
     assert closed.name() == "InvalidStateError"
     assert closed.cause() == "connection closed"
 }
+
+test "an empty cause keeps the name and the separator" {
+    assert "${Error.Unknown("")}" == "UnknownError: "
+    assert "${Error.Range("")}" == "RangeError: "
+    assert "${Error.Syntax("")}" == "SyntaxError: "
+}
+
+test "a cause may hold colons and newlines" {
+    let e = Error.Syntax("a: b\nc")
+    assert e.name() == "SyntaxError"
+    assert e.cause() == "a: b\nc"
+    assert "${e}" == "SyntaxError: a: b\nc"
+}
+
+test "every kind is distinct from every other kind" {
+    let all = all_errors()
+    for i in 0..all.len() {
+        for j in 0..all.len() { assert (all[i] == all[j]) == (i == j) }
+    }
+}
+
+test "every kind has its own name" {
+    let names = [e.name() for e in all_errors()]
+    for i in 0..names.len() {
+        for j in 0..names.len() { assert (names[i] == names[j]) == (i == j) }
+    }
+}
+
+test "the cause borrows the text the error holds" {
+    let e = Error.Type("value is not a number")
+    assert e.cause().len() == 21
+    assert e.cause() == "value is not a number"
+}
+
+/// all_errors returns one error of each kind, all with the same cause text.
+priv fn all_errors() -> Vec<Error> {
+    [
+        Error.Unknown("x"),
+        Error.InvalidState("x"),
+        Error.InvalidAccess("x"),
+        Error.NotSupported("x"),
+        Error.InvalidModification("x"),
+        Error.Syntax("x"),
+        Error.Type("x"),
+        Error.Operation("x"),
+        Error.NotReadable("x"),
+        Error.Range("x"),
+    ]
+}

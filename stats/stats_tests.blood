@@ -75,3 +75,121 @@ test "candidate pair and sctp stats carry round trip times and counters" {
         assert cand.foundation == "12345" && cand.network_type == "udp4" && !cand.deleted
     } else { assert false }
 }
+
+test "an empty report finds nothing and lists no kind" {
+    let report = StatsReport { at: 0 }
+    assert report.at == 0 && report.entries.is_empty()
+    assert report.find("x").is_none()
+    assert report.of_kind("transport").is_empty()
+}
+
+test "the first of two entries with one name is the one found" {
+    let report = StatsReport { at: 0 }
+    report.add("same", .PeerConnection(PeerConnectionStats { data_channels_opened: 1 }))
+    report.add("same", .PeerConnection(PeerConnectionStats { data_channels_opened: 2 }))
+    if report.find("same") is .Some(.PeerConnection(found)) { assert found.data_channels_opened == 1 } else { assert false }
+    assert report.of_kind("peer-connection") == ["same", "same"]
+}
+
+test "a lookup compares names exactly" {
+    let report = StatsReport { at: 0 }
+    report.add("abc", .PeerConnection(PeerConnectionStats {}))
+    assert report.find("ABC").is_none()
+    assert report.find("abc").is_some()
+    assert report.find("ab").is_none()
+}
+
+test "every kind names itself as the statistics API spells it" {
+    let report = StatsReport { at: 1 }
+    report.add("1", .PeerConnection(PeerConnectionStats {}))
+    report.add("2", .Transport(transport()))
+    report.add("3", .CandidatePair(CandidatePairStats { local_candidate_id: "a", remote_candidate_id: "b", traffic: Traffic {} }))
+    report.add("4", .LocalCandidate(candidate()))
+    report.add("5", .RemoteCandidate(candidate()))
+    report.add("6", .Certificate(CertificateStats { fingerprint: "", fingerprint_algorithm: "" }))
+    report.add("7", .SctpTransport(sctp()))
+    report.add("8", .DataChannel(channel(.None, 0)))
+    report.add("9", .Codec(CodecStats { payload_type: 0, mime_type: "", clock_rate: 0, channels: 0, fmtp: "" }))
+    report.add("10", .InboundRtp(InboundRtpStats { stream: stream(), counters: interceptor.stats.Inbound {} }))
+    report.add("11", .OutboundRtp(OutboundRtpStats { stream: stream(), counters: interceptor.stats.Outbound {} }))
+    report.add("12", .RemoteInboundRtp(RemoteInboundRtpStats { stream: stream(), local_id: "11", counters: interceptor.stats.RemoteInbound {} }))
+    report.add("13", .RemoteOutboundRtp(RemoteOutboundRtpStats { stream: stream(), local_id: "10", counters: interceptor.stats.RemoteOutbound {} }))
+    assert report.of_kind("peer-connection") == ["1"]
+    assert report.of_kind("transport") == ["2"]
+    assert report.of_kind("candidate-pair") == ["3"]
+    assert report.of_kind("local-candidate") == ["4"]
+    assert report.of_kind("remote-candidate") == ["5"]
+    assert report.of_kind("certificate") == ["6"]
+    assert report.of_kind("sctp-transport") == ["7"]
+    assert report.of_kind("data-channel") == ["8"]
+    assert report.of_kind("codec") == ["9"]
+    assert report.of_kind("inbound-rtp") == ["10"]
+    assert report.of_kind("outbound-rtp") == ["11"]
+    assert report.of_kind("remote-inbound-rtp") == ["12"]
+    assert report.of_kind("remote-outbound-rtp") == ["13"]
+    assert report.of_kind("nope").is_empty()
+}
+
+test "counters and optional fields start at zero and absent" {
+    let peer = PeerConnectionStats {}
+    assert peer.data_channels_opened == 0 && peer.data_channels_closed == 0
+    assert peer.data_channels_requested == 0 && peer.data_channels_accepted == 0
+    let traffic = Traffic {}
+    assert traffic.packets_sent == 0 && traffic.packets_received == 0 && traffic.packets_discarded == 0
+    assert traffic.bytes_sent == 0 && traffic.bytes_received == 0
+    let transport_stats = transport()
+    assert transport_stats.dtls_role == "unknown" && transport_stats.ice_local_username_fragment == ""
+    assert transport_stats.dtls_cipher.is_none() && transport_stats.tls_version.is_none()
+    assert transport_stats.srtp_cipher.is_none() && transport_stats.selected_pair_id.is_none()
+    assert transport_stats.remote_certificate_id.is_none()
+    let cand = candidate()
+    assert cand.foundation == "" && cand.network_type == "" && !cand.deleted
+    assert cand.related_address.is_none() && cand.related_port.is_none()
+    assert cand.tcp_type.is_none() && cand.relay_protocol.is_none() && cand.url.is_none()
+    let pair = CandidatePairStats { local_candidate_id: "a", remote_candidate_id: "b", traffic: Traffic {} }
+    assert pair.state == "succeeded" && !pair.nominated
+    assert pair.current_round_trip_time.is_none() && pair.total_round_trip_time == 0
+    assert pair.requests_sent == 0 && pair.responses_received == 0
+    assert pair.requests_received == 0 && pair.responses_sent == 0 && pair.consent_requests_sent == 0
+    let cert = CertificateStats { fingerprint: "", fingerprint_algorithm: "" }
+    assert cert.base64_certificate == "" && cert.issuer_certificate_id.is_none()
+    let info = stream()
+    assert info.mid == "" && info.rid == ""
+}
+
+test "ports, priorities and payload types hold their widest values" {
+    let cand = CandidateStats { address: "x", port: 65535, protocol: "udp", candidate_type: "host", priority: 4294967295, related_port: .Some(0) }
+    assert cand.port == 65535 && cand.priority == 4294967295 && cand.related_port == .Some(0)
+    let codec = CodecStats { payload_type: 255, mime_type: "video/h264", clock_rate: 4294967295, channels: 65535, fmtp: "" }
+    assert codec.payload_type == 255 && codec.clock_rate == 4294967295 && codec.channels == 65535
+    let dc = channel(.Some(65535), 18446744073709551615)
+    assert dc.data_channel_identifier == .Some(65535) && dc.messages_sent == 18446744073709551615
+}
+
+/// transport returns a transport object with every required field set.
+priv fn transport() -> TransportStats {
+    TransportStats { traffic: Traffic {}, ice_role: "", ice_state: "", dtls_state: "", local_certificate_id: "" }
+}
+
+/// candidate returns a candidate object with every required field set.
+priv fn candidate() -> CandidateStats {
+    CandidateStats { address: "", port: 0, protocol: "", candidate_type: "", priority: 0 }
+}
+
+/// sctp returns an SCTP transport object with every required field set.
+priv fn sctp() -> SctpTransportStats {
+    SctpTransportStats { state: "", max_message_size: 0, buffered_amount: 0 }
+}
+
+/// channel returns a data channel object with every required field set.
+priv fn channel(id: Option<u16>, messages: u64) -> DataChannelStats {
+    DataChannelStats {
+        label: "", protocol: "", data_channel_identifier: id, state: "open", messages_sent: messages,
+        bytes_sent: 0, messages_received: 0, bytes_received: 0,
+    }
+}
+
+/// stream returns a stream with every required field set.
+priv fn stream() -> StreamInfo {
+    StreamInfo { ssrc: 1, kind: "audio", codec_id: "c" }
+}

@@ -1,4 +1,4 @@
-/// Tests for bounded input, signaling deadlines and early chat lines.
+/// Tests for bounded input, signaling deadlines, early chat lines and output files of failed sessions.
 namespace webrtc_cli
 
 /// SilentPoll stands for a terminal where nobody types: every wait ends without an event.
@@ -129,10 +129,58 @@ test "play-from-disk and save-to-disk give up when no description arrives in tim
         let played = try run_play_from_disk(input, 0, [], true, SHORT_WAIT_NS)
         assert played.err().map { move e => e.message } == .Some("no valid answer received: timed out waiting for it")
 
+        // The failed session leaves no file, so the same command works again.
         let output = std.path.join(dir.path(), "out.ivf")
-        let saved = try run_save_to_disk(output, short_save_options(), [], true)
-        assert saved.err().map { move e => e.message } == .Some("no valid offer received: timed out waiting for it")
+        for _ in 0..2u64 {
+            let saved = try run_save_to_disk(output, short_save_options(), [], true)
+            assert saved.err().map { move e => e.message } == .Some("no valid offer received: timed out waiting for it")
+            assert !std.sys.Fs.exists(output)?
+        }
         assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+test "save-to-disk refuses an existing file before signaling" {
+    provide { QuietHost, SilentPoll } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-existing")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "out.ivf")
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let saved = try run_save_to_disk(path, short_save_options(), [], true)
+        assert saved.err().map { move e => e.message } == .Some("refusing to overwrite existing file $path")
+        assert std.sys.Fs.read(path)? == [1, 2, 3] && std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a session without frames leaves no output file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ice_net.Native, blood_crypto.Native, AccountHash } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-no-frames")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "out.ivf")
+        let api = make_api(true)?
+        defer blood_webrtc.close(move api)
+        let pc = (try blood_webrtc.new_peer_connection(api, blood_webrtc.Configuration {})).ok() ?? fail blood_cli.ExitError { message: "pc" }
+        defer pc.free()
+        let received = try receive_ivf_frames(pc, path, 0, short_save_options())
+        assert received.err().map { move e => e.message } == .Some("received 0 frames")
+        assert !std.sys.Fs.exists(path)?
+        pc.close()
+    }
+}
+
+test "an output file without a complete frame is removed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webrtc-output")?
+        defer dir.close_quiet()
+        for written in 0..2u64 {
+            let path = std.path.join(dir.path(), "$written.ivf")
+            let output = IvfOutput { path: path.clone(), header: [1, 2], files: Vec.new_linear() }
+            let result = try write_frame(mut output, [3])
+            output.written = written
+            close_output(move output)
+            result?
+            assert std.sys.Fs.exists(path)? == (written == 1)
+        }
     }
 }
 

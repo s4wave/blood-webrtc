@@ -101,8 +101,8 @@ priv fn run_send_job(handoff: std.sync.Channel<SendJob>, sent_box: std.sync.Chan
 /// run_ivf_pair negotiates two real PeerConnections and transfers an IVF file through SampleBuilder.
 priv fn run_ivf_pair(
     left: std.sync.Mutex<blood_webrtc.Api>, right: std.sync.Mutex<blood_webrtc.Api>, codec: media.ivfwriter.Codec,
-    in_path: str, width: u16, height: u16, out_fd: std.os.Fd, max_frames: u64,
-) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks, blood_crypto.Native }
+    in_path: str, width: u16, height: u16, out_path: str, max_frames: u64,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     let made_a = try blood_webrtc.new_peer_connection(left, blood_webrtc.Configuration {})
     let sender = match move made_a {
@@ -138,7 +138,7 @@ priv fn run_ivf_pair(
     let saved_res: Result<u64, blood_cli.ExitError> = .Ok(0)
     scope {
         let sender_task = fork { run_send_job(handoff, sent_box) }
-        saved_res = try receive_ivf_frames(receiver, out_fd, rx, save_opts)
+        saved_res = try receive_ivf_frames(receiver, out_path, rx, save_opts)
         std.tasks.Task.join_ok(move sender_task)
     }
     handoff.close_drain { move leftover => free_send_job(move leftover) }
@@ -167,7 +167,10 @@ priv fn negotiate_media_pair(sender: blood_webrtc.PeerConnection, receiver: bloo
 
 /// run_ivf_roundtrip sends an IVF file over real PeerConnections and verifies payloads byte-for-byte.
 priv fn run_ivf_roundtrip(codec: media.ivfwriter.Codec, data: Vec<u8>, expected_four_cc: str, send_count: u64, max_frames: u64)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash }
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
+    }
     fails { blood_cli.ExitError, std.sys.IoError, media.Error } {
     let dir = std.r#test.TempDir.with_prefix("webrtc-ivf")?
     defer dir.close_quiet()
@@ -182,12 +185,10 @@ priv fn run_ivf_roundtrip(codec: media.ivfwriter.Codec, data: Vec<u8>, expected_
     defer blood_webrtc.close(move left)
     let right = (try blood_webrtc.open(blood_webrtc.ApiConfig { settings: move right_s })).ok() ?? fail blood_cli.ExitError { message: "right open" }
     defer blood_webrtc.close(move right)
-    let out_fd = create_output_file(out_path)?
-    defer std.sys.Fs.close_quiet(move out_fd)
     scope {
         let s1 = fork { blood_webrtc.serve(left) }
         let s2 = fork { blood_webrtc.serve(right) }
-        let outcome = try run_ivf_pair(left, right, codec, in_path, 64, 48, out_fd, max_frames)
+        let outcome = try run_ivf_pair(left, right, codec, in_path, 64, 48, out_path, max_frames)
         blood_webrtc.stop(left)
         blood_webrtc.stop(right)
         std.tasks.Task.join_ok(move s1)

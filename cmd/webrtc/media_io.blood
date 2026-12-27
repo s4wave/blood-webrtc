@@ -159,6 +159,42 @@ pub fn open_input_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { bloo
     }
 }
 
+/// IvfOutput creates its file with the first frame, so a failed session leaves nothing behind that blocks the next one.
+priv linear struct IvfOutput {
+    /// path names the file.
+    priv path: str
+    /// header holds the IVF file header.
+    priv header: Vec<u8>
+    /// files holds the open file, so it has at most one item.
+    priv files: Vec<std.os.Fd>
+    /// written counts the complete frames in the file.
+    priv written: u64 = 0
+}
+
+/// write_frame appends a frame, after creating the file with its header.
+priv fn write_frame(mut o: IvfOutput, chunk: [u8]) needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    if o.files.len_linear() == 0 {
+        o.files.push_linear(create_output_file(o.path)?)
+        if (try std.sys.Fs.write_all(o.files[0], o.header)).is_err() { fail blood_cli.ExitError { message: "cannot write IVF header" } }
+    }
+    if (try std.sys.Fs.write_all(o.files[0], chunk)).is_err() { fail blood_cli.ExitError { message: "cannot write IVF frame bytes" } }
+    o.written += 1
+}
+
+/// close_output closes the file if there is one, and removes it when it has no complete frame.
+priv fn close_output(move o: IvfOutput) needs { std.sys.Fs, std.sys.Stdio } {
+    let IvfOutput { path, files, written, .. } = move o
+    let is_empty = files.len_linear() > 0 && written == 0
+    files.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    if is_empty && (try std.sys.Fs.remove(path)).is_err() { std.sys.Stdio.eprintln("cannot remove the empty file $path") }
+}
+
+/// require_absent refuses an existing output file before the user exchanges descriptions. create_output_file decides in the end.
+priv fn require_absent(path: str) needs { std.sys.Fs } fails { blood_cli.ExitError } {
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    if found == .Some(true) { fail blood_cli.ExitError { message: "refusing to overwrite existing file $path" } }
+}
+
 /// create_output_file opens a new file for reading and writing, failing if the path already exists.
 pub fn create_output_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { blood_cli.ExitError } {
     let opened = try std.sys.Fs.open(path, .ReadWriteCreateNew)
@@ -287,15 +323,14 @@ pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopb
         ice_net.Native, std.tasks.Tasks, blood_crypto.Native, turn.PasswordHash,
     }
     fails { blood_cli.ExitError } {
-    // Create the output file once and borrow its descriptor so defer closes it on every exit path.
-    let fd = create_output_file(path)?
-    defer std.sys.Fs.close_quiet(move fd)
+    // Fail before the user copies descriptions around, then serve one connection.
+    require_absent(path)?
     let api = make_api(loopback)?
     defer blood_webrtc.close(move api)
     let config = make_configuration(stun_urls)
     scope {
         let serving = fork { blood_webrtc.serve(api) }
-        let outcome = try save_session(api, config, fd, options)
+        let outcome = try save_session(api, config, path, options)
         blood_webrtc.stop(api)
         std.tasks.Task.join_ok(move serving)
         match outcome {
@@ -305,9 +340,9 @@ pub fn run_save_to_disk(path: str, options: SaveOptions, stun_urls: [str], loopb
     }
 }
 
-/// save_session answers a pasted sender offer and writes received IVF frames to fd.
+/// save_session answers a pasted sender offer and writes received IVF frames to a new file.
 priv fn save_session(
-    api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, fd: std.os.Fd, options: SaveOptions,
+    api: std.sync.Mutex<blood_webrtc.Api>, config: blood_webrtc.Configuration, path: str, options: SaveOptions,
 ) -> u64 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native }
     fails { blood_cli.ExitError } {
     // Create the receiver PeerConnection and configure the intended video transceiver.
@@ -332,23 +367,24 @@ priv fn save_session(
     let full = (try gather_local_description(pc, options.timeout_ns)).ok() ?? fail blood_cli.ExitError { message: "ICE gathering failed" }
     std.sys.Stdio.eprintln("Copy this base64 answer to play-from-disk:")
     write_out_line(encode_signal(full))?
-    let frames = receive_ivf_frames(pc, fd, tx, options)?
+    let frames = receive_ivf_frames(pc, path, tx, options)?
     let _ = pc.graceful_close()
     frames
 }
 
 /// receive_ivf_frames buffers incoming RTP packets via SampleBuilder, writes IVF frames, flushes, and patches the header.
-pub fn receive_ivf_frames(pc: blood_webrtc.PeerConnection, fd: std.os.Fd, target_transceiver: u64, options: SaveOptions) -> u64
-    needs { std.sys.Fs, std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
-    // Write the placeholder IVF header before reading incoming RTP packets.
+///
+/// Without a frame it fails and creates no file.
+pub fn receive_ivf_frames(pc: blood_webrtc.PeerConnection, path: str, target_transceiver: u64, options: SaveOptions) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, blood_crypto.Native } fails { blood_cli.ExitError } {
+    // The placeholder IVF header goes in front of the first frame.
     let writer_opts = media.ivfwriter.Options {
         codec: options.codec, width: options.width, height: options.height, timebase_numerator: 1, timebase_denominator: options.fps,
     }
     let writer = (try media.ivfwriter.Writer.new(writer_opts)).ok()
         ?? fail blood_cli.ExitError { message: "invalid IVF writer options" }
-    if (try std.sys.Fs.write_all(fd, writer.file_header())).is_err() {
-        fail blood_cli.ExitError { message: "cannot write IVF header" }
-    }
+    let output = IvfOutput { path: path.clone(), header: writer.file_header(), files: Vec.new_linear() }
+    defer close_output(move output)
 
     // Reorder incoming packets through SampleBuilder keeping raw packets for ivfwriter.
     let sb_opts = media.samplebuilder.Options {
@@ -357,30 +393,30 @@ pub fn receive_ivf_frames(pc: blood_webrtc.PeerConnection, fd: std.os.Fd, target
     let frames = match options.codec {
         .Vp8 => {
             let vp8 = media.samplebuilder.SampleBuilder.new(media.samplebuilder.Vp8Depacketizer {}, sb_opts)
-            drain_with_builder(pc, fd, target_transceiver, mut writer, mut vp8, options)?
+            drain_with_builder(pc, mut output, target_transceiver, mut writer, mut vp8, options)?
         }
         .Vp9 => {
             let vp9 = media.samplebuilder.SampleBuilder.new(media.samplebuilder.Vp9Depacketizer {}, sb_opts)
-            drain_with_builder(pc, fd, target_transceiver, mut writer, mut vp9, options)?
+            drain_with_builder(pc, mut output, target_transceiver, mut writer, mut vp9, options)?
         }
         .Av1 => {
             let av1 = media.samplebuilder.SampleBuilder.new(rtp.codecs.Av1Depacketizer.new(), sb_opts)
-            drain_with_builder(pc, fd, target_transceiver, mut writer, mut av1, options)?
+            drain_with_builder(pc, mut output, target_transceiver, mut writer, mut av1, options)?
         }
     }
 
-    // Finalize the frame count field in the IVF header and refuse empty captures.
+    // Refuse empty captures and finalize the frame count field in the IVF header.
+    if frames == 0 { fail blood_cli.ExitError { message: "received 0 frames" } }
     let patch = writer.finish()
-    if (try std.sys.Fs.write_at(fd, patch.offset, patch.data)).is_err() {
+    if (try std.sys.Fs.write_at(output.files[0], patch.offset, patch.data)).is_err() {
         fail blood_cli.ExitError { message: "cannot finalize IVF frame count" }
     }
-    if frames == 0 { fail blood_cli.ExitError { message: "received 0 frames" } }
     frames
 }
 
 /// drain_with_builder feeds only the target video track into SampleBuilder until stop conditions trigger.
 priv fn drain_with_builder<D: media.samplebuilder.Depacketizer>(
-    pc: blood_webrtc.PeerConnection, fd: std.os.Fd, target_transceiver: u64, mut writer: media.ivfwriter.Writer,
+    pc: blood_webrtc.PeerConnection, mut output: IvfOutput, target_transceiver: u64, mut writer: media.ivfwriter.Writer,
     mut builder: media.samplebuilder.SampleBuilder<D>, options: SaveOptions,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, blood_crypto.Native } fails { blood_cli.ExitError } {
     // Track start and idle deadlines along with written frame count.
@@ -401,7 +437,7 @@ priv fn drain_with_builder<D: media.samplebuilder.Depacketizer>(
             .Ok(.Media { transceiver, track, packet, .. }) if transceiver == target_transceiver && track == 0 => {
                 last_packet_at = .Some(std.sys.Clock.now())
                 builder.push(packet.clone())
-                frames = flush_ready_samples(fd, mut writer, mut builder, frames, options.max_frames)?
+                frames = flush_ready_samples(mut output, mut writer, mut builder, frames, options.max_frames)?
             }
             .Ok(.ConnectionStateChanged { state: .Closed | .Failed }) => break,
             .Ok(_) => {}
@@ -413,14 +449,14 @@ priv fn drain_with_builder<D: media.samplebuilder.Depacketizer>(
     // Flush any trailing complete sample while still honoring max_frames.
     if options.max_frames == 0 || frames < options.max_frames {
         builder.flush()
-        frames = flush_ready_samples(fd, mut writer, mut builder, frames, options.max_frames)?
+        frames = flush_ready_samples(mut output, mut writer, mut builder, frames, options.max_frames)?
     }
     frames
 }
 
 /// flush_ready_samples writes completed samples' RTP packets through writer while enforcing max_frames.
 priv fn flush_ready_samples<D: media.samplebuilder.Depacketizer>(
-    fd: std.os.Fd, mut writer: media.ivfwriter.Writer, mut builder: media.samplebuilder.SampleBuilder<D>, frames: u64, max_frames: u64,
+    mut output: IvfOutput, mut writer: media.ivfwriter.Writer, mut builder: media.samplebuilder.SampleBuilder<D>, frames: u64, max_frames: u64,
 ) -> u64 needs { std.sys.Fs } fails { blood_cli.ExitError } {
     let written = frames
     while (max_frames == 0 || written < max_frames) && builder.pop() is .Some(sample) {
@@ -432,9 +468,7 @@ priv fn flush_ready_samples<D: media.samplebuilder.Depacketizer>(
                 .Err(e) => { fail blood_cli.ExitError { message: "cannot encode IVF frame: $e" } }
             }
             if !chunk.is_empty() {
-                if (try std.sys.Fs.write_all(fd, chunk)).is_err() {
-                    fail blood_cli.ExitError { message: "cannot write IVF frame bytes" }
-                }
+                write_frame(mut output, chunk)?
                 written += 1
             }
         }

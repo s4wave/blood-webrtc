@@ -283,7 +283,7 @@ test "other sections and rejected ones carry no media" {
     let video = "UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=sendonly\r\n"
     let session = sdp.Session.unmarshal("${text}m=video 9 ${video}m=video 0 ${video}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")?
     let p = new_peer(1)
-    assert p.apply_remote(session)? == [.Some(0), .Some(1), .None]
+    assert p.apply_remote(session)? == [.Some(0), .None, .None]
     p.settle(START)
-    assert p.transceivers()[0].current_direction() == .Some(.RecvOnly) && p.transceivers()[1].current_direction() == .Some(.Inactive)
+    assert p.transceivers().len() == 1 && p.transceivers()[0].current_direction() == .Some(.RecvOnly)
 }

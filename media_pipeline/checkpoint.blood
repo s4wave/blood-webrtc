@@ -1,0 +1,87 @@
+/// A checkpoint undoes the descriptions of an offer that the peers take back.
+namespace media_pipeline
+
+/// SavedTransceiver is the part of a transceiver that a description may change before media flows.
+priv struct SavedTransceiver {
+    /// mid names the media section.
+    priv mid: Option<str>
+    /// stated is what the local description said.
+    priv stated: Option<sdp.Direction>
+    /// remote_direction is what the remote peer wanted.
+    priv remote_direction: Option<sdp.Direction>
+    /// accepted lists the payload types of the remote section.
+    priv accepted: Option<Vec<u8>>
+    /// receiver holds the incoming tracks.
+    priv receiver: Receiver
+}
+
+/// Checkpoint is the state between two exchanges of descriptions.
+pub struct Checkpoint {
+    /// engine holds the codecs and extensions.
+    priv engine: media_engine.MediaEngine
+    /// transceivers holds the transceivers by their numbers.
+    priv transceivers: Vec<SavedTransceiver>
+}
+
+/// checkpoint returns the state to which restore can return.
+pub fn Pipeline.checkpoint<I>(p: Pipeline<I>) -> Checkpoint {
+    let saved: Vec<SavedTransceiver> = []
+    for t in p.transceivers {
+        saved.push(SavedTransceiver {
+            mid: t.mid.clone(), stated: t.stated, remote_direction: t.remote_direction, accepted: t.accepted.clone(), receiver: t.receiver.clone(),
+        })
+    }
+    Checkpoint { engine: p.engine.clone(), transceivers: move saved }
+}
+
+/// restore takes back every description since a checkpoint, and keeps what the application did meanwhile.
+///
+/// It stops the transceivers that only the remote peer asked for. Media that a description did not touch flows on.
+pub fn Pipeline.restore<I: interceptor.Interceptor>(mut p: Pipeline<I>, move c: Checkpoint) {
+    // Numbers never change, so the saved transceivers come first.
+    let Checkpoint { engine, transceivers: saved } = move c
+    p.engine = move engine
+    for i in 0..saved.len() {
+        if p.transceivers[i].is_stopped { continue }
+        p.transceivers[i].mid = saved[i].mid.clone()
+        p.transceivers[i].stated = saved[i].stated
+        p.transceivers[i].remote_direction = saved[i].remote_direction
+        p.transceivers[i].accepted = saved[i].accepted.clone()
+        if !has_same_streams(p.transceivers[i].receiver, saved[i].receiver) { restore_receiver(mut p, i, saved[i].receiver) }
+    }
+
+    // Later ones have not sent or received anything.
+    for i in saved.len()..p.transceivers.len() {
+        if p.transceivers[i].is_stopped { continue }
+        stop_receiving(mut p, i)
+        p.transceivers[i].receiver.tracks.clear()
+        p.transceivers[i].mid = .None
+        p.transceivers[i].stated = .None
+        p.transceivers[i].remote_direction = .None
+        p.transceivers[i].accepted = .None
+        if p.transceivers[i].is_announced && p.transceivers[i].sender.encodings.is_empty() {
+            p.transceivers[i].is_stopped = true
+            p.transceivers[i].current = .Some(.Inactive)
+        }
+    }
+}
+
+/// has_same_streams reports whether two states of a receiver announce the same tracks.
+priv fn has_same_streams(a: Receiver, b: Receiver) -> bool {
+    if a.is_active != b.is_active || a.tracks.len() != b.tracks.len() { return false }
+    for i in 0..a.tracks.len() {
+        let left: view TrackRemote = a.tracks[i]
+        let right: view TrackRemote = b.tracks[i]
+        if left.rid != right.rid || left.id != right.id || left.stream_id != right.stream_id { return false }
+        if left.ssrc != right.ssrc || left.repair_ssrc != right.repair_ssrc { return false }
+    }
+    true
+}
+
+/// restore_receiver goes back to the earlier tracks, whose streams begin anew.
+priv fn restore_receiver<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64, saved: Receiver) {
+    stop_receiving(mut p, index)
+    p.transceivers[index].receiver.tracks = []
+    expect_tracks(mut p, index, saved.tracks.clone())
+    p.transceivers[index].receiver.is_active = saved.is_active
+}

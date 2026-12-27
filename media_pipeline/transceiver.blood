@@ -11,6 +11,8 @@ pub struct Transceiver {
     priv direction: sdp.Direction
     /// remote_direction is what the remote peer wants, or none before its description.
     priv remote_direction: Option<sdp.Direction> = .None
+    /// stated is what the applied local description says, or none before one.
+    priv stated: Option<sdp.Direction> = .None
     /// current is what the peers agreed on, or none before that.
     priv current: Option<sdp.Direction> = .None
     /// preferences orders and limits the codecs, unless it is empty.
@@ -19,6 +21,8 @@ pub struct Transceiver {
     priv accepted: Option<Vec<u8>> = .None
     /// is_stopped reports that the transceiver ended for good.
     priv is_stopped: bool = false
+    /// is_announced reports that only a section of the remote peer asked for the transceiver.
+    priv is_announced: bool = false
     /// sender holds the outgoing layers.
     priv sender: Sender = Sender {}
     /// receiver holds the incoming tracks.
@@ -58,9 +62,17 @@ pub fn Transceiver.is_receive_allowed(t: Transceiver) -> bool {
 
 /// answer_direction returns what remains of the wanted direction after the remote one.
 pub fn Transceiver.answer_direction(t: Transceiver) -> sdp.Direction {
+    shared_direction(t, t.direction)
+}
+
+/// settled_direction returns what both descriptions allow.
+priv fn settled_direction(t: Transceiver) -> sdp.Direction { shared_direction(t, t.stated ?? t.direction) }
+
+/// shared_direction returns what remains of a local direction after the remote one.
+priv fn shared_direction(t: Transceiver, own: sdp.Direction) -> sdp.Direction {
     let remote = t.remote_direction ?? .SendRecv
     if t.is_stopped { return .Inactive }
-    direction_of(sends(t.direction) && receives(remote), receives(t.direction) && sends(remote))
+    direction_of(sends(own) && receives(remote), receives(own) && sends(remote))
 }
 
 /// formats returns the codecs that the section may use, in order of preference.
@@ -102,10 +114,16 @@ priv fn fits_section(t: Transceiver, kind: media_engine.MediaKind, remote: sdp.D
 }
 
 /// sends reports whether a direction includes sending.
-priv fn sends(d: sdp.Direction) -> bool { d == .SendRecv || d == .SendOnly }
+pub fn sends(d: sdp.Direction) -> bool { d == .SendRecv || d == .SendOnly }
 
 /// receives reports whether a direction includes receiving.
-priv fn receives(d: sdp.Direction) -> bool { d == .SendRecv || d == .RecvOnly }
+pub fn receives(d: sdp.Direction) -> bool { d == .SendRecv || d == .RecvOnly }
+
+/// with_sending returns a direction whose sending half is on or off.
+pub fn with_sending(d: sdp.Direction, is_sending: bool) -> sdp.Direction { direction_of(is_sending, receives(d)) }
+
+/// reversed returns a direction as the other peer sees it.
+pub fn reversed(d: sdp.Direction) -> sdp.Direction { direction_of(receives(d), sends(d)) }
 
 /// direction_of joins the two halves of a direction.
 priv fn direction_of(is_sending: bool, is_receiving: bool) -> sdp.Direction {

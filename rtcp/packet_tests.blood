@@ -81,3 +81,125 @@ test "a compound starts with a report and names its sender" {
     assert (try validate_compound([sr.clone(), move sr, move cname])).err() == .Some(.PacketBeforeCname)
     assert (try validate_compound([move rr, move bye])).err() == .Some(.PacketBeforeCname)
 }
+
+/// transport_feedback returns a feedback packet with the given statuses.
+priv fn transport_feedback(move statuses: Vec<PacketStatus>) -> TransportFeedback {
+    TransportFeedback {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_sequence: 100,
+        reference_time: 0x010203,
+        feedback_count: 4,
+        statuses: move statuses,
+    }
+}
+
+test "a datagram shorter than one header is refused or empty" {
+    assert (try unmarshal([])).err() == .Some(.Empty)
+    for size in 1..4u64 {
+        let short = Vec.filled<u8>(size, 0)
+        assert (try unmarshal(short)).is_err()
+    }
+}
+
+test "the length field must end inside the datagram" {
+    // A zero length is one four-byte packet of an unknown kind.
+    let unknown: Vec<u8> = [0x80, 0xfc, 0, 0]
+    assert unmarshal(unknown)? == [Packet.Raw(unknown.clone())]
+    assert marshal([Packet.Raw(unknown.clone())])? == unknown
+
+    // One word past the end is refused.
+    assert (try unmarshal([0x80, 0xfa, 0, 1])).err() == .Some(.UnexpectedEnd)
+    assert (try unmarshal([0x80, 0xfa, 0x00, 0x02, 0, 0, 0, 0])).err() == .Some(.UnexpectedEnd)
+}
+
+test "an rtcp header of another version is refused" {
+    for version in [0u8, 1, 3] {
+        let bytes: Vec<u8> = [(version << 6) | 1, 0xc9, 0, 0]
+        assert (try unmarshal(bytes)).err() == .Some(.InvalidVersion { version })
+    }
+}
+
+test "padding larger than the body behind the header is refused" {
+    // The packet is eight bytes, so only four bytes of padding are possible.
+    for count in [5u8, 8, 255] {
+        let bytes: Vec<u8> = [0xa1, 0xcb, 0, 1, 0, 0, 0, count]
+        assert (try unmarshal(bytes)).err() == .Some(.InvalidPadding)
+    }
+    // Four bytes of padding leaves no body at all.
+    let all: Vec<u8> = [0xa0, 0xcb, 0, 1, 0, 0, 0, 4]
+    assert unmarshal(all)? == [Packet.Goodbye(Goodbye {})]
+}
+
+test "a compound that starts without a report is refused" {
+    let cname = Packet.SourceDescription(SourceDescription.of_cname(1, "cname"))
+    let bye = Packet.Goodbye(Goodbye {})
+    assert (try validate_compound([cname.clone()])).err() == .Some(.MissingReport)
+    assert (try validate_compound([bye])).err() == .Some(.MissingReport)
+}
+
+test "feedback deltas round trip at the width boundaries" {
+    let statuses: Vec<PacketStatus> = [
+        .Received { delta: 0 },
+        .Received { delta: 255 },
+        .Received { delta: 256 },
+        .Received { delta: -1 },
+        .NotReceived,
+        .ReceivedWithoutDelta,
+    ]
+    let packet = transport_feedback(move statuses)
+    let bytes = marshal([Packet.TransportFeedback(packet.clone())])?
+    assert unmarshal(bytes)? == [Packet.TransportFeedback(packet)]
+}
+
+test "feedback with no statuses round trips and refusals hold" {
+    let empty = transport_feedback([])
+    let bytes = marshal([Packet.TransportFeedback(empty.clone())])?
+    assert unmarshal(bytes)? == [Packet.TransportFeedback(empty)]
+
+    // A reference time past its 24 bits is refused.
+    let over = TransportFeedback { sender_ssrc: 1, media_ssrc: 2, base_sequence: 0, reference_time: 0x1000000, feedback_count: 0 }
+    assert (try marshal([Packet.TransportFeedback(over)])).err() == .Some(.InvalidField { kind: 205 })
+}
+
+test "a feedback status run longer than one chunk round trips" {
+    let statuses: Vec<PacketStatus> = []
+    for _ in 0..200u64 { statuses.push(.NotReceived) }
+    let packet = transport_feedback(move statuses)
+    let bytes = marshal([Packet.TransportFeedback(packet.clone())])?
+    assert unmarshal(bytes)? == [Packet.TransportFeedback(packet)]
+}
+
+test "every cut of a feedback packet is refused" {
+    let packet = transport_feedback([.Received { delta: 5 }])
+    let bytes = marshal([Packet.TransportFeedback(packet)])?
+    assert bytes.len() > 4
+    for end in 0..bytes.len() { assert (try unmarshal(bytes[0..end])).is_err() }
+}
+
+test "a goodbye holds up to thirty one sources" {
+    let sources: Vec<u32> = []
+    for i in 0..MAX_COUNT.to_u32() { sources.push(i) }
+    let goodbye = Goodbye { sources }
+    let bytes = marshal([Packet.Goodbye(goodbye.clone())])?
+    assert unmarshal(bytes)? == [Packet.Goodbye(goodbye.clone())]
+    let over = goodbye.clone()
+    over.sources.push(99)
+    assert (try marshal([Packet.Goodbye(over)])).err() == .Some(.TooLong { kind: 203 })
+}
+
+test "lost pairs round trip and an empty pair list is refused" {
+    let nack = Nack { sender_ssrc: 1, media_ssrc: 2, pairs: [NackPair { packet_id: 3, lost: 0x0007 }, NackPair { packet_id: 65535, lost: 0 }] }
+    let bytes = marshal([Packet.Nack(nack.clone())])?
+    assert unmarshal(bytes)? == [Packet.Nack(nack)]
+    let bare = Nack { sender_ssrc: 1, media_ssrc: 2, pairs: [] }
+    assert (try marshal([Packet.Nack(bare)])).is_err()
+}
+
+test "a picture loss request round trips at both ends of its fields" {
+    for ssrc in [0u32, 1, 0xffff_ffff] {
+        let pli = PictureLoss { sender_ssrc: ssrc, media_ssrc: ssrc }
+        let bytes = marshal([Packet.PictureLoss(pli)])?
+        assert unmarshal(bytes)? == [Packet.PictureLoss(pli)]
+    }
+}

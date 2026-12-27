@@ -72,3 +72,80 @@ test "a closed endpoint stops receiving" {
     m.close(.Rtp)
     assert m.dispatch([128, 0, 0, 0]) == .Held
 }
+
+test "held datagrams keep arrival order across protocols" {
+    let m = Mux.new()
+    assert m.dispatch([0, 1]) == .Held
+    assert m.dispatch([20, 2]) == .Held
+    assert m.dispatch([0, 3]) == .Held
+    assert m.dispatch([20, 4]) == .Held
+    assert m.open(.Dtls) == [[20, 2], [20, 4]]
+    assert m.pending_len() == 2
+    assert m.open(.Stun) == [[0, 1], [0, 3]]
+    assert m.pending_len() == 0
+}
+
+test "opening twice keeps one entry and takes nothing" {
+    let m = Mux.new()
+    assert m.open(.Rtp).is_empty()
+    assert m.open(.Rtp).is_empty()
+    assert m.is_open(.Rtp) && !m.is_open(.Rtcp)
+    assert m.dispatch([128, 0, 0, 0]) == .Deliver { protocol: .Rtp, packet: [128, 0, 0, 0] }
+    assert m.dispatch([128, 200, 0, 0]) == .Held
+}
+
+test "two open endpoints each take their own protocol" {
+    let m = Mux.new()
+    let _ = m.open(.Rtcp)
+    let _ = m.open(.Rtp)
+    assert m.dispatch([128, 200, 0, 0]) == .Deliver { protocol: .Rtcp, packet: [128, 200, 0, 0] }
+    assert m.dispatch([128, 0, 0, 0]) == .Deliver { protocol: .Rtp, packet: [128, 0, 0, 0] }
+    assert m.dispatch([20, 1]) == .Held
+}
+
+test "first bytes that no protocol owns are dropped" {
+    let m = Mux.new()
+    for first in [4u8, 15, 80, 100, 127, 192, 255] {
+        assert m.dispatch([first]) == .Dropped
+    }
+    assert m.pending_len() == 0
+    assert m.is_open(.Stun) == false
+}
+
+test "a datagram too short for an rtcp header is rtp" {
+    let m = Mux.new()
+    let _ = m.open(.Rtp)
+    assert m.dispatch([128, 200, 0]) == .Deliver { protocol: .Rtp, packet: [128, 200, 0] }
+    assert m.dispatch([128, 200, 0, 0]) == .Held
+}
+
+test "the pending count stops at the limit and resumes after a close" {
+    let m = Mux.new()
+    for _ in 0..MAX_PENDING_PACKETS { assert m.dispatch([64, 65]) == .Held }
+    assert m.dispatch([64, 65]) == .Dropped
+    assert m.pending_len() == MAX_PENDING_PACKETS
+    assert m.open(.TurnChannel).len() == MAX_PENDING_PACKETS
+    assert m.pending_len() == 0
+    assert m.dispatch([64, 65]) == .Deliver { protocol: .TurnChannel, packet: [64, 65] }
+    m.close(.TurnChannel)
+    assert m.dispatch([64, 65]) == .Held
+}
+
+test "a full byte budget is refunded when its endpoint opens" {
+    let m = Mux.new()
+    assert m.dispatch(Vec.filled(MAX_PENDING_BYTES, 20)) == .Held
+    assert m.dispatch([20]) == .Dropped
+    assert m.open(.Dtls).len() == 1
+    assert m.pending_len() == 0
+    assert m.dispatch([20]) == .Deliver { protocol: .Dtls, packet: [20] }
+    assert m.dispatch([0]) == .Held
+    assert m.dispatch([]) == .Dropped
+}
+
+test "closing a protocol that was never open changes nothing" {
+    let m = Mux.new()
+    m.close(.Stun)
+    assert !m.is_open(.Stun)
+    assert m.pending_len() == 0
+    assert m.dispatch([0]) == .Held
+}

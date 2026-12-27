@@ -148,3 +148,152 @@ test "an empty extension block keeps its bit" {
         assert Packet.unmarshal(bytes)?.marshal()? == bytes
     }
 }
+
+/// plain_header returns a header with every field clear.
+priv fn plain_header() -> Header {
+    Header { payload_type: 0, sequence_number: 0, timestamp: 0, ssrc: 0 }
+}
+
+/// extension_packet returns a packet of twelve bytes with an extension block.
+priv fn extension_packet(profile: u16, words: u16, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x90, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_u16_be(profile)
+    out.push_u16_be(words)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+test "a bare header is a whole packet and accepts fifteen csrcs" {
+    let bare = Packet.unmarshal([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    assert bare.payload.is_empty() && bare.padding == 0 && bare.header.csrc.is_empty()
+    let full = plain_header()
+    for i in 0..MAX_CSRC_COUNT { full.csrc.push(i.to_u32() + 1) }
+    assert full.size() == MIN_HEADER_SIZE + MAX_CSRC_COUNT * 4
+    let out = std.bytes.Bytes.new()
+    full.marshal_into(mut out, false)?
+    assert Packet.unmarshal(out.view_of())?.header.csrc == full.csrc
+}
+
+test "a header one byte short of its csrc count is refused" {
+    let header = plain_header()
+    for i in 0..MAX_CSRC_COUNT { header.csrc.push(i.to_u32() + 1) }
+    let out = std.bytes.Bytes.new()
+    header.marshal_into(mut out, false)?
+    let bytes = out.into_vec()
+    for end in 0..bytes.len() { assert (try Packet.unmarshal(bytes[0..end])).err() == .Some(.UnexpectedEnd) }
+}
+
+test "every version other than two is refused" {
+    for version in [0u8, 1, 3] {
+        let bytes: Vec<u8> = [version << 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert (try Packet.unmarshal(bytes)).err() == .Some(.InvalidVersion { version })
+    }
+}
+
+test "a padding count within the body is kept and one past it is refused" {
+    // One byte of padding leaves one byte of payload.
+    let one = Packet.unmarshal([0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 1])?
+    assert one.padding == 1 && one.payload == [9]
+    assert one.marshal()? == [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 1]
+
+    // A count equal to the whole body leaves no payload.
+    let all = Packet.unmarshal([0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3])?
+    assert all.padding == 3 && all.payload.is_empty()
+
+    // A count beyond the body is refused.
+    for count in [4u8, 5, 254, 255] {
+        assert (try Packet.unmarshal([0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, count])).is_err()
+    }
+}
+
+test "an extension block that ends at the packet end leaves no payload" {
+    let packet = extension_packet(PROFILE_ONE_BYTE, 1, [0x10, 0xaa, 0, 0])
+    let parsed = Packet.unmarshal(packet)?
+    assert parsed.payload.is_empty()
+    assert parsed.header.extensions.get(1) == .Some([0xaa])
+    assert parsed.marshal()? == packet
+
+    // A block whose word count reaches one byte past the end is refused.
+    let short = extension_packet(PROFILE_ONE_BYTE, 2, [0x10, 0xaa, 0, 0])
+    assert (try Packet.unmarshal(short)).err() == .Some(.UnexpectedEnd)
+}
+
+test "an extension header that is itself cut short is refused" {
+    let bytes: Vec<u8> = [0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbe, 0xde]
+    for end in 0..bytes.len() { assert (try Packet.unmarshal(bytes[0..end])).err() == .Some(.UnexpectedEnd) }
+}
+
+test "the one-byte form ends at a reserved identifier and refuses a long value" {
+    // Identifier 15 in the high nibble ends the block without a length.
+    let reserved = extension_packet(PROFILE_ONE_BYTE, 1, [0x10, 0xaa, 0xf0, 0x55])
+    assert Packet.unmarshal(reserved)?.header.extensions.ids() == [1]
+
+    // A value whose length reaches past the block is refused.
+    let long = extension_packet(PROFILE_ONE_BYTE, 1, [0x1f, 0xaa, 0xbb, 0xcc])
+    assert (try Packet.unmarshal(long)).err() == .Some(.UnexpectedEnd)
+
+    // Identifier zero with a length ends the block and is not a value.
+    let stop = extension_packet(PROFILE_ONE_BYTE, 1, [0x10, 0xaa, 0x01, 0x55])
+    assert Packet.unmarshal(stop)?.header.extensions.ids() == [1]
+}
+
+test "the two-byte form refuses a missing length byte and a value past the end" {
+    // Identifier 1 with no room for its length byte.
+    let no_length = extension_packet(PROFILE_TWO_BYTE, 1, [0, 0, 0, 1])
+    assert (try Packet.unmarshal(no_length)).is_err()
+
+    // Identifier 1 whose length reaches past the block.
+    let too_far = extension_packet(PROFILE_TWO_BYTE, 1, [1, 5, 0, 0])
+    assert (try Packet.unmarshal(too_far)).err() == .Some(.UnexpectedEnd)
+
+    // Identifier 1 with an empty value ends cleanly.
+    let empty = extension_packet(PROFILE_TWO_BYTE, 1, [1, 0, 0, 0])
+    assert Packet.unmarshal(empty)?.header.extensions.ids() == [1]
+    assert Packet.unmarshal(empty)?.header.extensions.get(1) == .Some([])
+}
+
+test "extension values that cannot fit their form are refused" {
+    // An absent block takes an empty value only in the two-byte form.
+    let empty = Extensions.none()
+    empty.set(1, [])?
+    assert empty.form() == .TwoByte && empty.get(1) == .Some([])
+
+    // The one-byte form cannot hold an empty value after it is chosen.
+    let narrow = Extensions.none()
+    narrow.set(1, [1])?
+    assert (try narrow.set(2, [])).err() == .Some(.InvalidExtension { id: 2 })
+
+    // Removing one of two values keeps the form.
+    narrow.set(2, [2])?
+    assert narrow.remove(1) && narrow.form() == .OneByte && narrow.ids() == [2]
+}
+
+test "a raw block holds whole words and refuses other identifiers" {
+    assert Extensions.none().size() == 0
+    let block = Extensions.raw(1, [1, 2, 3, 4])?
+    assert block.size() == 8 && block.get(0) == .Some([1, 2, 3, 4])
+    assert (try block.set(0, [1])).err() == .Some(.InvalidExtension { id: 0 })
+    assert (try Extensions.raw(1, Vec.filled<u8>(262144, 0))).is_err()
+    assert Extensions.raw(1, Vec.filled<u8>(262140, 0))?.size() == 262144
+}
+
+test "a header counts its csrcs and its extension block" {
+    let header = plain_header()
+    assert header.size() == MIN_HEADER_SIZE
+    header.csrc.push(1)
+    header.csrc.push(2)
+    assert header.size() == MIN_HEADER_SIZE + 8
+    header.extensions.set(1, [1])?
+    assert header.size() == MIN_HEADER_SIZE + 8 + 8
+}
+
+test "the largest payload type is written and the next is refused" {
+    let ok = Header { payload_type: MAX_PAYLOAD_TYPE, sequence_number: 0, timestamp: 0, ssrc: 0 }
+    let out = std.bytes.Bytes.new()
+    ok.marshal_into(mut out, false)?
+    assert out.len() == MIN_HEADER_SIZE
+    assert out.byte(1) == MAX_PAYLOAD_TYPE
+    let over = Header { payload_type: MAX_PAYLOAD_TYPE + 1, sequence_number: 0, timestamp: 0, ssrc: 0 }
+    assert (try over.marshal_into(mut out, false)).err() == .Some(.InvalidHeader)
+}

@@ -1,0 +1,105 @@
+/// Writer multiplexes several Opus streams into one Ogg file.
+namespace media.oggwriter
+
+/// Track is one stream of a file.
+priv struct Track {
+    /// ssrc identifies the RTP stream.
+    priv ssrc: u32
+    /// writer builds the pages.
+    priv writer: TrackWriter
+    /// last_page_offset is the position of the last page of the track in the file.
+    priv last_page_offset: u64
+}
+
+/// Writer owns the tracks of one file.
+/// The caller appends the returned bytes to the output in order.
+pub struct Writer {
+    /// tracks lists the streams in the order in which they were added.
+    priv tracks: Vec<Track>
+    /// size is the number of bytes that were returned.
+    priv size: u64
+    /// has_started reports that the pages that start the tracks were returned.
+    priv has_started: bool
+}
+
+/// Ending completes a file on an output that can seek.
+@derive(Eq, Show)
+pub struct Ending {
+    /// data is the bytes to append to the output, which are none after the first packet.
+    pub data: Vec<u8>
+    /// patches lists the bytes to replace after that.
+    pub patches: Vec<media.Patch>
+}
+
+/// new returns a writer without tracks.
+pub fn Writer.new() -> Writer {
+    Writer { tracks: [], size: 0, has_started: false }
+}
+
+/// add_track adds a stream before the first packet is written.
+/// The caller picks the serial number at random.
+pub fn Writer.add_track(mut w: Writer, ssrc: u32, serial: u32, options: TrackOptions) fails { media.Error } {
+    if w.has_started { fail .AlreadyStarted }
+    for track in w.tracks {
+        if track.ssrc == ssrc || track.writer.serial() == serial { fail .DuplicateTrack }
+    }
+    w.tracks.push(Track { ssrc, writer: TrackWriter.new(serial, options)?, last_page_offset: 0 })
+}
+
+/// push reads the next packet of any track and returns the bytes to append to the file, which may be none.
+/// The first packet also returns the pages that start every track.
+pub fn Writer.push(mut w: Writer, packet: rtp.Packet) -> Vec<u8> fails { media.Error } {
+    // Refuse a bad packet before anything is written.
+    let ssrc = packet.header.ssrc
+    let .Some(i) = w.tracks.find_index { track => track.ssrc == ssrc } else { fail .UnknownTrack { ssrc } }
+    if packet.payload.is_empty() { return [] }
+    let _ = packet_samples(packet.payload)?
+
+    // Write the packet behind the pages that start the file.
+    let out = w.start()
+    let pages = w.tracks[i].writer.push(packet)?
+    w.append(mut out, i, pages)
+    out
+}
+
+/// finish returns the bytes that end every track with an empty page, for an output that cannot seek.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    let out = w.start()
+    for i in 0..w.tracks.len() {
+        let page = w.tracks[i].writer.end_page()
+        w.append(mut out, i, page)
+    }
+    out
+}
+
+/// finish_in_place returns the changes that mark the last page of every track as its end, for an output that can seek.
+pub fn Writer.finish_in_place(move w: Writer) -> Ending {
+    let data = w.start()
+    let patches = w.tracks.map { track => media.Patch { offset: track.last_page_offset, data: track.writer.last_page_as_end() } }
+    Ending { data: move data, patches: move patches }
+}
+
+/// start returns the pages that start the tracks, or nothing after the first call.
+priv fn Writer.start(mut w: Writer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if w.has_started { return out }
+    w.has_started = true
+
+    // Every head page precedes the other pages of all tracks.
+    for i in 0..w.tracks.len() {
+        let page = w.tracks[i].writer.head_page()
+        w.append(mut out, i, page)
+    }
+    for i in 0..w.tracks.len() {
+        let pages = w.tracks[i].writer.tags_pages()
+        w.append(mut out, i, pages)
+    }
+    out
+}
+
+/// append adds the pages of a track to the output and notes where its last page starts.
+priv fn Writer.append(mut w: Writer, mut out: Vec<u8>, i: u64, pages: [u8]) {
+    out.push_bytes(pages)
+    w.size += pages.len()
+    w.tracks[i].last_page_offset = w.size - w.tracks[i].writer.last_page_size()
+}

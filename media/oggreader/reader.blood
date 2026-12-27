@@ -1,0 +1,106 @@
+/// Reader splits an Ogg file into pages, as RFC 3533 section 6 describes.
+namespace media.oggreader
+
+/// PAGE_HEADER_SIZE is the size of a page header without the segment table.
+priv const PAGE_HEADER_SIZE: u64 = 27
+
+/// CHECKSUM_OFFSET is the position of the checksum in a page.
+priv const CHECKSUM_OFFSET: u64 = 22
+
+/// Page is the unit that Ogg streams are multiplexed in.
+@derive(Eq, Show)
+pub struct Page {
+    /// continues_packet reports that the payload starts inside a packet of the page before.
+    pub continues_packet: bool
+    /// starts_stream marks the first page of a logical stream.
+    pub starts_stream: bool
+    /// ends_stream marks the last page of a logical stream.
+    pub ends_stream: bool
+    /// granule_position is the position of the last packet that ends on the page, or none when no packet does.
+    /// Opus counts samples at 48 kHz.
+    pub granule_position: Option<u64>
+    /// serial identifies the logical stream.
+    pub serial: u32
+    /// index counts the pages of the logical stream.
+    pub index: u32
+    /// payload is the content of all segments.
+    pub payload: Vec<u8>
+}
+
+/// Options changes how a reader checks pages.
+@derive(Copy)
+pub struct Options {
+    /// verify_checksum refuses pages whose content was damaged.
+    pub verify_checksum: bool = true
+}
+
+/// Reader owns the part of the file that it has not returned.
+/// A file that is still being written needs no reset, because later chunks continue where the earlier ones ended.
+pub struct Reader {
+    /// input holds the unread bytes.
+    priv input: media.Input
+    /// options states the checks.
+    priv options: Options
+}
+
+/// new returns a reader at the start of a file.
+pub fn Reader.new(options: Options) -> Reader {
+    Reader { input: media.Input.new(), options }
+}
+
+/// push appends the next chunk of the file.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    r.input.push(chunk)
+}
+
+/// finish states that the file has ended.
+pub fn Reader.finish(mut r: Reader) {
+    r.input.finish()
+}
+
+/// bytes_read returns the size of the pages that were read.
+pub fn Reader.bytes_read(r: Reader) -> u64 {
+    r.input.taken()
+}
+
+/// next returns the next page of any logical stream, or none until all of it arrives or when the file has no more.
+/// It skips a page whose checksum does not match when it reports the failure.
+pub fn Reader.next(mut r: Reader) -> Option<Page> fails { media.Error } {
+    // Wait for the header and the segment table, whose entries add up to the size of the payload.
+    if !r.input.has(PAGE_HEADER_SIZE)? { return .None }
+    if !std.bytes.starts_with(r.input.rest(), "OggS") { fail .InvalidSignature }
+    let start = PAGE_HEADER_SIZE + r.input.rest()[26].to_u64()
+    if !r.input.has(start)? { return .None }
+    let size = start
+    for segment in r.input.rest()[PAGE_HEADER_SIZE..start] { size += segment.to_u64() }
+    if !r.input.has(size)? { return .None }
+
+    // The checksum covers the page with a zero in its own place.
+    let page = r.input.take(size)
+    let checksum = std.bytes.load_u32_le(page, CHECKSUM_OFFSET)
+    page.put_u32_le(CHECKSUM_OFFSET, 0)
+    if r.options.verify_checksum && media.ogg_checksum(page) != checksum { fail .InvalidChecksum }
+
+    // Read the fields.
+    let granule_position = std.bytes.load_u64_le(page, 6)
+    .Some(Page {
+        continues_packet: page[5] & 1 != 0,
+        starts_stream: page[5] & 2 != 0,
+        ends_stream: page[5] & 4 != 0,
+        granule_position: if granule_position == std.u64.MAX { .None } else { .Some(granule_position) },
+        serial: std.bytes.load_u32_le(page, 14),
+        index: std.bytes.load_u32_le(page, 18),
+        payload: page[start..].to_vec(),
+    })
+}
+
+/// next_opus_head reads the next page as the start of an Opus stream, or returns none until all of it arrives.
+/// A file with several tracks has one such page for each track, all in front of the other pages.
+pub fn Reader.next_opus_head(mut r: Reader) -> Option<media.OpusHead> fails { media.Error } {
+    let .Some(page) = r.next()? else {
+        if r.input.is_finished() { fail .UnexpectedEnd }
+        return .None
+    }
+    if !page.starts_stream || page.continues_packet || page.ends_stream { fail .InvalidHeader }
+    .Some(media.OpusHead.unmarshal(page.payload)?)
+}

@@ -1,0 +1,177 @@
+namespace media.oggwriter
+
+/// packet returns a packet of a stream.
+priv fn packet(ssrc: u32, payload: [u8]) -> rtp.Packet {
+    rtp.Packet { header: rtp.Header { payload_type: 111, sequence_number: 1, timestamp: 2, ssrc }, payload: payload.to_vec() }
+}
+
+/// read_pages returns the pages of a whole file and checks their checksums.
+priv fn read_pages(file: [u8]) -> Vec<media.oggreader.Page> fails { media.Error } {
+    let r = media.oggreader.Reader.new(media.oggreader.Options {})
+    r.push(file)
+    r.finish()
+    let pages: Vec<media.oggreader.Page> = []
+    while r.next()? is .Some(page) { pages.push(page.clone()) }
+    pages
+}
+
+/// apply replaces the bytes of a file that a patch names.
+priv fn apply(mut file: Vec<u8>, patch: media.Patch) {
+    for i in 0..patch.data.len() { file[patch.offset + i] = patch.data[i] }
+}
+
+test "packets state their duration" {
+    let cases: Vec<(Vec<u8>, u64)> = [
+        ([0x00], 480), ([0x08], 960), ([0x10], 1920), ([0x18], 2880), ([0x60], 480), ([0x68], 960), ([0x70], 480), ([0x78], 960),
+        ([0x80], 120), ([0x88], 240), ([0x90], 480), ([0x98], 960), ([0x99], 1920), ([0x9a], 1920), ([0x9b, 3], 2880), ([0x1b, 2], 5760),
+    ]
+    for case in cases { assert packet_samples(case.0)? == case.1 }
+    let broken: Vec<Vec<u8>> = [[], [0x9b], [0x9b, 0], [0x9b, 0x40], [0x1b, 3]]
+    for payload in broken { assert (try packet_samples(payload)).err() == .Some(.InvalidPacket) }
+}
+
+test "a single track matches the pages of another writer" {
+    let t = TrackWriter.new(0xaa20_9b8e, TrackOptions {})?
+    assert t.serial() == 0xaa20_9b8e && t.last_page_size() == 0 && t.last_page_as_end().is_empty()
+    assert t.head_page() == [
+        0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8e, 0x9b, 0x20, 0xaa, 0x00, 0x00,
+        0x00, 0x00, 0x61, 0xee, 0x61, 0x17, 0x01, 0x13, 0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x00, 0x0f,
+        0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert t.last_page_size() == 47
+}
+
+test "a single track returns its packets" {
+    let tags = media.OpusTags { vendor: "test", comments: [media.UserComment { name: "title", value: "a" }] }
+    let t = TrackWriter.new(7, TrackOptions { sample_rate: 16000, mapping: media.ChannelMapping.mono(), tags: tags.clone() })?
+    let file = t.head_page()
+    file.push_bytes(t.tags_pages())
+    assert t.push(packet(1, []))?.is_empty()
+    file.push_bytes(t.push(packet(1, [0x98, 1]))?)
+    assert (try t.push(packet(1, [0x9b, 0]))).err() == .Some(.InvalidPacket)
+    file.push_bytes(t.push(packet(2, [0x99, 2]))?)
+    file.push_bytes(t.end_page())
+
+    // The empty last page repeats the position.
+    let pages = read_pages(file)?
+    assert media.OpusHead.unmarshal(pages[0].payload)?.sample_rate == 16000 && media.OpusTags.unmarshal(pages[1].payload)? == tags
+    assert pages.map { page => page.index } == [0, 1, 2, 3, 4]
+    assert pages.map { page => page.granule_position } == [.Some(0), .Some(0), .Some(960), .Some(2880), .Some(2880)]
+    assert pages.map { page => page.starts_stream } == [true, false, false, false, false]
+    assert pages.map { page => page.ends_stream } == [false, false, false, false, true]
+    assert pages[2].payload == [0x98, 1] && pages[3].payload == [0x99, 2] && pages[4].payload.is_empty()
+}
+
+test "a large packet continues on more pages" {
+    for size in [1u64, 254, 255, 256, 510, 65024, 65025, 65026, 130050] {
+        let t = TrackWriter.new(1, TrackOptions {})?
+        let payload = Vec.filled<u8>(size, 5)
+        payload[0] = 0x98
+        let pages = read_pages(t.push(packet(1, payload))?)?
+        assert pages.len() == size / 65025 + 1
+
+        // Only the page where the packet ends has a position.
+        let joined: Vec<u8> = []
+        for page in pages {
+            assert page.continues_packet == !joined.is_empty() && !page.ends_stream
+            joined.push_bytes(page.payload)
+            assert page.granule_position == if joined.len() == size && page.payload.len() < 65025 { .Some(960) } else { .None }
+        }
+        assert joined == payload
+
+        // The end goes to the last page, even when it is empty.
+        let last = read_pages(t.last_page_as_end())?
+        assert last.len() == 1 && last[0].ends_stream && last[0].payload == pages[pages.len() - 1].payload
+        assert last[0].index == pages[pages.len() - 1].index && t.last_page_as_end().len() == t.last_page_size()
+    }
+}
+
+/// mapping returns a mapping with a table.
+priv fn mapping(family: u8, streams: u8, coupled: u8, table: Vec<u8>) -> media.ChannelMapping {
+    media.ChannelMapping { family, channels: table.len().to_u8(), streams, coupled, table: table.clone() }
+}
+
+test "mappings of one stream are accepted" {
+    let cases = [mapping(1, 1, 0, [0]), mapping(1, 1, 1, [0, 1]), mapping(2, 1, 0, [0]), mapping(255, 1, 1, [1, 255, 0, 0])]
+    for case in cases {
+        let t = TrackWriter.new(1, TrackOptions { mapping: case.clone() })?
+        assert media.OpusHead.unmarshal(read_pages(t.head_page())?[0].payload)?.mapping == case
+    }
+}
+
+test "mappings that need more streams or name missing channels are refused" {
+    let cases = [
+        mapping(0, 1, 1, [0, 1]), mapping(0, 1, 1, []), mapping(3, 1, 1, [0, 1]), mapping(4, 1, 1, [0, 1]), mapping(1, 1, 1, []),
+        mapping(1, 0, 0, [0]), mapping(255, 2, 0, [0, 1]), mapping(1, 1, 2, [0, 1, 2]), mapping(1, 1, 1, [0, 2]), mapping(1, 1, 1, [0, 1, 1]),
+        mapping(1, 1, 1, [1, 0]), mapping(2, 1, 1, [0, 1]), mapping(255, 1, 0, [1]), mapping(255, 1, 1, Vec.filled<u8>(256, 0)),
+        media.ChannelMapping { family: 0, channels: 3, streams: 1, coupled: 1, table: [] },
+    ]
+    for case in cases {
+        assert (try TrackWriter.new(1, TrackOptions { mapping: case.clone() })).err() == .Some(.InvalidChannelMapping { family: case.family })
+    }
+    let tags = media.OpusTags { vendor: "", comments: [media.UserComment { name: "", value: "" }] }
+    assert (try TrackWriter.new(1, TrackOptions { tags: move tags })).err() == .Some(.InvalidTags)
+}
+
+test "tracks are added once and before the first packet" {
+    let w = Writer.new()
+    w.add_track(1, 0, TrackOptions {})?
+    assert (try w.add_track(1, 5, TrackOptions {})).err() == .Some(.DuplicateTrack)
+    assert (try w.add_track(5, 0, TrackOptions {})).err() == .Some(.DuplicateTrack)
+    assert (try w.push(packet(9, [0x98]))).err() == .Some(.UnknownTrack { ssrc: 9 })
+
+    // Neither an empty nor a broken packet starts the file.
+    assert w.push(packet(1, []))?.is_empty()
+    assert (try w.push(packet(1, [0x9b]))).err() == .Some(.InvalidPacket)
+    w.add_track(2, 6, TrackOptions {})?
+    assert !w.push(packet(2, [0x98]))?.is_empty()
+    assert (try w.add_track(3, 7, TrackOptions {})).err() == .Some(.AlreadyStarted)
+}
+
+/// two_tracks returns a writer with two tracks and the file after three packets.
+priv fn two_tracks() -> (Writer, Vec<u8>) fails { media.Error } {
+    let w = Writer.new()
+    w.add_track(1, 11, TrackOptions {})?
+    w.add_track(2, 22, TrackOptions { mapping: media.ChannelMapping.mono() })?
+    let file: Vec<u8> = []
+    file.push_bytes(w.push(packet(2, [0x98, 1]))?)
+    file.push_bytes(w.push(packet(1, [0x80, 2]))?)
+    file.push_bytes(w.push(packet(2, [0x98, 3]))?)
+    (w, file)
+}
+
+test "tracks share a file and end with empty pages" {
+    let (w, file) = two_tracks()?
+    file.push_bytes(w.finish())
+    let pages = read_pages(file)?
+    assert pages.map { page => page.serial } == [11, 22, 11, 22, 22, 11, 22, 11, 22]
+    assert pages.map { page => page.index } == [0, 0, 1, 1, 2, 2, 3, 3, 4]
+    for i in 0..2u64 { assert pages[i].starts_stream && media.is_opus_head(pages[i].payload) && media.is_opus_tags(pages[i + 2].payload) }
+    assert pages[7].ends_stream && pages[7].granule_position == .Some(120) && pages[8].ends_stream && pages[8].granule_position == .Some(1920)
+}
+
+test "tracks end in place on an output that can seek" {
+    let (w, file) = two_tracks()?
+    let size = file.len()
+    let ending = w.finish_in_place()
+    assert ending.data.is_empty() && ending.patches.len() == 2
+    for patch in ending.patches { apply(mut file, patch) }
+    let pages = read_pages(file)?
+    assert file.len() == size && pages.map { page => page.ends_stream } == [false, false, false, false, false, true, true]
+    assert pages[5].payload == [0x80, 2] && pages[6].payload == [0x98, 3]
+}
+
+test "a file without packets still has headers and ends" {
+    let w = Writer.new()
+    w.add_track(1, 11, TrackOptions {})?
+    assert read_pages(w.finish())?.map { page => page.ends_stream } == [false, false, true]
+
+    // In place, the page with the tags is the end.
+    let seekable = Writer.new()
+    seekable.add_track(1, 11, TrackOptions {})?
+    let ending = seekable.finish_in_place()
+    let file = ending.data.clone()
+    for patch in ending.patches { apply(mut file, patch) }
+    assert read_pages(file)?.map { page => page.ends_stream } == [false, true]
+    assert Writer.new().finish().is_empty()
+}

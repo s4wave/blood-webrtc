@@ -1,0 +1,170 @@
+/// TrackWriter turns the RTP packets of one Opus stream into Ogg pages.
+namespace media.oggwriter
+
+/// PRE_SKIP is the number of samples that decoders discard at the start, as RFC 7845 section 4.2 recommends.
+priv const PRE_SKIP: u16 = 3840
+
+/// MAX_SEGMENTS is the largest number of segments on a page.
+priv const MAX_SEGMENTS: u64 = 255
+
+/// SEGMENT_SIZE is the size of a segment that its packet continues after.
+priv const SEGMENT_SIZE: u64 = 255
+
+/// CHECKSUM_OFFSET is the position of the checksum in a page.
+priv const CHECKSUM_OFFSET: u64 = 22
+
+/// CONTINUES_PACKET flags a page that starts inside a packet.
+priv const CONTINUES_PACKET: u8 = 1
+
+/// STARTS_STREAM flags the first page of a stream.
+priv const STARTS_STREAM: u8 = 2
+
+/// ENDS_STREAM flags the last page of a stream.
+priv const ENDS_STREAM: u8 = 4
+
+/// TrackOptions describes one Opus stream.
+@derive(Eq, Show)
+pub struct TrackOptions {
+    /// sample_rate is the rate of the original input in hertz.
+    pub sample_rate: u32 = 48000
+    /// mapping states how the channels are coded; the packets must hold a single Opus stream.
+    pub mapping: media.ChannelMapping = media.ChannelMapping.stereo()
+    /// tags describes the stream for people.
+    pub tags: media.OpusTags = media.OpusTags { vendor: "blood-webrtc" }
+}
+
+/// TrackWriter owns the position of one logical stream.
+/// The caller appends the returned bytes to the output in order, starting with the head page and the tags pages.
+pub struct TrackWriter {
+    /// serial identifies the logical stream in the file.
+    priv serial: u32
+    /// head is the content of the first page.
+    priv head: Vec<u8>
+    /// tags is the content of the pages after it.
+    priv tags: Vec<u8>
+    /// next_index is the number of the next page.
+    priv next_index: u32
+    /// granule_position is the number of samples in the packets so far.
+    priv granule_position: u64
+    /// last_page is the last page that was returned, or empty.
+    priv last_page: Vec<u8>
+}
+
+/// new returns a writer for one stream, or fails when the options cannot be written.
+/// The caller picks the serial number at random and must not repeat it in a file.
+pub fn TrackWriter.new(serial: u32, options: TrackOptions) -> TrackWriter fails { media.Error } {
+    if !is_single_stream(options.mapping) { fail .InvalidChannelMapping { family: options.mapping.family } }
+    let head = media.OpusHead { pre_skip: PRE_SKIP, sample_rate: options.sample_rate, mapping: options.mapping.clone() }
+    TrackWriter { serial, head: head.marshal(), tags: options.tags.marshal()?, next_index: 0, granule_position: 0, last_page: [] }
+}
+
+/// serial returns the serial number.
+pub fn TrackWriter.serial(t: TrackWriter) -> u32 {
+    t.serial
+}
+
+/// head_page returns the first page, which must precede the other pages of every stream in the file.
+pub fn TrackWriter.head_page(mut t: TrackWriter) -> Vec<u8> {
+    let head = std.mem.take(mut t.head)
+    t.push_pages(head, STARTS_STREAM)
+}
+
+/// tags_pages returns the pages with the tags, which must precede the packets.
+pub fn TrackWriter.tags_pages(mut t: TrackWriter) -> Vec<u8> {
+    let tags = std.mem.take(mut t.tags)
+    t.push_pages(tags, 0)
+}
+
+/// push returns the pages of the next packet, or none for a packet without a payload.
+pub fn TrackWriter.push(mut t: TrackWriter, packet: rtp.Packet) -> Vec<u8> fails { media.Error } {
+    if packet.payload.is_empty() { return [] }
+    t.granule_position += packet_samples(packet.payload)?
+    t.push_pages(packet.payload, 0)
+}
+
+/// end_page returns an empty page that ends the stream, for an output that cannot seek.
+pub fn TrackWriter.end_page(mut t: TrackWriter) -> Vec<u8> {
+    t.build_page([], [], ENDS_STREAM, t.granule_position)
+}
+
+/// last_page_size returns the size of the page that was returned last, or zero.
+pub fn TrackWriter.last_page_size(t: TrackWriter) -> u64 {
+    t.last_page.len()
+}
+
+/// last_page_as_end returns the last page again as the end of the stream, for an output that can seek.
+pub fn TrackWriter.last_page_as_end(t: TrackWriter) -> Vec<u8> {
+    let page = t.last_page.clone()
+    if page.is_empty() { return page }
+    page[5] = page[5] | ENDS_STREAM
+    seal(mut page)
+    page
+}
+
+/// push_pages returns the pages of one packet, which may need several.
+priv fn TrackWriter.push_pages(mut t: TrackWriter, packet: [u8], flags: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        // A segment under the full size ends the packet, even when it is empty.
+        let rest = packet.len() - at
+        let is_last = rest < MAX_SEGMENTS * SEGMENT_SIZE
+        let size = if is_last { rest } else { MAX_SEGMENTS * SEGMENT_SIZE }
+        let segments: Vec<u8> = Vec.filled<u8>(size / SEGMENT_SIZE, 255)
+        if is_last { segments.push((size % SEGMENT_SIZE).to_u8()) }
+
+        // A page where no packet ends has no position.
+        let page_flags = if at == 0 { flags } else { CONTINUES_PACKET }
+        let position = if is_last { t.granule_position } else { std.u64.MAX }
+        let page = t.build_page(segments, packet[at..at + size], page_flags, position)
+        out.push_bytes(page)
+        t.last_page = move page
+        at += size
+        if is_last { return out }
+    }
+}
+
+/// build_page returns the next page with the given segments.
+priv fn TrackWriter.build_page(mut t: TrackWriter, segments: [u8], payload: [u8], flags: u8, position: u64) -> Vec<u8> {
+    // Write the header with a zero checksum.
+    let out = std.bytes.Bytes.with_capacity(27 + segments.len() + payload.len())
+    out.push_str("OggS")
+    out.push_byte(0)
+    out.push_byte(flags)
+    out.push_u64_le(position)
+    out.push_u32_le(t.serial)
+    out.push_u32_le(t.next_index)
+    out.push_u32_le(0)
+    out.push_byte(segments.len().to_u8())
+    t.next_index = t.next_index.wrapping_add(1)
+
+    // Write the content and fill in the checksum.
+    out.push_bytes(segments)
+    out.push_bytes(payload)
+    let page = out.into_vec()
+    seal(mut page)
+    page
+}
+
+/// seal writes the checksum of a page.
+priv fn seal(mut page: Vec<u8>) {
+    page.put_u32_le(CHECKSUM_OFFSET, 0)
+    page.put_u32_le(CHECKSUM_OFFSET, media.ogg_checksum(page))
+}
+
+/// is_single_stream reports whether a mapping is valid for packets that each hold one Opus stream.
+priv fn is_single_stream(m: media.ChannelMapping) -> bool {
+    // One stream decodes to one channel, or to two when it is coupled.
+    if m.streams != 1 || m.coupled > 1 { return false }
+    let decoded = m.streams + m.coupled
+    if m.family == 0 { return m.channels == decoded && m.table.is_empty() }
+
+    // The table has an entry for each channel.
+    if m.table.is_empty() || m.table.len() != m.channels.to_u64() { return false }
+    match m.family {
+        1 => m.channels == decoded && (m.table == [0] || m.table == [0, 1]),
+        2 => m.coupled == 0 && m.table == [0],
+        255 => m.table.all({ entry => entry == 255 || entry < decoded }),
+        _ => false,
+    }
+}

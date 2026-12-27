@@ -1,0 +1,89 @@
+namespace media.oggreader
+
+/// container returns a file of another writer with an identification header and one packet.
+priv fn container() -> Vec<u8> {
+    [
+        0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8e, 0x9b, 0x20, 0xaa, 0x00, 0x00,
+        0x00, 0x00, 0x61, 0xee, 0x61, 0x17, 0x01, 0x13, 0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x00, 0x0f,
+        0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4f, 0x67, 0x67, 0x53, 0x00, 0x00, 0xda, 0x93, 0xc2, 0xd9, 0x00, 0x00, 0x00,
+        0x00, 0x8e, 0x9b, 0x20, 0xaa, 0x02, 0x00, 0x00, 0x00, 0x49, 0x97, 0x03, 0x37, 0x01, 0x05, 0x98, 0x36, 0xbe, 0x88, 0x9e,
+    ]
+}
+
+/// reader_of returns a reader of a whole file.
+priv fn reader_of(file: [u8], options: Options) -> Reader {
+    let r = Reader.new(options)
+    r.push(file)
+    r.finish()
+    r
+}
+
+test "a file of another writer is read" {
+    let r = reader_of(container(), Options {})
+    let head = media.OpusHead { pre_skip: 0xf00, sample_rate: 48000, mapping: media.ChannelMapping.stereo() }
+    assert r.next_opus_head()? == .Some(head)
+    assert r.next()? == .Some(Page {
+        continues_packet: false,
+        starts_stream: false,
+        ends_stream: false,
+        granule_position: .Some(0xd9c2_93da),
+        serial: 0xaa20_9b8e,
+        index: 2,
+        payload: [0x98, 0x36, 0xbe, 0x88, 0x9e],
+    })
+    assert r.next()?.is_none() && r.bytes_read() == 80
+}
+
+test "pages arrive in chunks of any size" {
+    let file = container()
+    for chunk in 1..90u64 {
+        let r = Reader.new(Options {})
+        let sizes: Vec<u64> = []
+        let at: u64 = 0
+        while at < file.len() {
+            let end = std.num.min(at + chunk, file.len())
+            r.push(file[at..end])
+            while r.next()? is .Some(page) { sizes.push(page.payload.len()) }
+            at = end
+        }
+        assert sizes == [19, 5]
+    }
+}
+
+test "a damaged page is reported once and skipped" {
+    let file = container()
+    file[40] = 0
+    let r = reader_of(file, Options {})
+    assert (try r.next()).err() == .Some(.InvalidChecksum)
+    assert r.next()?.map { move page => page.index } == .Some(2)
+    let unchecked = reader_of(file, Options { verify_checksum: false })
+    assert unchecked.next()?.map { move page => page.index } == .Some(0)
+}
+
+test "a file that does not start an Opus stream is refused" {
+    let cases: Vec<(u64, u8, media.Error)> = [
+        (0, 0, .InvalidSignature), (5, 0, .InvalidHeader), (27, 0, .UnexpectedEnd), (35, 0, .InvalidSignature),
+        (46, 4, .InvalidChannelMapping { family: 4 }),
+    ]
+    for case in cases {
+        let file = container()
+        file[case.0] = case.1
+        let r = reader_of(file, Options { verify_checksum: false })
+        assert (try r.next_opus_head()).err() == .Some(case.2)
+    }
+}
+
+test "a file that ends inside a page fails" {
+    let file = container()
+    for size in [1u64, 26, 27, 46, 48, 79] {
+        let r = Reader.new(Options {})
+        r.push(file[..size])
+        if size > 47 { assert r.next()?.is_some() }
+        assert r.next()?.is_none()
+        r.finish()
+        assert (try r.next()).err() == .Some(.UnexpectedEnd)
+    }
+    let empty = reader_of([], Options {})
+    assert empty.next()?.is_none()
+    assert (try empty.next_opus_head()).err() == .Some(.UnexpectedEnd)
+}

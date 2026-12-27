@@ -1,0 +1,30 @@
+/// Opus packets state their own duration, as RFC 6716 section 3.1 describes.
+namespace media.oggwriter
+
+/// MAX_PACKET_SAMPLES is the number of samples at 48 kHz in the longest packet, which lasts 120 milliseconds.
+priv const MAX_PACKET_SAMPLES: u64 = 5760
+
+/// packet_samples returns the number of samples at 48 kHz that a packet decodes to.
+priv fn packet_samples(packet: [u8]) -> u64 fails { media.Error } {
+    // The low bits of the first byte state the number of frames, or that the second byte does.
+    if packet.is_empty() { fail .InvalidPacket }
+    let count: u64 = match packet[0] & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => if packet.len() > 1 { (packet[1] & 63).to_u64() } else { 0 },
+    }
+    let samples = frame_samples(packet[0]) * count
+    if samples == 0 || samples > MAX_PACKET_SAMPLES { fail .InvalidPacket }
+    samples
+}
+
+/// frame_samples returns the number of samples at 48 kHz in each frame of a packet with this first byte.
+priv fn frame_samples(first: u8) -> u64 {
+    // CELT frames last 2.5 through 20 milliseconds, and hybrid frames 10 or 20.
+    let size = (first >> 3) & 3
+    if first & 0x80 != 0 { return 120u64 << size }
+    if first & 0x60 == 0x60 { return if size & 1 != 0 { 960 } else { 480 } }
+
+    // SILK frames last 10, 20, 40 or 60 milliseconds.
+    if size == 3 { 2880 } else { 480u64 << size }
+}

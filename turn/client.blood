@@ -1,0 +1,217 @@
+/// Client keeps one TURN allocation alive and moves datagrams between it and its peers.
+namespace turn
+
+/// SECOND is one second in nanoseconds, the unit of every time in this package.
+pub const SECOND: u64 = 1_000_000_000
+
+/// PERMISSION_REFRESH is how often a permission is renewed, well inside its lifetime of 5 minutes.
+priv const PERMISSION_REFRESH: u64 = 120 * SECOND
+
+/// CHANNEL_REFRESH is how often a channel is renewed, well inside its lifetime of 10 minutes.
+priv const CHANNEL_REFRESH: u64 = 300 * SECOND
+
+/// MAX_QUEUED bounds the datagrams that wait for one permission.
+pub const MAX_QUEUED: u64 = 32
+
+/// Config describes the account and the allocation to request.
+pub struct Config {
+    /// username names the account.
+    pub username: str
+    /// password proves the account.
+    pub password: str
+    /// ipv6 asks for a relayed IPv6 address instead of an IPv4 one.
+    pub ipv6: bool = false
+    /// initial_rto is the time before the first retransmission, which doubles up to 1.6 seconds.
+    pub initial_rto: u64 = 200_000_000
+}
+
+/// Event is an input of the client.
+pub enum Event {
+    /// Allocate asks the server for a relayed address and counts only once.
+    Allocate
+    /// Packet is a datagram, or one frame of a stream, that arrived from the server.
+    Packet { packet: Vec<u8> }
+    /// Send asks the server to relay data to a peer.
+    Send { peer: std.sys.SocketAddr, data: Vec<u8> }
+    /// Permit lets a peer send before we send to it.
+    Permit { peer: std.sys.SocketAddr }
+    /// Timer reports that the deadline passed.
+    Timer
+    /// Close releases the allocation.
+    Close
+}
+
+/// Effect is an action that the host carries out, in order.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Transmit sends a packet to the server.
+    Transmit { packet: Vec<u8> }
+    /// Allocated reports the relayed address and, if the server gave it, our address as the server sees it.
+    Allocated { relayed: std.sys.SocketAddr, mapped: Option<std.sys.SocketAddr> }
+    /// Data delivers what a peer sent.
+    Data { peer: std.sys.SocketAddr, data: Vec<u8> }
+    /// PeerRefused reports that the server does not relay to a peer, with its error code, or 0 when it did not answer.
+    PeerRefused { peer: std.sys.SocketAddr, code: u64 }
+    /// Closed is the last effect and says why the allocation ended.
+    Closed { reason: CloseReason }
+}
+
+/// CloseReason says why an allocation ended.
+@derive(Copy, Eq, Show)
+pub enum CloseReason {
+    /// Requested means that the host closed the client.
+    Requested
+    /// Unauthorized means that the server refused the username or password.
+    Unauthorized
+    /// Refused means that the server answered with an error code.
+    Refused { code: u64 }
+    /// TryAlternate means that the server named another server to use.
+    TryAlternate { server: std.sys.SocketAddr }
+    /// TimedOut means that the server did not answer the allocation.
+    TimedOut
+    /// Expired means that the allocation ran out before the server renewed it.
+    Expired
+    /// InvalidResponse means that a success response lacked a required attribute.
+    InvalidResponse
+    /// CryptoUnavailable means that no native library could sign a request.
+    CryptoUnavailable
+}
+
+/// Phase is the position in the life of the allocation.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Idle waits for the Allocate event.
+    Idle
+    /// Allocating waits for the server.
+    Allocating
+    /// Active has a relayed address.
+    Active
+    /// Ended ignores every event.
+    Ended
+}
+
+/// Auth is what signs a request.
+priv struct Auth {
+    /// realm is the server's name for the accounts.
+    priv realm: str
+    /// nonce is the server's latest nonce.
+    priv nonce: Vec<u8>
+    /// key is the long term key.
+    priv key: Vec<u8>
+}
+
+/// Client is the state machine of one allocation.
+pub struct Client {
+    /// config describes the account.
+    priv config: Config
+    /// ids names the transactions.
+    priv ids: stun.TransactionIds
+    /// phase is the position in the life of the allocation.
+    priv phase: Phase
+    /// auth is absent until the server asks for a signature.
+    priv auth: Option<Auth>
+    /// requests holds the transactions without an answer.
+    priv requests: Vec<Request>
+    /// permissions holds one entry for each peer address.
+    priv permissions: Vec<Permission>
+    /// channels holds one entry for each peer address and port.
+    priv channels: Vec<Channel>
+    /// refresh_at is the time to renew the allocation.
+    priv refresh_at: u64
+    /// expires_at is the time when the server drops the allocation.
+    priv expires_at: u64
+    /// effects queues the actions for the host.
+    priv effects: Vec<Effect>
+}
+
+/// new returns an idle client, whose seed must come from a secure random source.
+pub fn Client.new(move config: Config, move seed: Vec<u8>) -> Client requires seed.len() >= stun.MIN_SEED_BYTES {
+    Client {
+        config: move config, ids: stun.TransactionIds.new(move seed), phase: .Idle, auth: .None, requests: [], permissions: [], channels: [],
+        refresh_at: std.u64.MAX, expires_at: std.u64.MAX, effects: [],
+    }
+}
+
+/// is_active reports whether the client has a relayed address.
+pub fn Client.is_active(c: Client) -> bool {
+    c.phase == .Active
+}
+
+/// take_effects returns the queued actions and empties the queue.
+pub fn Client.take_effects(mut c: Client) -> Vec<Effect> {
+    std.mem.take(mut c.effects)
+}
+
+/// apply changes the state for one event at a monotonic time in nanoseconds and queues the effects.
+pub fn Client.apply(mut c: Client, move event: Event, now: u64) needs { blood_crypto.Native, PasswordHash } {
+    if c.phase == .Ended { return }
+    if (try c.handle(move event, now)).is_err() { finish(mut c, .CryptoUnavailable) }
+}
+
+/// next_deadline returns the time of the next Timer event, or none when only an event from outside can cause work.
+pub fn Client.next_deadline(c: Client) -> Option<u64> {
+    // An ended client has nothing to do.
+    if c.phase == .Ended { return .None }
+    let deadline = std.num.min(c.refresh_at, c.expires_at)
+
+    // Take the earliest time over all parts.
+    for request in c.requests { deadline = std.num.min(deadline, request.deadline) }
+    for permission in c.permissions { deadline = std.num.min(deadline, permission.refresh_at) }
+    for channel in c.channels { deadline = std.num.min(deadline, channel.refresh_at) }
+    if deadline == std.u64.MAX { .None } else { .Some(deadline) }
+}
+
+/// handle dispatches one event.
+priv fn Client.handle(mut c: Client, move event: Event, now: u64) needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    match move event {
+        .Allocate => {
+            if c.phase != .Idle { return }
+            c.phase = .Allocating
+            send_request(mut c, .Allocate, 0, now)?
+        }
+        .Packet(packet) => receive_packet(mut c, packet, now)?,
+        .Send { peer, data } => send_or_queue(mut c, peer, move data, now)?,
+        .Permit(peer) => { if c.phase == .Active { let _ = permit_peer(mut c, peer, now)? } }
+        .Timer => c.tick(now)?,
+        .Close => {
+            if c.phase == .Active { send_request(mut c, .Release, 0, now)? }
+            finish(mut c, .Requested)
+        }
+    }
+}
+
+/// finish drops all state and reports why.
+priv fn finish(mut c: Client, reason: CloseReason) {
+    // A closed client holds no secrets of the exchange and no timers.
+    c.phase = .Ended
+    c.auth = .None
+    c.requests.clear()
+    c.permissions.clear()
+    c.channels.clear()
+    c.effects.push(.Closed { reason })
+}
+
+/// tick runs everything whose time has come.
+priv fn Client.tick(mut c: Client, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    // The server has dropped an allocation that ran out.
+    if now >= c.expires_at {
+        finish(mut c, .Expired)
+        return
+    }
+    retransmit(mut c, now)
+    if c.phase != .Active { return }
+
+    // Renew the allocation first, because the peers depend on it.
+    if now >= c.refresh_at {
+        c.refresh_at = std.u64.MAX
+        send_request(mut c, .Refresh, 0, now)?
+    }
+    refresh_permissions(mut c, now)?
+    refresh_channels(mut c, now)?
+}
+
+/// set_lifetime stores the lifetime that the server granted and schedules the renewal at its half.
+priv fn set_lifetime(mut c: Client, seconds: u64, now: u64) {
+    c.expires_at = now + seconds * SECOND
+    c.refresh_at = now + std.num.max(seconds * SECOND / 2, SECOND)
+}

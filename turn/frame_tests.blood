@@ -1,0 +1,27 @@
+namespace turn
+
+test "channel frames carry data and pad to four bytes" {
+    let frame = encode_channel_data(0x4001, [1, 2, 3, 4, 5])
+    assert frame == [0x40, 0x01, 0, 5, 1, 2, 3, 4, 5, 0, 0, 0]
+    assert is_channel_data(frame)
+    assert channel_number(frame) == 0x4001
+    assert channel_payload(frame)?.to_vec() == [1, 2, 3, 4, 5]
+    assert channel_payload(encode_channel_data(MAX_CHANNEL, []))?.len() == 0
+
+    // UDP servers may leave the padding out, but not data.
+    assert channel_payload(frame[0..9])?.to_vec() == [1, 2, 3, 4, 5]
+    assert (try channel_payload(frame[0..8])) is .Err(.UnexpectedEnd)
+    assert (try channel_payload([0x50, 0, 0, 0])) is .Err(.NotTurn)
+    assert !is_channel_data([0x40, 0, 0])
+}
+
+test "a stream splits into channel frames and messages" {
+    let binding = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [0u8; 12])
+    binding.add_text(stun.ATTR_SOFTWARE, "test")?
+    assert frame_length(binding.bytes())? == .Some(binding.bytes().len())
+    assert frame_length(encode_channel_data(0x4000, [1, 2, 3, 4, 5]))? == .Some(12)
+
+    // A header can arrive in pieces, and other protocols end the stream.
+    assert frame_length([0x40, 0, 0])? == .None
+    assert (try frame_length([0x16, 3, 1, 0])) is .Err(.NotTurn)
+}

@@ -1,0 +1,163 @@
+/// Peers need a permission before the server relays their data, and a channel makes that relaying cheaper.
+namespace turn
+
+/// PEERS_PER_REQUEST keeps a request that renews permissions inside one datagram.
+priv const PEERS_PER_REQUEST: u64 = 16
+
+/// Queued is one datagram that waits for a permission.
+priv struct Queued {
+    /// peer is the destination.
+    priv peer: std.sys.SocketAddr
+    /// data is the payload.
+    priv data: Vec<u8>
+}
+
+/// Permission lets one peer address, on any port, send through the allocation.
+priv struct Permission {
+    /// ip is the address of the peer.
+    priv ip: std.sys.IpAddr
+    /// granted reports whether the server has agreed.
+    priv granted: bool
+    /// refresh_at is the time to renew it, or the largest time while a request is under way.
+    priv refresh_at: u64
+    /// queue holds the datagrams that wait for the server.
+    priv queue: Vec<Queued>
+}
+
+/// ChannelState is the position in the life of a channel.
+@derive(Copy, Eq)
+priv enum ChannelState {
+    /// Requested waits for the first answer, while data travels in Send indications.
+    Requested
+    /// Ready carries data.
+    Ready
+    /// Unavailable means that the server refused, and that the client asks again at refresh_at.
+    Unavailable
+}
+
+/// Channel binds a number to one peer address and port.
+@derive(Copy)
+priv struct Channel {
+    /// peer is the address and port.
+    priv peer: std.sys.SocketAddr
+    /// number is the channel number, which stays bound to the peer.
+    priv number: u16
+    /// state is the position in the life of the channel.
+    priv state: ChannelState
+    /// refresh_at is the time to renew it, or the largest time while a request is under way.
+    priv refresh_at: u64
+}
+
+/// send_or_queue relays data at once, or queues it until the server permits the peer, and drops it when the queue is full.
+priv fn send_or_queue(mut c: Client, peer: std.sys.SocketAddr, move data: Vec<u8>, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    // Before a grant the server would drop the data.
+    if c.phase != .Active || data.len() > MAX_DATA_BYTES { return }
+    let at = permit_peer(mut c, peer, now)?
+    if !c.permissions[at].granted {
+        if c.permissions[at].queue.len() < MAX_QUEUED { c.permissions[at].queue.push(Queued { peer, data: move data }) }
+        return
+    }
+    c.relay(peer, data, now)?
+}
+
+/// relay sends data to a permitted peer over its channel, or in an indication while the channel is not ready.
+priv fn Client.relay(mut c: Client, peer: std.sys.SocketAddr, data: Vec<u8>, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    // Use the channel when there is one.
+    let found = c.channels.find_index { channel => channel.peer == peer }
+    if found is .Some(at) && c.channels[at].state == .Ready {
+        c.effects.push(.Transmit { packet: encode_channel_data(c.channels[at].number, data) })
+        return
+    }
+
+    // Ask for a channel the first time, as long as numbers are left.
+    let number = MIN_CHANNEL.to_u64() + c.channels.len()
+    if found is .None && number <= MAX_CHANNEL.to_u64() {
+        c.channels.push(Channel { peer, number: number.to_u16(), state: .Requested, refresh_at: std.u64.MAX })
+        send_request(mut c, .Bind { peer }, 0, now)?
+    }
+
+    // An indication works without a channel. Data that does not fit into one is dropped like any datagram that is too large.
+    let message = stun.Message.new(stun.MessageType { method: stun.METHOD_SEND, class: .Indication }, c.ids.next()?)
+    message.add_xor_address(stun.ATTR_XOR_PEER_ADDRESS, peer)?
+    let fits = try message.add(stun.ATTR_DATA, data)
+    if fits.is_ok() { c.effects.push(.Transmit { packet: message.into_vec() }) }
+}
+
+/// permit_peer returns the index of the peer's permission and requests it when it is new.
+priv fn permit_peer(mut c: Client, peer: std.sys.SocketAddr, now: u64) -> u64 needs { blood_crypto.Native } fails { stun.Error } {
+    // The port does not matter to a permission.
+    let ip = peer.ip()
+    if (c.permissions.find_index { permission => permission.ip == ip }) is .Some(at) { return at }
+    c.permissions.push(Permission { ip, granted: false, refresh_at: std.u64.MAX, queue: [] })
+    send_request(mut c, .Permit { peers: [peer] }, 0, now)?
+    c.permissions.len() - 1
+}
+
+/// grant_peers marks the peers of a request as granted and sends what waited for them.
+priv fn grant_peers(mut c: Client, peers: Vec<std.sys.SocketAddr>, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    for peer in peers {
+        // Renew every permission on its own schedule.
+        let ip = peer.ip()
+        let .Some(at) = c.permissions.find_index { permission => permission.ip == ip } else { continue }
+        c.permissions[at].granted = true
+        c.permissions[at].refresh_at = now + PERMISSION_REFRESH
+
+        // Empty the queue in order.
+        for entry in move std.mem.take(mut c.permissions[at].queue) { c.relay(entry.peer, entry.data, now)? }
+    }
+}
+
+/// refuse_peers forgets the permissions of a request, so the next datagram asks again, and reports each peer.
+priv fn refuse_peers(mut c: Client, peers: Vec<std.sys.SocketAddr>, code: u64) {
+    for peer in peers {
+        let ip = peer.ip()
+        c.permissions.retain { permission => permission.ip != ip }
+        c.effects.push(.PeerRefused { peer, code })
+    }
+}
+
+/// refresh_permissions renews the permissions whose time has come, several in one request.
+priv fn refresh_permissions(mut c: Client, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    // Collect the due peers. The port has no meaning in a permission.
+    let due: Vec<std.sys.SocketAddr> = []
+    for permission in mut c.permissions {
+        if now >= permission.refresh_at {
+            permission.refresh_at = std.u64.MAX
+            due.push(std.sys.SocketAddr.from_ip(permission.ip, 0))
+        }
+    }
+
+    // Split them so that each request fits into one datagram.
+    let start: u64 = 0
+    while start < due.len() {
+        let end = std.num.min(start + PEERS_PER_REQUEST, due.len())
+        send_request(mut c, .Permit { peers: due[start..end].to_vec() }, 0, now)?
+        start = end
+    }
+}
+
+/// refresh_channels renews the channels whose time has come and asks again for those that the server refused.
+priv fn refresh_channels(mut c: Client, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    for at in 0..c.channels.len() {
+        if now >= c.channels[at].refresh_at {
+            c.channels[at].refresh_at = std.u64.MAX
+            send_request(mut c, .Bind { peer: c.channels[at].peer }, 0, now)?
+        }
+    }
+}
+
+/// open_channel uses a channel that the server has bound.
+priv fn open_channel(mut c: Client, peer: std.sys.SocketAddr, now: u64) {
+    let .Some(at) = c.channels.find_index { channel => channel.peer == peer } else { return }
+    c.channels[at].state = .Ready
+    c.channels[at].refresh_at = now + CHANNEL_REFRESH
+}
+
+/// refuse_channel falls back to indications after an error, or after no answer when the code is 0, and asks again later.
+///
+/// Some servers answer 400 to the renewal of a channel that still works, so that code leaves a ready channel in use.
+priv fn refuse_channel(mut c: Client, peer: std.sys.SocketAddr, code: u64, now: u64) {
+    let .Some(at) = c.channels.find_index { channel => channel.peer == peer } else { return }
+    if code != stun.CODE_BAD_REQUEST || c.channels[at].state != .Ready { c.channels[at].state = .Unavailable }
+    c.channels[at].refresh_at = now + CHANNEL_REFRESH
+}

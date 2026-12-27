@@ -1,0 +1,137 @@
+/// Responses and indications from the server change the allocation or carry the data of peers.
+namespace turn
+
+/// receive_packet reads one packet from the server and drops what it cannot use.
+priv fn receive_packet(mut c: Client, packet: Vec<u8>, now: u64) needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    // Channel frames carry most of the data.
+    if is_channel_data(packet) {
+        let .Ok(data) = try channel_payload(packet) else { return }
+        let number = channel_number(packet)
+        let .Some(at) = c.channels.find_index { channel => channel.number == number } else { return }
+        c.effects.push(.Data { peer: c.channels[at].peer, data: data.to_vec() })
+        return
+    }
+
+    // Everything else is STUN.
+    let .Ok(message) = try stun.Message.decode(packet) else { return }
+    let kind = message.kind()
+    if kind.class == .Indication && kind.method == stun.METHOD_DATA && c.phase == .Active {
+        let .Ok(peer) = try message.xor_address(stun.ATTR_XOR_PEER_ADDRESS) else { return }
+        let .Ok(data) = try message.get(stun.ATTR_DATA) else { return }
+        c.effects.push(.Data { peer, data: data.to_vec() })
+        return
+    }
+    if kind.class == .Success || kind.class == .Failure { c.answer(message, now)? }
+}
+
+/// answer matches a response to its request.
+priv fn Client.answer(mut c: Client, message: stun.Message, now: u64) needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    // An attacker without the key must not end a transaction.
+    let .Some(at) = c.requests.find_index { request => request.id[0..12] == message.transaction_id() } else { return }
+    if c.requests[at].signed && !c.is_authentic(message) { return }
+    let .Some(request) = take_request(mut c, message.transaction_id()) else { return }
+
+    // A success carries what the purpose asked for.
+    if message.kind().class == .Success {
+        match request.purpose {
+            .Allocate => c.allocated(message, now),
+            .Refresh => {
+                let .Ok(seconds) = try lifetime(message) else { return fail_request(mut c, .Refresh, 0, now) }
+                if seconds == 0 { finish(mut c, .Expired) } else { set_lifetime(mut c, seconds, now) }
+            }
+            .Release => {}
+            .Permit(peers) => grant_peers(mut c, peers, now)?,
+            .Bind(peer) => open_channel(mut c, peer, now),
+        }
+        return
+    }
+
+    // The server asks for a signature or a newer nonce through an error.
+    let code = if (try message.error_code()) is .Ok(error) { error.code } else { stun.CODE_SERVER_ERROR }
+    let asks = code == stun.CODE_STALE_NONCE || code == stun.CODE_UNAUTHORIZED && !request.signed
+    if asks && request.attempt < MAX_ATTEMPTS && c.learn_auth(message) {
+        send_request(mut c, request.purpose.clone(), request.attempt + 1, now)?
+        return
+    }
+
+    // A server can point to another one instead.
+    if code == stun.CODE_TRY_ALTERNATE && request.purpose == .Allocate {
+        if (try message.address(stun.ATTR_ALTERNATE_SERVER)) is .Ok(server) { return finish(mut c, .TryAlternate { server }) }
+    }
+    fail_request(mut c, request.purpose, code, now)
+}
+
+/// is_authentic checks the signature of a response to a signed request.
+///
+/// A server cannot sign some errors, because it does not know the key or the nonce of the request.
+priv fn Client.is_authentic(c: Client, message: stun.Message) -> bool needs { blood_crypto.Native } {
+    if message.contains(stun.ATTR_MESSAGE_INTEGRITY) {
+        let .Some(auth) = c.auth else { return false }
+        return (try message.check_integrity(auth.key)).is_ok()
+    }
+    let .Ok(error) = try message.error_code() else { return false }
+    error.code == stun.CODE_UNAUTHORIZED || error.code == stun.CODE_ALLOCATION_MISMATCH || error.code == stun.CODE_STALE_NONCE
+}
+
+/// learn_auth takes the realm and nonce of an error and reports whether the client can sign with them.
+priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { PasswordHash } {
+    // A stale nonce may come without the realm, which does not change.
+    let .Ok(nonce) = try message.get(stun.ATTR_NONCE) else { return false }
+    let known = if c.auth is .Some(auth) { auth.realm.clone() } else { "" }
+    let realm = message.text(stun.ATTR_REALM) ?? known
+    if realm.is_empty() || nonce.is_empty() { return false }
+
+    // Hash the password with the realm.
+    let text = stun.long_term_key_text(c.config.username, realm, c.config.password)
+    c.auth = .Some(Auth { nonce: nonce.to_vec(), key: PasswordHash.md5(std.bytes.of_str(text)), realm: move realm })
+    true
+}
+
+/// allocated stores the relayed address and starts the renewal.
+priv fn Client.allocated(mut c: Client, message: stun.Message, now: u64) {
+    // Without an address or a lifetime the allocation is useless.
+    let .Ok(relayed) = try message.xor_address(stun.ATTR_XOR_RELAYED_ADDRESS) else { return finish(mut c, .InvalidResponse) }
+    let .Ok(seconds) = try lifetime(message) else { return finish(mut c, .InvalidResponse) }
+    if seconds == 0 { return finish(mut c, .InvalidResponse) }
+
+    // The mapped address is only a hint for the host.
+    let mapped = (try message.xor_address(stun.ATTR_XOR_MAPPED_ADDRESS)).ok()
+    c.phase = .Active
+    set_lifetime(mut c, seconds, now)
+    c.effects.push(.Allocated { relayed, mapped })
+}
+
+/// fail_request handles a request that the server refused, or did not answer when the code is 0.
+priv fn fail_request(mut c: Client, purpose: Purpose, code: u64, now: u64) {
+    match purpose {
+        .Allocate => finish(mut c, if code == 0 { .TimedOut } else { refusal(code) }),
+        .Refresh => {
+            // The allocation is gone, or it lasts until expires_at and there is time to ask again.
+            if is_final(code) { return finish(mut c, refusal(code)) }
+            c.refresh_at = now + std.num.max((c.expires_at - std.num.min(now, c.expires_at)) / 2, SECOND)
+        }
+        .Release => {}
+        .Permit(peers) => refuse_peers(mut c, peers, code),
+        .Bind(peer) => refuse_channel(mut c, peer, code, now),
+    }
+}
+
+/// refusal returns the reason for an error code.
+priv fn refusal(code: u64) -> CloseReason {
+    if code == stun.CODE_UNAUTHORIZED || code == CODE_WRONG_CREDENTIALS { .Unauthorized } else { .Refused { code } }
+}
+
+/// CODE_WRONG_CREDENTIALS reports credentials other than those of the allocation.
+priv const CODE_WRONG_CREDENTIALS: u64 = 441
+
+/// is_final reports whether a refused renewal means that the allocation cannot be used any more.
+priv fn is_final(code: u64) -> bool {
+    code == stun.CODE_ALLOCATION_MISMATCH || refusal(code) == .Unauthorized
+}
+
+/// lifetime reads the seconds until the allocation expires.
+priv fn lifetime(message: stun.Message) -> u64 fails { stun.Error } {
+    let value = message.get(stun.ATTR_LIFETIME)?
+    if value.len() != 4 { fail .InvalidAttribute { kind: stun.ATTR_LIFETIME } }
+    std.bytes.load_u32_be(value, 0).to_u64()
+}

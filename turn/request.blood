@@ -1,0 +1,142 @@
+/// Requests are repeated until the server answers and are signed once the server has asked for it.
+namespace turn
+
+/// MAX_RTO bounds the time between two retransmissions.
+priv const MAX_RTO: u64 = 1_600_000_000
+
+/// MAX_SENDS is how often one request is sent before the client gives up.
+priv const MAX_SENDS: u64 = 7
+
+/// MAX_ATTEMPTS bounds the retries with a new nonce.
+priv const MAX_ATTEMPTS: u64 = 3
+
+/// TRANSPORT_UDP is the protocol number of the relayed transport.
+priv const TRANSPORT_UDP: u8 = 17
+
+/// PasswordHash computes the MD5 digest that RFC 8489 section 9.2.2 derives a long term key with.
+///
+/// The program provides it from a cryptography library that it trusts.
+pub shareable service PasswordHash {
+    /// md5 returns the 16-byte MD5 digest of the text.
+    fn md5(text: [u8]) -> Vec<u8>;
+}
+
+/// Purpose says what a request is for.
+@derive(Eq)
+priv enum Purpose {
+    /// Allocate asks for a relayed address.
+    Allocate
+    /// Refresh renews the allocation.
+    Refresh
+    /// Release ends the allocation and expects no answer.
+    Release
+    /// Permit asks for permissions.
+    Permit { peers: Vec<std.sys.SocketAddr> }
+    /// Bind asks for a channel.
+    Bind { peer: std.sys.SocketAddr }
+}
+
+/// Request is a transaction without an answer.
+priv struct Request {
+    /// id is the transaction identifier.
+    priv id: [u8; 12]
+    /// packet is the wire form.
+    priv packet: Vec<u8>
+    /// purpose says what the request is for.
+    priv purpose: Purpose
+    /// signed reports whether the answer must carry a signature.
+    priv signed: bool
+    /// attempt counts the earlier requests that the server refused for their nonce.
+    priv attempt: u64
+    /// sends counts the transmissions.
+    priv sends: u64
+    /// interval is the time until the next retransmission.
+    priv interval: u64
+    /// deadline is the time to send again or to give up.
+    priv deadline: u64
+}
+
+/// send_request builds, sends and remembers a request.
+priv fn send_request(mut c: Client, move purpose: Purpose, attempt: u64, now: u64) needs { blood_crypto.Native } fails { stun.Error } {
+    // Write what the purpose needs.
+    let id = c.ids.next()?
+    let method = match purpose {
+        .Allocate => stun.METHOD_ALLOCATE,
+        .Refresh | .Release => stun.METHOD_REFRESH,
+        .Permit { .. } => stun.METHOD_CREATE_PERMISSION,
+        .Bind { .. } => stun.METHOD_CHANNEL_BIND,
+    }
+    let message = stun.Message.new(stun.MessageType { method, class: .Request }, id)
+    c.add_attributes(mut message, purpose)?
+
+    // Sign it and send it.
+    let signed = c.sign(mut message)?
+    message.add_fingerprint()?
+    let packet = message.into_vec()
+    c.effects.push(.Transmit { packet: packet.clone() })
+
+    // A release has nobody left to wait for its answer.
+    if purpose == .Release { return }
+    let interval = c.config.initial_rto
+    c.requests.push(Request { id, packet: move packet, purpose: move purpose, signed, attempt, sends: 1, interval, deadline: now + interval })
+}
+
+/// add_attributes writes the attributes that belong to the purpose.
+priv fn Client.add_attributes(c: Client, mut message: stun.Message, purpose: Purpose) fails { stun.Error } {
+    match purpose {
+        .Allocate => {
+            message.add(stun.ATTR_REQUESTED_TRANSPORT, [TRANSPORT_UDP, 0, 0, 0])?
+            if c.config.ipv6 { message.add(stun.ATTR_REQUESTED_ADDRESS_FAMILY, [2u8, 0, 0, 0])? }
+        }
+        .Refresh => {}
+        .Release => message.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 0])?,
+        .Permit(peers) => { for peer in peers { message.add_xor_address(stun.ATTR_XOR_PEER_ADDRESS, peer)? } }
+        .Bind(peer) => {
+            message.add_xor_address(stun.ATTR_XOR_PEER_ADDRESS, peer)?
+            let .Some(at) = c.channels.find_index { channel => channel.peer == peer } else { return }
+            let number = c.channels[at].number
+            message.add(stun.ATTR_CHANNEL_NUMBER, [(number >> 8).to_u8(), (number & 0xff).to_u8(), 0, 0])?
+        }
+    }
+}
+
+/// sign adds the credentials and reports whether the server has asked for them.
+priv fn Client.sign(c: Client, mut message: stun.Message) -> bool needs { blood_crypto.Native } fails { stun.Error } {
+    if c.auth is .Some(auth) {
+        message.add_text(stun.ATTR_USERNAME, c.config.username)?
+        message.add_text(stun.ATTR_REALM, auth.realm)?
+        message.add(stun.ATTR_NONCE, auth.nonce)?
+        message.add_integrity(auth.key)?
+        return true
+    }
+    false
+}
+
+/// retransmit repeats the requests whose time has come and gives up on those that were sent often enough.
+priv fn retransmit(mut c: Client, now: u64) {
+    // Send again with a longer interval.
+    let expired: Vec<[u8; 12]> = []
+    for request in mut c.requests {
+        if now < request.deadline { continue }
+        if request.sends >= MAX_SENDS {
+            expired.push(request.id)
+            continue
+        }
+        request.sends += 1
+        request.interval = std.num.min(request.interval * 2, MAX_RTO)
+        request.deadline = now + request.interval
+        c.effects.push(.Transmit { packet: request.packet.clone() })
+    }
+
+    // Code 0 stands for a server that did not answer.
+    for id in expired {
+        let .Some(request) = take_request(mut c, id) else { continue }
+        fail_request(mut c, request.purpose, 0, now)
+    }
+}
+
+/// take_request removes the request with this identifier.
+priv fn take_request(mut c: Client, id: [u8]) -> Option<Request> {
+    let .Some(at) = c.requests.find_index { request => request.id[0..12] == id } else { return .None }
+    (try std.Vec.swap_remove(mut c.requests, at)).ok()
+}

@@ -1,0 +1,364 @@
+namespace turn
+
+/// TestHash computes MD5 with the standard library, which tests may do.
+priv layer TestHash: PasswordHash {
+    fn md5(text: [u8]) -> Vec<u8> { std.crypto.md5(text)[0..16].to_vec() }
+}
+
+/// MS is one millisecond in nanoseconds.
+priv const MS: u64 = 1_000_000
+
+/// REALM is the realm of the scripted server.
+priv const REALM: str = "example.org"
+
+/// server_key returns the long term key of the test account.
+priv fn server_key() -> Vec<u8> {
+    std.crypto.md5(std.bytes.of_str(stun.long_term_key_text("alice", REALM, "secret")))[0..16].to_vec()
+}
+
+/// peer returns the address of a test peer.
+priv fn peer(last: u8, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, last]), port)
+}
+
+/// client returns an idle client of the test account.
+priv fn client() -> Client {
+    Client.new(Config { username: "alice", password: "secret" }, Vec.filled(16, 7u8))
+}
+
+/// sent decodes the packets that the client transmitted and drops the other effects.
+priv fn sent(mut c: Client) -> Vec<stun.Message> fails { stun.Error } {
+    let messages: Vec<stun.Message> = []
+    for effect in move c.take_effects() {
+        if effect is .Transmit(packet) { messages.push(stun.Message.decode(packet)?) }
+    }
+    messages
+}
+
+/// reply starts a response to a request.
+priv fn reply(request: stun.Message, class: stun.Class) -> stun.Message {
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { id[i] = request.transaction_id()[i] }
+    stun.Message.new(stun.MessageType { method: request.kind().method, class }, id)
+}
+
+/// failure builds an error response with a nonce, signed only when a key is given.
+priv fn failure(request: stun.Message, code: u64, nonce: str, key: Option<Vec<u8>>) -> Vec<u8> needs { blood_crypto.Native } fails { stun.Error } {
+    let message = reply(request, .Failure)
+    message.add_error_code(stun.ErrorCode { code, reason: "test" })?
+    message.add_text(stun.ATTR_REALM, REALM)?
+    message.add_text(stun.ATTR_NONCE, nonce)?
+    if key is .Some(k) { message.add_integrity(k)? }
+    message.into_vec()
+}
+
+/// success signs a success response after adding a lifetime, and the relayed address when the request was an Allocate.
+priv fn success(request: stun.Message, seconds: u8) -> Vec<u8> needs { blood_crypto.Native } fails { stun.Error } {
+    let message = reply(request, .Success)
+    if request.kind().method == stun.METHOD_ALLOCATE {
+        message.add_xor_address(stun.ATTR_XOR_RELAYED_ADDRESS, peer(200, 5000))?
+        message.add_xor_address(stun.ATTR_XOR_MAPPED_ADDRESS, peer(100, 4000))?
+    }
+    message.add(stun.ATTR_LIFETIME, [0u8, 0, 0, seconds])?
+    message.add_integrity(server_key())?
+    message.into_vec()
+}
+
+/// allocated returns a client with an allocation of 200 seconds that began at time 0.
+priv fn allocated() -> Client needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    let c = client()
+    c.apply(.Allocate, 0)
+    c.apply(.Packet { packet: failure(sent(mut c)?[0], 401, "n1", .None)? }, 0)
+    c.apply(.Packet { packet: success(sent(mut c)?[0], 200)? }, 0)
+    let _ = c.take_effects()
+    c
+}
+
+/// answer_all accepts every request that the client has sent and returns the methods.
+priv fn answer_all(mut c: Client, now: u64) -> Vec<u16> needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    let methods: Vec<u16> = []
+    for request in sent(mut c)? {
+        methods.push(request.kind().method)
+        if request.kind().class == .Request {
+            request.check_integrity(server_key())?
+            c.apply(.Packet { packet: success(request, 200)? }, now)
+        }
+    }
+    methods
+}
+
+test "an allocation signs its second request and reports both addresses" {
+    provide { blood_crypto.Native, TestHash } {
+        // The first request has no credentials.
+        let c = client()
+        assert c.next_deadline() == .None
+        c.apply(.Allocate, 0)
+        c.apply(.Allocate, 0)
+        let first = sent(mut c)?
+        assert first.len() == 1
+        assert !first[0].contains(stun.ATTR_USERNAME)
+        assert first[0].get(stun.ATTR_REQUESTED_TRANSPORT)?.to_vec() == [17, 0, 0, 0]
+
+        // The second one answers the challenge.
+        c.apply(.Packet { packet: failure(first[0], 401, "n1", .None)? }, 1)
+        let second = sent(mut c)?
+        assert second.len() == 1
+        assert second[0].text(stun.ATTR_NONCE)? == "n1"
+        second[0].check_integrity(server_key())?
+        second[0].check_fingerprint()?
+        c.apply(.Packet { packet: success(second[0], 200)? }, 2)
+        assert c.take_effects() == [.Allocated { relayed: peer(200, 5000), mapped: .Some(peer(100, 4000)) }]
+        assert c.is_active()
+        assert c.next_deadline() == .Some(2 + 100 * SECOND)
+    }
+}
+
+test "wrong credentials, errors and an alternate server end the allocation" {
+    provide { blood_crypto.Native, TestHash } {
+        for (code, reason) in [
+            (401u64, CloseReason.Unauthorized), (441u64, CloseReason.Unauthorized), (486u64, CloseReason.Refused { code: 486 }),
+        ] {
+            let c = client()
+            c.apply(.Allocate, 0)
+            c.apply(.Packet { packet: failure(sent(mut c)?[0], 401, "n1", .None)? }, 0)
+            c.apply(.Packet { packet: failure(sent(mut c)?[0], code, "n1", .Some(server_key()))? }, 0)
+            assert c.take_effects() == [.Closed { reason }]
+            assert c.next_deadline() == .None
+        }
+
+        // The first answer can already point elsewhere.
+        let c = client()
+        c.apply(.Allocate, 0)
+        let redirect = reply(sent(mut c)?[0], .Failure)
+        redirect.add_error_code(stun.ErrorCode { code: 300, reason: "" })?
+        redirect.add_address(stun.ATTR_ALTERNATE_SERVER, peer(9, 3478))?
+        c.apply(.Packet { packet: redirect.into_vec() }, 0)
+        assert c.take_effects() == [.Closed { reason: .TryAlternate { server: peer(9, 3478) } }]
+    }
+}
+
+test "a stale nonce repeats the request, but not forever" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Permit { peer: peer(1, 1) }, 0)
+        for nonce in ["n2", "n3", "n4"] {
+            c.apply(.Packet { packet: failure(sent(mut c)?[0], 438, nonce, .None)? }, 0)
+        }
+        let last = sent(mut c)?
+        assert last.len() == 1
+        assert last[0].text(stun.ATTR_NONCE)? == "n4"
+        c.apply(.Packet { packet: failure(last[0], 438, "n5", .None)? }, 0)
+        assert c.take_effects() == [.PeerRefused { peer: peer(1, 1), code: 438 }]
+        assert c.is_active()
+    }
+}
+
+test "data waits for the permission, then uses indications until the channel is ready" {
+    provide { blood_crypto.Native, TestHash } {
+        // Two ports of one address share a permission.
+        let c = allocated()?
+        c.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        c.apply(.Send { peer: peer(1, 11), data: [2] }, 0)
+        let requests = sent(mut c)?
+        assert requests.len() == 1
+        assert requests[0].kind().method == stun.METHOD_CREATE_PERMISSION
+        assert requests[0].xor_address(stun.ATTR_XOR_PEER_ADDRESS)? == peer(1, 10)
+
+        // The grant sends both datagrams and asks for two channels.
+        c.apply(.Packet { packet: success(requests[0], 1)? }, 0)
+        let flushed = sent(mut c)?
+        assert flushed.map { message => message.kind().method } ==
+            [stun.METHOD_CHANNEL_BIND, stun.METHOD_SEND, stun.METHOD_CHANNEL_BIND, stun.METHOD_SEND]
+        assert flushed[1].get(stun.ATTR_DATA)?.to_vec() == [1]
+        assert flushed[3].xor_address(stun.ATTR_XOR_PEER_ADDRESS)? == peer(1, 11)
+        assert flushed[2].get(stun.ATTR_CHANNEL_NUMBER)?.to_vec() == [0x40, 1, 0, 0]
+
+        // A ready channel carries data in both directions.
+        c.apply(.Packet { packet: success(flushed[2], 1)? }, 0)
+        c.apply(.Send { peer: peer(1, 11), data: [3] }, 0)
+        assert c.take_effects() == [.Transmit { packet: [0x40, 1, 0, 1, 3, 0, 0, 0] }]
+        c.apply(.Packet { packet: [0x40, 1, 0, 2, 8, 9] }, 0)
+        assert c.take_effects() == [.Data { peer: peer(1, 11), data: [8, 9] }]
+        c.apply(.Packet { packet: [0x40, 5, 0, 2, 8, 9] }, 0)
+        assert c.take_effects().is_empty()
+
+        // The server can also deliver an indication.
+        let data = stun.Message.new(stun.MessageType { method: stun.METHOD_DATA, class: .Indication }, [0u8; 12])
+        data.add_xor_address(stun.ATTR_XOR_PEER_ADDRESS, peer(3, 3))?
+        data.add(stun.ATTR_DATA, [7])?
+        c.apply(.Packet { packet: data.into_vec() }, 0)
+        assert c.take_effects() == [.Data { peer: peer(3, 3), data: [7] }]
+    }
+}
+
+test "the queue of a silent server is bounded and a refusal clears it" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        for _ in 0..MAX_QUEUED + 5 { c.apply(.Send { peer: peer(1, 10), data: [1] }, 0) }
+        let requests = sent(mut c)?
+        c.apply(.Packet { packet: success(requests[0], 1)? }, 0)
+        assert sent(mut c)?.len() == MAX_QUEUED + 1
+
+        // The next datagram to a refused peer asks again.
+        c.apply(.Send { peer: peer(2, 10), data: [1] }, 0)
+        c.apply(.Packet { packet: failure(sent(mut c)?[0], 403, "n1", .Some(server_key()))? }, 0)
+        assert c.take_effects() == [.PeerRefused { peer: peer(2, 10), code: 403 }]
+        c.apply(.Send { peer: peer(2, 10), data: [1] }, 0)
+        assert sent(mut c)?.len() == 1
+    }
+}
+
+test "timers renew the allocation, the permission and the channel" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        assert answer_all(mut c, 0)? == [stun.METHOD_CREATE_PERMISSION]
+        assert answer_all(mut c, 0)? == [stun.METHOD_CHANNEL_BIND, stun.METHOD_SEND]
+
+        // Follow the deadlines for 6 minutes. The server grants 200 seconds each time.
+        let refreshes: u64 = 0
+        let permissions: u64 = 0
+        let channels: u64 = 0
+        loop {
+            let .Some(deadline) = c.next_deadline() else { assert false; return }
+            if deadline > 360 * SECOND { break }
+            c.apply(.Timer, deadline)
+            for method in answer_all(mut c, deadline)? {
+                if method == stun.METHOD_REFRESH { refreshes += 1 }
+                if method == stun.METHOD_CREATE_PERMISSION { permissions += 1 }
+                if method == stun.METHOD_CHANNEL_BIND { channels += 1 }
+            }
+        }
+        assert (refreshes, permissions, channels) == (3, 3, 1)
+    }
+}
+
+test "a request is repeated with growing intervals and then given up" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = client()
+        c.apply(.Allocate, 0)
+        let first = c.take_effects()
+        let times: Vec<u64> = []
+        loop {
+            let .Some(deadline) = c.next_deadline() else { break }
+            c.apply(.Timer, deadline)
+            times.push(deadline / MS)
+            let effects = c.take_effects()
+            assert effects == first || effects == [.Closed { reason: .TimedOut }]
+        }
+        assert times == [200, 600, 1400, 3000, 4600, 6200, 7800]
+    }
+}
+
+test "an allocation that the server does not renew expires" {
+    provide { blood_crypto.Native, TestHash } {
+        // Without answers the client keeps asking until the end.
+        let c = allocated()?
+        let end: u64 = 0
+        while c.next_deadline() is .Some(deadline) {
+            end = deadline
+            c.apply(.Timer, deadline)
+        }
+        assert end == 200 * SECOND
+        let effects = c.take_effects()
+        assert effects[effects.len() - 1] == .Closed { reason: .Expired }
+
+        // A mismatch means that the server has already dropped it.
+        let gone = allocated()?
+        gone.apply(.Timer, 100 * SECOND)
+        gone.apply(.Packet { packet: failure(sent(mut gone)?[0], 437, "n1", .None)? }, 100 * SECOND)
+        assert gone.take_effects() == [.Closed { reason: .Refused { code: 437 } }]
+    }
+}
+
+test "forged and unknown responses change nothing" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Timer, 100 * SECOND)
+        let request = sent(mut c)?
+        let before = c.next_deadline()
+
+        // An unsigned success, a success under another key and an unsigned refusal are all ignored.
+        let unsigned = reply(request[0], .Success)
+        unsigned.add(stun.ATTR_LIFETIME, [0u8, 0, 0, 0])?
+        c.apply(.Packet { packet: unsigned.bytes().to_vec() }, 100 * SECOND)
+        unsigned.add_integrity(Vec.filled(16, 1u8))?
+        c.apply(.Packet { packet: unsigned.into_vec() }, 100 * SECOND)
+        c.apply(.Packet { packet: failure(request[0], 403, "n1", .None)? }, 100 * SECOND)
+        c.apply(.Packet { packet: [] }, 100 * SECOND)
+        c.apply(.Packet { packet: [0x40, 0, 0xff, 0xff] }, 100 * SECOND)
+        assert c.take_effects().is_empty()
+        assert c.next_deadline() == before
+        assert c.is_active()
+    }
+}
+
+test "a refused channel falls back to indications and a refused renewal keeps it" {
+    provide { blood_crypto.Native, TestHash } {
+        // Before the channel was ever ready, 400 means that it cannot be used.
+        let c = allocated()?
+        c.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        let _ = answer_all(mut c, 0)?
+        let bind = sent(mut c)?
+        c.apply(.Packet { packet: failure(bind[0], 400, "n1", .Some(server_key()))? }, 0)
+        c.apply(.Send { peer: peer(1, 10), data: [2] }, 0)
+        let sends = sent(mut c)?
+        assert sends.len() == 1
+        assert sends[0].kind().method == stun.METHOD_SEND
+
+        // Once it was ready, 400 leaves it in use.
+        let ready = allocated()?
+        ready.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        let _ = answer_all(mut ready, 0)?
+        let _ = answer_all(mut ready, 0)?
+        refuse_channel(mut ready, peer(1, 10), 400, SECOND)
+        ready.apply(.Send { peer: peer(1, 10), data: [3] }, SECOND)
+        assert ready.take_effects() == [.Transmit { packet: [0x40, 0, 0, 1, 3, 0, 0, 0] }]
+
+        // A renewal without an answer leaves the end of the channel in doubt.
+        refuse_channel(mut ready, peer(1, 10), 0, 2 * SECOND)
+        ready.apply(.Send { peer: peer(1, 10), data: [4] }, 2 * SECOND)
+        assert sent(mut ready)?[0].kind().method == stun.METHOD_SEND
+    }
+}
+
+test "a channel that the server never confirms carries no data" {
+    provide { blood_crypto.Native, TestHash } {
+        // The permission is granted, and every copy of the channel request is lost.
+        let c = allocated()?
+        c.apply(.Send { peer: peer(1, 10), data: [1] }, 0)
+        assert answer_all(mut c, 0)? == [stun.METHOD_CREATE_PERMISSION]
+        for _ in 0..10 {
+            let now = c.next_deadline() ?? break
+            if now > 10 * SECOND { break }
+            c.apply(.Timer, now)
+        }
+        let _ = c.take_effects()
+
+        // The server would drop a frame for a channel that it may not know.
+        c.apply(.Send { peer: peer(1, 10), data: [2] }, 10 * SECOND)
+        let sends = sent(mut c)?
+        assert sends.len() == 1 && sends[0].kind().method == stun.METHOD_SEND
+    }
+}
+
+test "closing releases the allocation once" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        c.apply(.Close, 5)
+        let effects = c.take_effects()
+        assert effects.len() == 2
+        let .Transmit(packet) = effects[0] else { assert false; return }
+        let release = stun.Message.decode(packet)?
+        assert release.kind().method == stun.METHOD_REFRESH
+        assert release.get(stun.ATTR_LIFETIME)?.to_vec() == [0, 0, 0, 0]
+        assert effects[1] == .Closed { reason: .Requested }
+        assert c.auth is .None
+
+        // Nothing happens after the end.
+        c.apply(.Close, 6)
+        c.apply(.Send { peer: peer(1, 1), data: [1] }, 6)
+        c.apply(.Timer, 900 * SECOND)
+        assert c.take_effects().is_empty()
+    }
+}

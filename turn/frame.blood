@@ -1,0 +1,72 @@
+/// Frames separate relayed data from STUN messages on the connection to a TURN server.
+namespace turn
+
+/// MIN_CHANNEL is the lowest channel number.
+pub const MIN_CHANNEL: u16 = 0x4000
+
+/// MAX_CHANNEL is the highest channel number of RFC 8656, which keeps channels apart from DTLS and RTP.
+pub const MAX_CHANNEL: u16 = 0x4fff
+
+/// CHANNEL_HEADER_SIZE is the size of the channel number and the length.
+pub const CHANNEL_HEADER_SIZE: u64 = 4
+
+/// MAX_DATA_BYTES is the longest payload that a channel frame can count.
+pub const MAX_DATA_BYTES: u64 = 65535
+
+/// STUN_HEADER_SIZE is the size of the header that states the length of a STUN message.
+priv const STUN_HEADER_SIZE: u64 = 20
+
+/// FrameError reports bytes that are neither a STUN message nor a channel frame.
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// NotTurn reports a first byte that no TURN frame has.
+    NotTurn
+    /// UnexpectedEnd reports a frame that is shorter than its stated length.
+    UnexpectedEnd
+}
+
+/// is_channel_data reports whether a packet starts like a channel frame.
+pub fn is_channel_data(packet: [u8]) -> bool {
+    packet.len() >= CHANNEL_HEADER_SIZE && packet[0] >= 0x40 && packet[0] <= 0x4f
+}
+
+/// encode_channel_data returns a frame that is padded to a 4-byte boundary, as stream connections require.
+pub fn encode_channel_data(channel: u16, data: [u8]) -> Vec<u8> requires data.len() <= MAX_DATA_BYTES {
+    // The length leaves the padding out.
+    let frame = std.bytes.Bytes.with_capacity(CHANNEL_HEADER_SIZE + padded(data.len()))
+    frame.push_u16_be(channel)
+    frame.push_u16_be(data.len().to_u16())
+    frame.push_bytes(data)
+
+    // Pad with zeros.
+    for _ in data.len()..padded(data.len()) { frame.push_byte(0) }
+    frame.into_vec()
+}
+
+/// channel_number returns the channel of a frame that is_channel_data accepted.
+pub fn channel_number(frame: [u8]) -> u16 requires frame.len() >= CHANNEL_HEADER_SIZE {
+    std.bytes.load_u16_be(frame, 0)
+}
+
+/// channel_payload returns the data of a frame and ignores its padding.
+pub fn channel_payload(frame: [u8]) -> [u8] fails { FrameError } {
+    if !is_channel_data(frame) { fail .NotTurn }
+    let end = CHANNEL_HEADER_SIZE + std.bytes.load_u16_be(frame, 2).to_u64()
+    if frame.len() < end { fail .UnexpectedEnd }
+    frame[CHANNEL_HEADER_SIZE..end]
+}
+
+/// frame_length returns the size of the first frame in the bytes of a stream, or none while its header is incomplete.
+pub fn frame_length(stream: [u8]) -> Option<u64> fails { FrameError } {
+    // The first byte tells the two kinds of frames apart.
+    if stream.len() < CHANNEL_HEADER_SIZE { return .None }
+    let length = std.bytes.load_u16_be(stream, 2).to_u64()
+    if stream[0] < 4 { return .Some(STUN_HEADER_SIZE + length) }
+    if !is_channel_data(stream) { fail .NotTurn }
+    .Some(CHANNEL_HEADER_SIZE + padded(length))
+}
+
+/// padded rounds a length up to a whole number of 4-byte words.
+priv fn padded(len: u64) -> u64 {
+    (len + 3) & ~3u64
+}

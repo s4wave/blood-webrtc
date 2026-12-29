@@ -59,8 +59,11 @@ priv fn acknowledge(mut a: Association, number: u32, gaps: Vec<Gap>, now: u64) {
     let covered = cumulative
     for gap in gaps {
         let to = std.num.min(gap.to, queue_end(a.outbound.sent) - 1)
+        let start = std.num.max(gap.from, covered + 1)
+        if start > to { continue }
+
         // Blocks that overlap must not make this walk the same chunks again.
-        for tsn in std.num.max(gap.from, covered + 1)..std.num.max(gap.from, to + 1) {
+        for tsn in start..to + 1 {
             let fresh = arrive(mut a.outbound, tsn, now, mut round_trip)
             if fresh > 0 { highest = tsn }
             bytes += fresh
@@ -91,7 +94,7 @@ priv fn arrive(mut o: Outbound, tsn: u64, now: u64, mut round_trip: Option<u64>)
     o.lanes[o.messages.items[slot(o.messages, chunk.message)].lane].buffered -= size
 
     // After a repetition nobody knows which copy arrived, and after a timeout the time covers the wait for the timer.
-    if chunk.state == .Flying && chunk.sends == 1 { round_trip = .Some(now - chunk.sent_at) }
+    if chunk.state == .Flying && chunk.sends == 1 && now >= chunk.sent_at { round_trip = .Some(now - chunk.sent_at) }
     size
 }
 

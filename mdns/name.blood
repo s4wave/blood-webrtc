@@ -7,10 +7,21 @@ pub const MAX_NAME_BYTES: u64 = 253
 /// MAX_LABEL_BYTES is the longest part between two dots.
 priv const MAX_LABEL_BYTES: u64 = 63
 
-/// is_local reports whether a name can be resolved: it ends in .local and each part has a valid length.
+/// is_local reports whether a name can be resolved: it ends in .local and each part has valid length and characters.
 pub fn is_local(name: str) -> bool {
     let normal = normalize(name)
-    normal.len() <= MAX_NAME_BYTES && normal.ends_with(".local") && normal.split(".").all { label => !label.is_empty() && label.len() <= MAX_LABEL_BYTES }
+    normal.len() <= MAX_NAME_BYTES
+        && normal.ends_with(".local")
+        && normal.split(".").all { label => !label.is_empty() && label.len() <= MAX_LABEL_BYTES && is_printable_label(label) }
+}
+
+/// is_printable_label reports whether a DNS label contains only printable non-whitespace ASCII bytes.
+priv fn is_printable_label(label: str) -> bool {
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
 }
 
 /// normalize returns a name in lower case without the final dot, because names compare without regard to case.
@@ -60,9 +71,10 @@ priv fn read_name(packet: [u8], start: u64) -> Name fails { Malformed } {
             continue
         }
 
-        // Append one label.
+        // Append one label, counting the dot separator against MAX_NAME_BYTES.
         let end = at + 1 + length
-        if length > MAX_LABEL_BYTES || end > packet.len() || text.len() + length > MAX_NAME_BYTES { fail Malformed {} }
+        let sep: u64 = if text.is_empty() { 0 } else { 1 }
+        if length > MAX_LABEL_BYTES || end > packet.len() || text.len() + sep + length > MAX_NAME_BYTES { fail Malformed {} }
         if !text.is_empty() { text.push_byte(46) }
         text.push_bytes(packet[at + 1..end])
         at = end

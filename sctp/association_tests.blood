@@ -400,3 +400,36 @@ test "congestion control and RTO tuning knobs configure the association" {
     expire_outbound(mut l.a.side, l.now)
     assert l.a.side.outbound.window == 2320 && l.a.side.outbound.threshold >= 6960
 }
+
+test "malformed SACK gaps, cross-stream fragments, odd reconfig, and partial forward TSN are handled safely" {
+    let l = link()
+    connect_a(mut l)
+    l.a.side.send(1, 51, body(1, 3000), SendOptions {}, l.now)?
+    let _ = file(mut l.a)
+
+    // Out-of-order and past-end SACK gap blocks do not panic or corrupt congestion state.
+    let base = l.a.side.outbound.sent.first - 1
+    acknowledge(mut l.a.side, low32(base), [Gap { from: base + 100, to: base + 200 }, Gap { from: base + 2, to: base + 2 }], l.now)
+    acknowledge(mut l.a.side, low32(base), [Gap { from: base + 1, to: base + 1 }], 0)
+
+    // Adjacent fragments with different stream IDs must not splice into one message.
+    let f1 = Fragment { first: 100, next: 101, begins: true, ends: false, ordered: true, stream: 1, ssn: 0, ppid: 51, data: [] }
+    let f2 = Fragment { first: 101, next: 102, begins: false, ends: true, ordered: true, stream: 2, ssn: 0, ppid: 51, data: [] }
+    let fragments: Vec<Fragment> = []
+    let _ = join_fragment(mut fragments, move f1, [1u8, 2])
+    let _ = join_fragment(mut fragments, move f2, [3u8, 4])
+    assert fragments.len() == 2
+
+    // Odd-length RE_CONFIG reset and partial FORWARD_TSN trailing bytes are ignored.
+    let before_cum = l.b.side.inbound.cumulative
+    receive_forward(mut l.b.side, [0u8, 0, 0, 99, 0, 1])
+    assert l.b.side.inbound.cumulative == before_cum
+    receive_reset(mut l.b.side, Vec.filled(13, 0u8))
+    assert l.b.side.reconfig.held.is_none()
+
+    // Early RE_CONFIG before Connected is ignored.
+    let idle = link()
+    idle.a.side.connect(idle.now)
+    receive_reconfig(mut idle.a.side, Vec.filled(16, 0u8), idle.now)
+    assert idle.a.side.reconfig.held.is_none()
+}

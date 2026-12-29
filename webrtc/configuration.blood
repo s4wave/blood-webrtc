@@ -208,12 +208,12 @@ priv fn parse_asn1_time_ns(tag: u8, bytes: [u8]) -> Option<u64> {
     let mp = if month > 2 { month - 3 } else { month + 9 }
     let doy = (153 * mp + 2) / 5 + day - 1
 
-    // Reject dates before the Unix epoch and scale seconds to nanoseconds.
+    // Reject dates before the Unix epoch and saturate to u64.MAX for far-future RFC 5280 dates such as 99991231235959Z.
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
     if era * 146097 + doe < 719468 { return .None }
     let days = era * 146097 + doe - 719468
     let secs = days * 86400 + hour * 3600 + minute * 60 + second
-    .Some(secs * 1_000_000_000)
+    .Some(secs.saturating_mul(1_000_000_000))
 }
 
 /// parse_digits reads an ASCII decimal integer of exact length from bytes.

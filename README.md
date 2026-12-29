@@ -99,8 +99,8 @@ scope {
     // Handle ICE candidates and data channel events until recv times out.
     while (try pc.recv(30_000_000_000)) is .Ok(event) {
         match move event {
-            .CandidateFound(candidate) => signal_candidate(candidate),
-            .DataChannelOpened(channel) if channel == chat => {
+            .CandidateFound { candidate } => signal_candidate(candidate),
+            .DataChannelOpened { channel } if channel == chat => {
                 pc.send_text(chat, "hello")?
             }
             .DataChannelMessage { data, .. } => show(data),

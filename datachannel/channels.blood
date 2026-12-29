@@ -288,6 +288,9 @@ priv fn hold(mut c: Channels, at: u64, move event: Event) {
 
 /// handle_control takes a message that opens or accepts a channel, and that has at least one byte as every SCTP message.
 priv fn handle_control(mut c: Channels, id: u16, data: [u8], now: u64) {
+    // Guard against empty control payloads and reserved stream IDs.
+    if data.is_empty() { return }
+
     // An ACK frees the channel from the order. Pion pads it, so only its first byte counts.
     let found = c.index.lookup(id)
     if found is .Some(at) {
@@ -295,10 +298,10 @@ priv fn handle_control(mut c: Channels, id: u16, data: [u8], now: u64) {
         return
     }
 
-    // The peer must open its own numbers, and in the right form. Otherwise the stream goes back to it.
+    // The peer must open its own numbers below ID_LIMIT, and in the right form. Otherwise the stream goes back to it.
     let opened = decode_open(data)
     if move opened is .Some(options) {
-        if !is_own_id(c, id) {
+        if !is_own_id(c, id) && id.to_u32() < ID_LIMIT {
             // Without a stream back, or at the end of the association, nobody could use the channel.
             if (try c.association.send(id, PPID_CONTROL, [ACK], sctp.SendOptions {}, now)).is_err() { return }
             add_channel(mut c, Channel { id, ordered: options.ordered, reliability: options.reliability })
@@ -306,6 +309,7 @@ priv fn handle_control(mut c: Channels, id: u16, data: [u8], now: u64) {
             return
         }
     }
+    if id.to_u32() >= ID_LIMIT { return }
     use_id(mut c, id)
     add_channel(mut c, Channel { id, ordered: true, reliability: .Reliable, known: false })
     begin_close(mut c, c.channels.len() - 1, now)

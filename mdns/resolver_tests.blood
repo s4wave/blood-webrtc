@@ -459,3 +459,19 @@ test "a name that ends early leaves the question type to the next bytes" {
     let message = decode_message(out.into_vec())?
     assert message.questions.len() == 1 && message.questions[0].name == ""
 }
+
+test "read_name counts dot separators against MAX_NAME_BYTES and is_local rejects control bytes" {
+    // 63 + 1 + 63 + 1 + 63 + 1 + 62 = 254 bytes (over MAX_NAME_BYTES even though labels sum to 251).
+    let out = std.bytes.Bytes.new()
+    for len in [63u8, 63, 63, 62] {
+        out.push_byte(len)
+        for _ in 0..len.to_u64() { out.push_byte('a') }
+    }
+    out.push_byte(0)
+    assert (try read_name(out.view_of(), 0)).is_err()
+
+    // Reject whitespace and ASCII control bytes in .local names.
+    for bad in ["foo bar.local", "foo\r\n.local", "foo\t.local", "foo\x00.local"] {
+        assert !is_local(bad)
+    }
+}

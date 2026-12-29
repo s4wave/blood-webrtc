@@ -21,6 +21,18 @@ pub struct SrtpKeys {
     pub remote: MasterKey
 }
 
+/// cleanse overwrites the exported master keys and salts for both directions with zeros.
+pub fn SrtpKeys.cleanse(mut k: SrtpKeys) needs { blood_crypto.Native } {
+    cleanse_master_key(mut k.local)
+    cleanse_master_key(mut k.remote)
+}
+
+/// cleanse_master_key overwrites one master key and its salt with zeros.
+priv fn cleanse_master_key(mut k: MasterKey) needs { blood_crypto.Native } {
+    blood_crypto.cleanse(mut k.key[..])
+    blood_crypto.cleanse(mut k.salt[..])
+}
+
 /// export_srtp_keys returns the media keys, or none when the peers agreed on no profile.
 priv fn export_srtp_keys(conn: blood_crypto.DtlsConnection, role: Role) -> Option<SrtpKeys> needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
     // The bytes hold the client key, the server key, the client salt and the server salt.
@@ -28,6 +40,7 @@ priv fn export_srtp_keys(conn: blood_crypto.DtlsConnection, role: Role) -> Optio
     let key_size = profile.key_length()
     let salt_size = profile.salt_length()
     let bytes = conn.export_keying_material(blood_crypto.SRTP_EXPORT_LABEL, 2 * (key_size + salt_size))?
+    defer blood_crypto.cleanse(mut bytes[..])
 
     // Each side sends with the keys of its own role.
     let salts = 2 * key_size

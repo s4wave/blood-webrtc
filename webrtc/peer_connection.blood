@@ -113,6 +113,7 @@ pub fn PeerConnection.graceful_close(pc: PeerConnection) -> bool needs { std.sys
 pub fn PeerConnection.create_offer(pc: PeerConnection, options: webrtc_peer.OfferOptions) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     let random = random_bytes(ice.RANDOM_BYTES)?
+    defer blood_crypto.cleanse(mut random[..])
     act(pc) { mut c => carried(try c.connection.create_offer(options, random), mut c) }?
 }
 
@@ -126,6 +127,7 @@ pub fn PeerConnection.create_answer(pc: PeerConnection) -> jsep.SessionDescripti
 pub fn PeerConnection.create_answer_with_options(pc: PeerConnection, options: webrtc_peer.AnswerOptions) -> jsep.SessionDescription
     needs { std.sys.Clock, std.sys.Random, blood_crypto.Native } fails { rtcerr.Error } {
     let random = random_bytes(ice.RANDOM_BYTES)?
+    defer blood_crypto.cleanse(mut random[..])
     act(pc) { mut c => carried(try c.connection.create_answer_with_options(options, random), mut c) }?
 }
 

@@ -39,6 +39,12 @@ pub fn Sender.new_with_config(
 /// config returns the SRTP options configured for this sender.
 pub fn Sender.config(s: Sender) -> Config { s.config }
 
+/// cleanse overwrites the RTP and RTCP session keys in memory with zeros.
+pub fn Sender.cleanse(mut s: Sender) needs { blood_crypto.Native } {
+    cleanse_session_keys(mut s.rtp)
+    cleanse_session_keys(mut s.rtcp)
+}
+
 /// protect_rtp returns the protected form of an RTP packet.
 ///
 /// Two different packets must never share a stream and a sequence number between wraps, because they would share a

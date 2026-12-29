@@ -53,7 +53,9 @@ priv fn read_transport_feedback(body: [u8]) -> TransportFeedback fails { Error }
     let at = FEEDBACK_INFO_SIZE
     while symbols.len() < count {
         if body.len() < at + 2 { fail .UnexpectedEnd }
-        push_chunk_symbols(std.bytes.load_u16_be(body, at), count - symbols.len(), mut symbols)
+        let word = std.bytes.load_u16_be(body, at)
+        if word >> 15 == 0 && (word & 0x1fff) == 0 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
+        push_chunk_symbols(word, count - symbols.len(), mut symbols)
         at += 2
     }
 

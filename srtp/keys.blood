@@ -22,6 +22,13 @@ priv struct SessionKeys {
     priv salt: Vec<u8>
 }
 
+/// cleanse_session_keys overwrites the derived session key material with zeros.
+priv fn cleanse_session_keys(mut k: SessionKeys) needs { blood_crypto.Native } {
+    blood_crypto.cleanse(mut k.cipher_key[..])
+    blood_crypto.cleanse(mut k.auth_key[..])
+    blood_crypto.cleanse(mut k.salt[..])
+}
+
 /// derive_keys returns the session keys behind a master key, for a key derivation rate of zero.
 priv fn derive_keys(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], first_label: u8) -> SessionKeys needs { blood_crypto.Native } fails { Error } {
     if key.len() != profile.key_length() || salt.len() != profile.salt_length() { fail .InvalidKey }
@@ -37,6 +44,7 @@ priv fn derive_keys(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], fi
 priv fn derive(key: [u8], salt: [u8], label: u8, size: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     // The label sits above a 48-bit packet index of zero.
     let block: Vec<u8> = Vec.filled(blood_crypto.AES_BLOCK_LENGTH, 0u8)
+    defer blood_crypto.cleanse(mut block[..])
     for i in 0..salt.len() { block[i] = salt[i] }
     block[7] = block[7] ^ label
 
@@ -50,6 +58,7 @@ priv fn derive(key: [u8], salt: [u8], label: u8, size: u64) -> Vec<u8> needs { b
     // AES-256 encrypts the counter blocks one by one, and two blocks are the most that a key needs.
     for i in 0..(size + 15) / 16 {
         let stream = block.clone()
+        defer blood_crypto.cleanse(mut stream[..])
         stream[15] = i.to_u8()
         blood_crypto.aes256_block_encrypt(key, mut stream[..]) catch { e => fail from_crypto(e) }
         for j in i * 16..std.num.min(size, i * 16 + 16) { out[j] = stream[j - i * 16] }

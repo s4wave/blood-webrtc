@@ -195,14 +195,19 @@ priv fn find_first(count: u64, holds: u64 -> bool) -> u64 {
     low
 }
 
+/// same_message reports whether two fragments belong to the same SCTP user message.
+priv fn same_message(left: Fragment, right: Fragment) -> bool {
+    left.stream == right.stream && left.ordered == right.ordered && (!left.ordered || left.ssn == right.ssn)
+}
+
 /// join_fragment adds a chunk to the fragment before or behind it, or starts a new one, and returns its index.
 ///
 /// Chunks that arrive in order extend one fragment, so a message costs time in proportion to its size.
 priv fn join_fragment(mut fragments: Vec<Fragment>, move part: Fragment, data: [u8]) -> u64 {
-    // Look at both neighbors.
+    // Look at both neighbors and join only fragments of the same stream and sequence number.
     let at = find_first(fragments.len()) { k => fragments[k].first > part.first }
-    let joins_left = at > 0 && !part.begins && fragments[at - 1].next == part.first && !fragments[at - 1].ends
-    let joins_right = at < fragments.len() && !part.ends && fragments[at].first == part.next && !fragments[at].begins
+    let joins_left = at > 0 && !part.begins && fragments[at - 1].next == part.first && !fragments[at - 1].ends && same_message(fragments[at - 1], part)
+    let joins_right = at < fragments.len() && !part.ends && fragments[at].first == part.next && !fragments[at].begins && same_message(part, fragments[at])
 
     // Append to the left one, and then the right one to it.
     if joins_left {
@@ -282,7 +287,7 @@ priv fn deliver_waiting(mut a: Association, at: u64, skipped: u64) {
 /// receive_forward skips the chunks that the peer abandoned.
 priv fn receive_forward(mut a: Association, value: [u8]) {
     // The answer shows the peer how far this side is.
-    if value.len() < 4 || !(carries_data(a.phase)) { return }
+    if value.len() < 4 || value.len() % 4 != 0 || !(carries_data(a.phase)) { return }
     let last = extend32(a.inbound.cumulative, std.bytes.load_u32_be(value, 0))
     a.inbound.ack_now = true
     if last <= a.inbound.cumulative { return }

@@ -169,12 +169,13 @@ pub fn Connection.close_data_channel(mut c: Connection, channel: u64, now: u64) 
 }
 
 /// start_association begins SCTP once DTLS is connected and both descriptions have a section for it.
-priv fn start_association(mut c: Connection, now: u64) {
+priv fn start_association(mut c: Connection, now: u64) needs { blood_crypto.Native } {
     // Both conditions come in any order.
     if !c.data.is_agreed || c.dtls_state != .Connected || c.data.state != .New { return }
     c.data.state = .Connecting
     let role: datachannel.Role = if c.secure[0].role == .Client { .Client } else { .Server }
     c.data.associations.push(datachannel.Channels.new(c.data.limits.clone(), role, c.data.seed))
+    blood_crypto.cleanse(mut c.data.seed[..])
 
     // The channels of the application come first, in their order.
     for at in 0..c.data.channels.len() {

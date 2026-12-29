@@ -168,7 +168,7 @@ pub fn Client.retry_alternate(mut c: Client, current: std.sys.SocketAddr, server
     c.visited_servers.push(server)
     c.alternate_hops += 1
     c.phase = .Allocating
-    c.auth = .None
+    cleanse_auth(mut c)
     c.requests.clear()
     c.permissions.clear()
     c.channels.clear()
@@ -231,11 +231,18 @@ priv fn Client.handle(mut c: Client, move event: Event, now: u64) needs { blood_
     }
 }
 
+/// cleanse_auth overwrites any cached authentication key with zeros and clears c.auth.
+priv fn cleanse_auth(mut c: Client) needs { blood_crypto.Native } {
+    if std.mem.take(mut c.auth) is .Some(auth) {
+        blood_crypto.cleanse(mut auth.key[..])
+    }
+}
+
 /// finish drops all state and reports why.
-priv fn finish(mut c: Client, reason: CloseReason) {
+priv fn finish(mut c: Client, reason: CloseReason) needs { blood_crypto.Native } {
     // A closed client holds no secrets of the exchange and no timers.
     c.phase = .Ended
-    c.auth = .None
+    cleanse_auth(mut c)
     c.requests.clear()
     c.permissions.clear()
     c.channels.clear()
@@ -263,6 +270,7 @@ priv fn Client.tick(mut c: Client, now: u64) needs { blood_crypto.Native } fails
 
 /// set_lifetime stores the lifetime that the server granted and schedules the renewal at its half.
 priv fn set_lifetime(mut c: Client, seconds: u64, now: u64) {
-    c.expires_at = now + seconds * SECOND
-    c.refresh_at = now + std.num.max(seconds * SECOND / 2, SECOND)
+    let span = seconds.saturating_mul(SECOND)
+    c.expires_at = now.saturating_add(span)
+    c.refresh_at = now.saturating_add(std.num.max(span / 2, SECOND))
 }

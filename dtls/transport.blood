@@ -139,7 +139,7 @@ pub fn Transport.max_message(t: Transport) -> u64 needs { blood_crypto.Native } 
 pub fn Transport.next_deadline(t: Transport, now: u64) -> Option<u64> needs { blood_crypto.Native } {
     if t.phase == .Idle || t.phase == .Ended { return .None }
     let wait = t.conn.timeout()
-    if wait == std.u64.MAX { .None } else { .Some(now + wait * NANOS_PER_MICRO) }
+    if wait == std.u64.MAX { .None } else { .Some(now.saturating_add(wait.saturating_mul(NANOS_PER_MICRO))) }
 }
 
 /// start begins the handshake and counts only once.
@@ -205,7 +205,9 @@ priv fn verify_peer(mut t: Transport) needs { blood_crypto.Native } {
     let cert_der = try t.conn.peer_certificate()
     if !t.options.insecure_skip_verify {
         let digest = t.conn.peer_fingerprint() ?? []
-        if !(t.expected.any { fingerprint => fingerprint.digest == digest }) {
+        let matched = digest.len() == blood_crypto.SHA256_LENGTH
+            && t.expected.any { fingerprint => blood_crypto.constant_time_eq(fingerprint.digest, digest) }
+        if !matched {
             say_goodbye(mut t)
             finish(mut t, .FingerprintMismatch)
             return

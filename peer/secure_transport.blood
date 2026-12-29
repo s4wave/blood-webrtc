@@ -17,9 +17,11 @@ priv linear struct SecureTransport {
     priv receiver: Vec<srtp.Receiver>
 }
 
-/// free_secure releases the native connection.
+/// free_secure cleanses SRTP session keys and releases the native DTLS connection.
 priv fn free_secure(move s: SecureTransport) needs { blood_crypto.Native } {
-    let SecureTransport { transport, .. } = move s
+    let SecureTransport { transport, sender, receiver, .. } = move s
+    for entry in mut sender { entry.cleanse() }
+    for entry in mut receiver { entry.cleanse() }
     transport.free()
 }
 
@@ -69,7 +71,7 @@ priv fn carry_dtls_effect(mut c: Connection, move effect: dtls.Effect, now: u64)
         .Transmit(packet) => transmit(mut c, move packet),
         .Connected(keys) => {
             c.dtls_state = .Connected
-            if keys is .Some(k) { start_media(mut c, k, now) }
+            if move keys is .Some(k) { start_media(mut c, move k, now) }
             update_state(mut c)
             start_association(mut c, now)
         }
@@ -90,19 +92,27 @@ priv fn carry_dtls_effect(mut c: Connection, move effect: dtls.Effect, now: u64)
 }
 
 /// start_media opens the way for RTP and RTCP with the keys of the handshake.
-priv fn start_media(mut c: Connection, keys: dtls.SrtpKeys, now: u64) needs { blood_crypto.Native } {
-    // Without the ciphers there is data but no media.
-    let sender: Option<srtp.Sender> = try srtp.Sender.new(keys.profile, keys.local.key, keys.local.salt)
-    let receiver: Option<srtp.Receiver> = try srtp.Receiver.new(keys.profile, keys.remote.key, keys.remote.salt)
-    if move sender is .Some(s) { if move receiver is .Some(r) {
-        c.secure[0].sender.push(move s)
-        c.secure[0].receiver.push(move r)
-        c.secure[0].profile = .Some(keys.profile)
+priv fn start_media(mut c: Connection, move keys: dtls.SrtpKeys, now: u64) needs { blood_crypto.Native } {
+    // Derive session keys with the negotiated RFC 9335 cryptex setting and wipe the master keys.
+    let cfg = srtp.Config { cryptex: c.exchange.cryptex_negotiated }
+    let sender: Option<srtp.Sender> = try srtp.Sender.new_with_config(keys.profile, keys.local.key, keys.local.salt, cfg)
+    let receiver: Option<srtp.Receiver> = try srtp.Receiver.new_with_config(keys.profile, keys.remote.key, keys.remote.salt, cfg)
+    keys.cleanse()
 
-        // Media may have overtaken the end of the handshake.
-        for packet in c.demux.open(.Rtp) { deliver(mut c, .Rtp, packet.clone(), now) }
-        for packet in c.demux.open(.Rtcp) { deliver(mut c, .Rtcp, packet.clone(), now) }
-    } }
+    // Install both directions and drain any media datagrams that overtook the handshake.
+    if move sender is .Some(s) {
+        if move receiver is .Some(r) {
+            c.secure[0].sender.push(move s)
+            c.secure[0].receiver.push(move r)
+            c.secure[0].profile = .Some(keys.profile)
+            for packet in c.demux.open(.Rtp) { deliver(mut c, .Rtp, packet.clone(), now) }
+            for packet in c.demux.open(.Rtcp) { deliver(mut c, .Rtcp, packet.clone(), now) }
+        } else {
+            s.cleanse()
+        }
+    } else if move receiver is .Some(r) {
+        r.cleanse()
+    }
 }
 
 /// protect encrypts a datagram of the media pipeline. Before the handshake is done it is lost, as on a network.

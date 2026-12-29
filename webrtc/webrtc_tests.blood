@@ -4,3 +4,8 @@ test "version constants are non-empty" {
     assert(VERSION.len() > 0)
     assert(UPSTREAM_VERSION == "v4.2.31")
 }
+
+test "parse_asn1_time_ns saturates far-future RFC 5280 GeneralizedTime without overflow" {
+    assert parse_asn1_time_ns(0x18, std.bytes.of_str("99991231235959Z")) == .Some(std.u64.MAX)
+    assert parse_asn1_time_ns(0x18, std.bytes.of_str("20300101000000Z")).is_some()
+}

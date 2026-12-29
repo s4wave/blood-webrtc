@@ -65,9 +65,13 @@ priv fn read_line(mut l: Lexer) -> str fails { Error } {
     if end >= l.text.len() { fail .UnexpectedEnd }
     l.at = end + 1
 
-    // Drop the carriage returns before the line feed.
+    // Drop the carriage returns before the line feed and reject embedded NUL or CR bytes per RFC 4566.
     let stop = end
     while stop > start && l.text.byte(stop - 1) == '\r' { stop -= 1 }
+    for i in start..stop {
+        let b = l.text.byte(i)
+        if b == 0 || b == '\r' { fail .Syntax { at: i } }
+    }
     l.text[start..stop].clone()
 }
 

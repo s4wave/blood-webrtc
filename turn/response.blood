@@ -74,7 +74,7 @@ priv fn Client.is_authentic(c: Client, message: stun.Message) -> bool needs { bl
 }
 
 /// learn_auth takes the realm and nonce of an error and reports whether the client can sign with them.
-priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { PasswordHash } {
+priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { blood_crypto.Native, PasswordHash } {
     // A stale nonce may come without the realm, which does not change.
     let .Ok(nonce) = try message.get(stun.ATTR_NONCE) else { return false }
     let known = if c.auth is .Some(auth) { auth.realm.clone() } else { "" }
@@ -86,15 +86,17 @@ priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { 
         if oauth.mac_key.is_empty() { return false }
         oauth.mac_key.clone()
     } else {
-        let text = stun.long_term_key_text(c.config.username, realm, c.config.password)
-        PasswordHash.md5(std.bytes.of_str(text))
+        let raw = std.bytes.of_str(stun.long_term_key_text(c.config.username, realm, c.config.password))
+        defer blood_crypto.cleanse(mut raw[..])
+        PasswordHash.md5(raw)
     }
+    cleanse_auth(mut c)
     c.auth = .Some(Auth { nonce: nonce.to_vec(), key: move key, realm: move realm })
     true
 }
 
 /// allocated stores the relayed address and starts the renewal.
-priv fn Client.allocated(mut c: Client, message: stun.Message, now: u64) {
+priv fn Client.allocated(mut c: Client, message: stun.Message, now: u64) needs { blood_crypto.Native } {
     // Without an address or a lifetime the allocation is useless.
     let .Ok(relayed) = try message.xor_address(stun.ATTR_XOR_RELAYED_ADDRESS) else { return finish(mut c, .InvalidResponse) }
     let .Ok(seconds) = try lifetime(message) else { return finish(mut c, .InvalidResponse) }
@@ -108,7 +110,7 @@ priv fn Client.allocated(mut c: Client, message: stun.Message, now: u64) {
 }
 
 /// fail_request handles a request that the server refused, or did not answer when the code is 0.
-priv fn fail_request(mut c: Client, purpose: Purpose, code: u64, now: u64) {
+priv fn fail_request(mut c: Client, purpose: Purpose, code: u64, now: u64) needs { blood_crypto.Native } {
     match purpose {
         .Allocate => finish(mut c, if code == 0 { .TimedOut } else { refusal(code) }),
         .Refresh => {

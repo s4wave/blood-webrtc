@@ -346,3 +346,40 @@ test "a refused close leaves the channel open" {
         }?
     }
 }
+
+test "RFC 9335 cryptex encrypts header extensions on the wire and SCTP seed is cleansed" {
+    provide { blood_crypto.Native } {
+        let cfg = Config { always_negotiates_data: true, rtp_header_encryption_policy: .Require }
+        with_sides<media_pipeline.track.Error>(cfg.clone(), cfg) { mut a, mut b, mut now =>
+            // Negotiate video with RFC 9335 cryptex enabled on both peers.
+            let left = a.c.add_track(camera(), random(mut a, TRACK_RANDOM_BYTES))?
+            let right = b.c.add_track(camera(), random(mut b, TRACK_RANDOM_BYTES))?
+            negotiate(mut a, mut b, OfferOptions {}, now)?
+            assert a.c.cryptex_negotiated() && b.c.cryptex_negotiated()
+            let first = media_pipeline.track.StaticSample.new(camera(), media_pipeline.track.Start { sequence: 1, timestamp: 1 })?
+            first.bind(a.c.binding(left, 0)?)?
+            run(mut a, mut b, mut now, now + SECOND)
+
+            // Verify the SCTP seed was wiped once the association started and SRTP uses cryptex.
+            assert a.c.data.seed.all({ byte => byte == 0 }) && b.c.data.seed.all({ byte => byte == 0 })
+            assert a.c.secure[0].sender[0].config().cryptex && b.c.secure[0].receiver[0].config().cryptex
+
+            // Capture wire RTP datagrams and verify the encrypted cryptex extension profile ID (0xC0DE) is emitted.
+            send_frame(mut a, mut first, [16, 1, 2, 3], now)?
+            let wire = host(mut a)
+            let saw_cryptex = false
+            for packet in move wire {
+                if mux.classify(packet) == .Some(.Rtp) && packet.len() >= 16 && (packet[0] & 0x10) != 0 {
+                    let ext_off = 12 + (packet[0] & 0x0f).to_u64() * 4
+                    if packet.len() >= ext_off + 2 && std.bytes.load_u16_be(packet, ext_off) == srtp.CRYPTEX_ONE_BYTE_ID {
+                        saw_cryptex = true
+                    }
+                }
+                b.c.receive(move packet, now)
+            }
+            run(mut a, mut b, mut now, now + SECOND)
+            assert saw_cryptex && b.events.count({ e => e is .Media { .. } }) == 1
+            assert has(b, .TrackStarted { transceiver: right, track: 0 })
+        }?
+    }
+}

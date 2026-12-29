@@ -14,6 +14,9 @@ pub enum Error {
 
 /// parse reads a candidate line with or without its candidate: prefix.
 pub fn Candidate.parse(line: str) -> Candidate fails { Error } {
+    // Reject ASCII control bytes so candidate fields cannot inject SDP lines.
+    if has_control_byte(line) { fail .InvalidCandidate }
+
     // Split the line into words.
     let start: u64 = if line.starts_with("candidate:") { 10 } else { 0 }
     let rest = line[start..line.len()].clone()
@@ -90,11 +93,40 @@ priv fn read_tcp_type(word: str) -> TcpType fails { Error } {
     }
 }
 
-/// read_address reads an IP address without its zone, or a .local name.
+/// read_address reads an IP address without its zone, or a valid .local mDNS name.
 priv fn read_address(word: str) -> Address fails { Error } {
-    if word.ends_with(".local") { return .Name(word.clone()) }
+    if word.ends_with(".local") {
+        if !is_local_name(word) { fail .InvalidCandidate }
+        return .Name(word.clone())
+    }
     let end = word.find("%") ?? word.len()
     .Ip(std.sys.IpAddr.parse(word[0..end]) ?? fail .InvalidCandidate)
+}
+
+/// is_local_name reports whether word is a well-formed .local hostname without empty or oversized labels.
+priv fn is_local_name(word: str) -> bool {
+    if word.len() > 253 || !word.ends_with(".local") { return false }
+    let labels = word.split(".")
+    if labels.len() < 2 { return false }
+    labels.all { label => !label.is_empty() && label.len() <= 63 && is_hostname_label(label) }
+}
+
+/// is_hostname_label reports whether label contains only printable ASCII hostname bytes without spaces or controls.
+priv fn is_hostname_label(label: str) -> bool {
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if c <= 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// has_control_byte reports whether text contains any ASCII control byte (0x00..0x1f or 0x7f).
+priv fn has_control_byte(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 { return true }
+    }
+    false
 }
 
 /// number reads a decimal number up to a limit.

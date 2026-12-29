@@ -527,3 +527,14 @@ test "a renewal that fails for now is asked again at half its life" {
         assert c.take_effects() == [.Closed { reason: .Expired }]
     }
 }
+
+test "huge server lifetimes saturate without overflow and close clears auth" {
+    provide { blood_crypto.Native, TestHash } {
+        let c = allocated()?
+        assert c.auth.is_some()
+        set_lifetime(mut c, 0xffff_ffff, std.u64.MAX - 1000)
+        assert c.expires_at == std.u64.MAX && c.refresh_at == std.u64.MAX
+        c.apply(.Close, 0)
+        assert c.auth.is_none()
+    }
+}

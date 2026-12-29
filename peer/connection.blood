@@ -86,9 +86,10 @@ pub fn Connection.new(move config: Config, move engine: media_engine.MediaEngine
     }
 }
 
-/// free releases the native library. Close the connection first to tell the remote peer.
+/// free cleanses cached secrets and releases the native library. Close the connection first to tell the remote peer.
 pub fn Connection.free(move c: Connection) needs { blood_crypto.Native } {
-    let Connection { secure, dtls_config, .. } = move c
+    let Connection { secure, dtls_config, data, .. } = move c
+    blood_crypto.cleanse(mut data.seed[..])
     secure.drain_with { move s => free_secure(move s) }
     dtls_config.free()
 }

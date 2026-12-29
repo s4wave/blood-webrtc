@@ -35,6 +35,12 @@ pub fn Receiver.new_with_config(
 /// config returns the SRTP options configured for this receiver.
 pub fn Receiver.config(r: Receiver) -> Config { r.config }
 
+/// cleanse overwrites the RTP and RTCP session keys in memory with zeros.
+pub fn Receiver.cleanse(mut r: Receiver) needs { blood_crypto.Native } {
+    cleanse_session_keys(mut r.rtp)
+    cleanse_session_keys(mut r.rtcp)
+}
+
 /// open_rtp returns the RTP packet behind its protected form.
 pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     // Find the index and refuse a replay before any cryptography unless replay protection is disabled.

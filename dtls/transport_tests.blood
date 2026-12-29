@@ -306,3 +306,16 @@ test "insecure_skip_verify allows connecting without matching fingerprint" {
         assert s.messages == [[42u8]]
     }
 }
+
+test "SrtpKeys.cleanse overwrites exported master keys and salts with zeros" {
+    provide { blood_crypto.Native } {
+        let keys = SrtpKeys {
+            profile: .AeadAes128Gcm,
+            local: MasterKey { key: Vec.filled(16, 0xabu8), salt: Vec.filled(12, 0xcdu8) },
+            remote: MasterKey { key: Vec.filled(16, 0xefu8), salt: Vec.filled(12, 0x55u8) },
+        }
+        keys.cleanse()
+        assert keys.local.key.all({ b => b == 0 }) && keys.local.salt.all({ b => b == 0 })
+        assert keys.remote.key.all({ b => b == 0 }) && keys.remote.salt.all({ b => b == 0 })
+    }
+}

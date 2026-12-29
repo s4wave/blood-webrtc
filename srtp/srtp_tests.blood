@@ -375,3 +375,24 @@ test "RFC 9335 cryptex encrypts header extensions and CSRCs across all profiles"
         }
     }
 }
+
+test "replay window caps oversized configs and cleanse zeros session keys" {
+    provide { blood_crypto.Native } {
+        // Huge replay window sizes saturate at MAX_REPLAY_WINDOW without wrapping or OOM.
+        assert effective_window(0) == REPLAY_WINDOW
+        assert effective_window(std.u64.MAX) == MAX_REPLAY_WINDOW
+        let w = new_window_with_size(10, std.u64.MAX)
+        assert w.size == MAX_REPLAY_WINDOW && !is_new(w, 10)
+
+        // Cleansing Sender and Receiver wipes all derived RTP and RTCP session keys.
+        let (key, salt) = master(.Aes128CmHmacSha1_80)
+        let s = Sender.new(.Aes128CmHmacSha1_80, key, salt)?
+        let r = Receiver.new(.Aes128CmHmacSha1_80, key, salt)?
+        s.cleanse()
+        r.cleanse()
+        assert s.rtp.cipher_key.all({ b => b == 0 }) && s.rtp.auth_key.all({ b => b == 0 }) && s.rtp.salt.all({ b => b == 0 })
+        assert s.rtcp.cipher_key.all({ b => b == 0 }) && s.rtcp.auth_key.all({ b => b == 0 }) && s.rtcp.salt.all({ b => b == 0 })
+        assert r.rtp.cipher_key.all({ b => b == 0 }) && r.rtp.auth_key.all({ b => b == 0 }) && r.rtp.salt.all({ b => b == 0 })
+        assert r.rtcp.cipher_key.all({ b => b == 0 }) && r.rtcp.auth_key.all({ b => b == 0 }) && r.rtcp.salt.all({ b => b == 0 })
+    }
+}

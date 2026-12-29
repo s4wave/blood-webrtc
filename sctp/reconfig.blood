@@ -111,6 +111,7 @@ priv fn repeat_request(mut a: Association, now: u64) {
 
 /// receive_reconfig handles the one or two parameters of a RE_CONFIG.
 priv fn receive_reconfig(mut a: Association, value: [u8], now: u64) {
+    if !carries_data(a.phase) && a.phase != .ShutdownSent { return }
     let at: u64 = 0
     while at < value.len() {
         let .Some(span) = read_span(value, at) else { return }
@@ -150,17 +151,20 @@ priv fn receive_response(mut a: Association, body: [u8], now: u64) {
 
 /// receive_reset takes a request of the peer, which may have to wait for missing data.
 priv fn receive_reset(mut a: Association, body: [u8]) {
-    // Answer a repeated request like the first time.
+    // Answer a repeated request like the first time and reject odd-length stream lists.
+    if body.len() % 2 != 0 { return }
     let number = std.bytes.load_u32_be(body, 0)
     if number != a.reconfig.expected {
         answer_new(mut a, number, RESULT_DENIED)
         return
     }
 
-    // Hold the request, and run it at once when nothing is missing.
-    let streams: Vec<u16> = []
-    for i in 6..body.len() / 2 { streams.push(std.bytes.load_u16_be(body, i * 2)) }
-    a.reconfig.held = .Some(ResetRequest { number, last: std.bytes.load_u32_be(body, 8), streams: move streams })
+    // Reuse an already held request for this sequence number, or parse and hold the new one.
+    if a.reconfig.held.is_none() {
+        let streams: Vec<u16> = []
+        for i in 6..body.len() / 2 { streams.push(std.bytes.load_u16_be(body, i * 2)) }
+        a.reconfig.held = .Some(ResetRequest { number, last: std.bytes.load_u32_be(body, 8), streams: move streams })
+    }
     run_held_reset(mut a)
     if a.reconfig.held.is_some() { send_response(mut a, number, RESULT_IN_PROGRESS) }
 }

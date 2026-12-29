@@ -1,6 +1,9 @@
 /// Config configures SRTP and SRTCP replay protection and header extension encryption.
 namespace srtp
 
+/// MAX_REPLAY_WINDOW bounds a configured replay window so allocation and bit arithmetic cannot overflow.
+pub const MAX_REPLAY_WINDOW: u64 = 65536
+
 /// Config holds replay protection and RFC 9335 cryptex settings for Sender and Receiver.
 @derive(Copy, Eq, Show)
 pub struct Config {
@@ -16,7 +19,7 @@ pub struct Config {
     pub cryptex: bool = false
 }
 
-/// effective_window returns the non-zero replay window size, defaulting 0 to REPLAY_WINDOW.
+/// effective_window returns the non-zero replay window size, defaulting 0 to REPLAY_WINDOW and capping at MAX_REPLAY_WINDOW.
 priv fn effective_window(size: u64) -> u64 {
-    if size == 0 { REPLAY_WINDOW } else { size }
+    if size == 0 { REPLAY_WINDOW } else { std.num.min(size, MAX_REPLAY_WINDOW) }
 }

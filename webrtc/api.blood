@@ -69,6 +69,7 @@ pub fn new_peer_connection(api: std.sync.Mutex<Api>, configuration: Configuratio
     let certificate = kept.certificates[0].clone()
     let identity = webrtc_peer.Identity { certificate_pem: certificate.certificate_pem.clone(), key_pem: certificate.key_pem.clone(), credentials: own.clone() }
     let seed = random_bytes(webrtc_peer.SEED_SIZE)?
+    defer blood_crypto.cleanse(mut seed[..])
     let start = webrtc_peer.Start { now: std.sys.Clock.now(), unix: std.num.max(std.time.wall_ns(), 0).to_u64() }
     let connection = webrtc_peer.Connection.new(connection_config(settings, kept, number), move media, identity, seed, start)?
 

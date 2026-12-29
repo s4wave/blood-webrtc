@@ -219,3 +219,14 @@ test "data channels negotiate zero checksum and exchange messages" {
     assert l.b.opened.len() == 1 && l.b.opened[0].1.label == "zero"
     assert l.b.received == [Received { id, text: true, data: text("hello-zero") }]
 }
+
+test "empty control payloads and reserved stream ID 65535 are rejected safely" {
+    let l = connected_link()
+    handle_control(mut l.a.side, 1, [], l.now)
+    assert l.a.side.channels.is_empty()
+
+    // Stream ID 65535 (ID_LIMIT) is reserved even when it matches the peer's parity.
+    let open_bytes = encode_open(Options { label: "reserved" })?
+    handle_control(mut l.a.side, 65535, open_bytes, l.now)
+    assert l.a.side.channels.is_empty()
+}

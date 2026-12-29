@@ -217,3 +217,10 @@ test "every truncation of a description fails or parses without a trap" {
     }
     assert (try Session.unmarshal_bytes([118, 61, 255])).err() == .Some(.InvalidUtf8)
 }
+
+test "embedded NUL and carriage return inside SDP lines are rejected" {
+    let with_cr = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=bad\rname\r\nt=0 0\r\n"
+    let with_nul = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=bad\x00name\r\nt=0 0\r\n"
+    assert error_of(with_cr) is .Some(.Syntax { .. })
+    assert error_of(with_nul) is .Some(.Syntax { .. })
+}

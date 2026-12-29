@@ -9,6 +9,8 @@ pub const REPLAY_WINDOW: u64 = 1024
 priv struct ReplayWindow {
     /// size is the number of recent indices tracked behind highest.
     priv size: u64
+    /// mask is size - 1 when size is a power of two, or 0 to fall back to modulo.
+    priv mask: u64
     /// highest is the largest index so far.
     priv highest: u64
     /// seen holds the bit of an index at the index modulo size.
@@ -22,20 +24,26 @@ priv fn new_window(index: u64) -> ReplayWindow {
 
 /// new_window_with_size returns a window of size bits (or REPLAY_WINDOW when 0) whose only packet has the index.
 priv fn new_window_with_size(index: u64, size: u64) -> ReplayWindow {
-    // Allocate enough 64-bit words to cover the configured window size.
+    // Allocate enough 64-bit words to cover the configured window size and precompute power-of-two mask.
     let effective = effective_window(size)
+    let mask = if effective & (effective - 1) == 0 { effective - 1 } else { 0 }
     let words = (effective + 63) / 64
-    let window = ReplayWindow { size: effective, highest: index, seen: Vec.filled(words, 0u64) }
+    let window = ReplayWindow { size: effective, mask, highest: index, seen: Vec.filled(words, 0u64) }
     mark(mut window, index, true)
     window
+}
+
+/// window_slot maps a packet index into [0..w.size) using bitmasking for power-of-two windows.
+priv fn window_slot(w: ReplayWindow, index: u64) -> u64 {
+    if w.mask != 0 { index & w.mask } else { index % w.size }
 }
 
 /// is_new reports whether the packet has not arrived and is recent enough to tell.
 priv fn is_new(w: ReplayWindow, index: u64) -> bool {
     if index > w.highest { return true }
     if w.highest - index >= w.size { return false }
-    let slot = index % w.size
-    (w.seen[slot / 64] >> (slot % 64)) & 1 == 0
+    let slot = window_slot(w, index)
+    (w.seen[slot >> 6] >> (slot & 63)) & 1 == 0
 }
 
 /// record stores an authentic packet, for which is_new held.
@@ -55,9 +63,9 @@ priv fn record(mut w: ReplayWindow, index: u64) {
 
 /// mark sets or clears the bit of an index.
 priv fn mark(mut w: ReplayWindow, index: u64, seen: bool) {
-    let slot = index % w.size
-    let word = slot / 64
-    let bit = 1u64 << (slot % 64)
+    let slot = window_slot(w, index)
+    let word = slot >> 6
+    let bit = 1u64 << (slot & 63)
     if seen { w.seen[word] = w.seen[word] | bit } else { w.seen[word] = w.seen[word] & ~bit }
 }
 

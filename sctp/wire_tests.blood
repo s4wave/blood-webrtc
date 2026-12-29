@@ -169,3 +169,50 @@ test "nothing behind an INIT counts" {
     run(mut l, l.now + SECOND)
     assert l.b.closed.is_empty() && l.a.connected == 1 && l.b.connected == 1
 }
+
+test "reverse-order and bridged fragmented messages reassemble cleanly without quadratic copies" {
+    // Send a 60 KiB message and deliver its DATA chunks in reverse order.
+    let big = Config { receive_window: 1 << 20, max_receive: 1 << 19, max_send: 1 << 19 }
+    let l = link_with(big.clone(), big)
+    connect_a(mut l)
+    l.a.side.outbound.window = 1 << 20
+    let expected = body(99, 60000)
+    l.a.side.send(1, 51, expected.clone(), SendOptions {}, l.now)?
+    let wire = file(mut l.a)
+    assert wire.len() > 20
+    let k = wire.len()
+    while k > 0 {
+        k -= 1
+        l.b.side.receive(wire[k], l.now)
+    }
+    let _ = file(mut l.b)
+    assert l.b.received.len() == 1 && l.b.received[0].data == expected
+    assert_consistent(l.b.side)
+
+    // Send a second 40 KiB message and deliver alternating odd then even chunks to exercise bridge merges.
+    let second = body(100, 40000)
+    l.a.side.send(1, 51, second.clone(), SendOptions {}, l.now)?
+    let wire2 = file(mut l.a)
+    for i in 0..wire2.len() { if i % 2 == 1 { l.b.side.receive(wire2[i], l.now) } }
+    for i in 0..wire2.len() { if i % 2 == 0 { l.b.side.receive(wire2[i], l.now) } }
+    let _ = file(mut l.b)
+    assert l.b.received.len() == 2 && l.b.received[1].data == second
+    assert_consistent(l.b.side)
+}
+
+test "INIT caps unknown reportable parameters and FORWARD_TSN ignores reserved stream IDs" {
+    // Build an INIT carrying 48 unknown reportable parameters; read_init must cap them at MAX_UNKNOWN_PARAMS.
+    let value: Vec<u8> = [0, 0, 0, 9, 0, 1, 0, 0, 0, 5, 0, 6, 0, 0, 0, 7]
+    for _ in 0..48u64 { value.append_cloned([0xc1u8, 0x23, 0, 4]) }
+    let .Some(init) = read_init(value) else { assert false; return }
+    assert init.unknown.len() == MAX_UNKNOWN_PARAMS
+
+    // A FORWARD_TSN naming reserved stream 65535 must not open an invalid inbound stream.
+    let l = connected_link()
+    let fwd: Vec<u8> = []
+    fwd.push_u32_be(low32(l.b.side.inbound.cumulative + 5))
+    fwd.push_u16_be(MAX_STREAMS)
+    fwd.push_u16_be(10)
+    receive_forward(mut l.b.side, fwd)
+    assert !l.b.side.inbound.index.contains(MAX_STREAMS)
+}

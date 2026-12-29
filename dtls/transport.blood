@@ -77,6 +77,8 @@ pub linear struct Transport {
     priv max_write_cached: u64
     /// largest is the size of the largest datagram that may still wait in conn, which bounds the next message.
     priv largest: u64
+    /// has_buffered tracks whether conn may still hold unread records after the last receive.
+    priv has_buffered: bool
     /// effects queues the actions for the host.
     priv effects: Vec<Effect>
 }
@@ -95,7 +97,7 @@ pub fn Transport.new_with_config(
     let conn = if role == .Client { config.connect(mtu) ?? fail .InvalidConfig } else { config.accept(mtu) ?? fail .InvalidConfig }
     Transport {
         conn: move conn, options: move options, role, expected: move expected, peer_cert_der: .None,
-        phase: .Idle, max_write_cached: 0, largest: 0, effects: [],
+        phase: .Idle, max_write_cached: 0, largest: 0, has_buffered: false, effects: [],
     }
 }
 
@@ -158,8 +160,41 @@ pub fn Transport.start(mut t: Transport) needs { blood_crypto.Native } {
 pub fn Transport.receive(mut t: Transport, packet: [u8]) needs { blood_crypto.Native } {
     // A datagram that comes before start waits for it.
     if t.phase == .Ended || (try t.conn.feed(packet)).is_err() { return }
+    if t.phase == .Connected && !t.has_buffered && is_single_app_record(packet) {
+        read_single_app_message(mut t, packet.len())
+        return
+    }
+    t.has_buffered = true
     t.largest = std.num.max(t.largest, packet.len())
     advance(mut t)
+}
+
+/// is_single_app_record reports whether packet contains exactly one DTLS application data record.
+priv fn is_single_app_record(packet: [u8]) -> bool {
+    packet.len() >= 13 && packet[0] == 23 && 13 + std.bytes.load_u16_be(packet, 11).to_u64() == packet.len()
+}
+
+/// read_single_app_message decrypts a single application data record without an extra trailing WantInput read.
+priv fn read_single_app_message(mut t: Transport, bound: u64) needs { blood_crypto.Native } {
+    // Plaintext of one DTLS record is strictly shorter than its ciphertext, so one read drains it completely.
+    let result = try t.conn.read(std.num.max(bound, 1))
+    flush(mut t)
+    match move result {
+        .Ok((step, data)) => {
+            if step == .WantInput {
+                t.has_buffered = true
+                t.largest = std.num.max(t.largest, bound)
+                return
+            }
+            if step == .Closed {
+                say_goodbye(mut t)
+                finish(mut t, .PeerClosed)
+                return
+            }
+            t.effects.push(.Message { data: move data })
+        }
+        .Err(_) => finish(mut t, .Failed),
+    }
 }
 
 /// send encrypts one message into one datagram.
@@ -240,7 +275,10 @@ priv fn read_messages(mut t: Transport) needs { blood_crypto.Native } {
         flush(mut t)
         match move result {
             .Ok((step, data)) => {
-                if step == .WantInput { break }
+                if step == .WantInput {
+                    t.has_buffered = false
+                    break
+                }
                 if step == .Closed {
                     say_goodbye(mut t)
                     finish(mut t, .PeerClosed)

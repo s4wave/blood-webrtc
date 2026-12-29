@@ -103,3 +103,17 @@ test "extended reports round trip receiver reference time, dlrr, and raw blocks"
         sender_ssrc: 1, blocks: [XrBlock.Raw { block_type: 99, type_specific: 0, data: [1, 2, 3] }],
     })])).is_err()
 }
+
+test "ccfb rejects multi-block packets exceeding the total metric budget" {
+    // Five blocks claiming 16000 metrics each exceed MAX_CCFB_TOTAL_METRICS (65535).
+    let raw = std.bytes.Bytes.with_capacity(64)
+    raw.push_u32_be(0x11223344)
+    for b in 0..5u32 {
+        raw.push_u32_be(b + 1)
+        raw.push_u16_be(0)
+        raw.push_u16_be(16000)
+        for _ in 0..16000u64 { raw.push_u16_be(0) }
+    }
+    raw.push_u32_be(0)
+    assert (try read_ccfb(raw.view_of())).err() == .Some(.TooLong { kind: KIND_TRANSPORT_FEEDBACK })
+}

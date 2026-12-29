@@ -31,8 +31,12 @@ priv struct Fragment {
     priv ssn: u16
     /// ppid is the payload protocol identifier.
     priv ppid: u32
-    /// data is the payload so far.
+    /// data is the forward-appended payload bytes.
     priv data: Vec<u8>
+    /// prepended holds out-of-order chunks prepended before data, in reverse wire order.
+    priv prepended: Vec<Vec<u8>> = []
+    /// total_len is the combined byte length of prepended chunks and data.
+    priv total_len: u64 = 0
 }
 
 /// Waiting is a whole message that came before an earlier one of its stream.
@@ -51,6 +55,8 @@ priv struct InStream {
     priv next: u64
     /// waiting holds later messages by their extended number.
     priv waiting: std.BTreeMap<u64, Waiting>
+    /// min_waiting caches the smallest extended SSN in waiting, or u64.MAX when empty.
+    priv min_waiting: u64 = std.u64.MAX
 }
 
 /// Inbound owns the incoming direction.
@@ -67,6 +73,8 @@ priv struct Inbound {
     priv index: Map<u16, u64>
     /// streams holds the streams in use.
     priv streams: Vec<InStream>
+    /// last_stream_at caches the most recently accessed index in streams to skip hash probes.
+    priv last_stream_at: u64 = 0
     /// buffered counts the bytes in fragments and waiting messages.
     priv buffered: u64 = 0
     /// waiting counts the waiting messages of all streams.
@@ -131,7 +139,7 @@ priv fn receive_part(mut a: Association, move part: Fragment, data: [u8]) {
     // A message without end would fill the window forever.
     a.inbound.buffered += data.len()
     let at = join_fragment(mut a.inbound.fragments, move part, data)
-    let size = a.inbound.fragments[at].data.len()
+    let size = a.inbound.fragments[at].total_len
     if size > a.config.max_receive {
         abort_with(mut a, CAUSE_VIOLATION, .ProtocolViolation)
         return
@@ -139,10 +147,31 @@ priv fn receive_part(mut a: Association, move part: Fragment, data: [u8]) {
     if a.inbound.fragments[at].begins && a.inbound.fragments[at].ends {
         a.inbound.buffered -= size
         if a.inbound.fragments.try_remove(at) is .Some(whole) {
-            let Fragment { ordered, stream, ssn, ppid, data: payload, .. } = move whole
+            let ordered = whole.ordered
+            let stream = whole.stream
+            let ssn = whole.ssn
+            let ppid = whole.ppid
+            let payload = flatten_fragment(move whole)
             deliver_message(mut a, ordered, stream, ssn, ppid, move payload)
         }
     }
+}
+
+/// flatten_fragment returns the contiguous payload of a completed fragment without copying when in order.
+priv fn flatten_fragment(move whole: Fragment) -> Vec<u8> {
+    // Fast path: in-order messages never populate prepended, so move data directly.
+    let Fragment { data, prepended, total_len, .. } = move whole
+    if prepended.is_empty() { return data }
+
+    // Assemble prepended chunks (stored newest-prepended last) followed by forward data in one pass.
+    let out: Vec<u8> = Vec.with_capacity_u8(total_len)
+    let k = prepended.len()
+    while k > 0 {
+        k -= 1
+        out.push_bytes(prepended[k])
+    }
+    out.push_bytes(data)
+    out
 }
 
 /// record_number adds a number to those that arrived and reports whether it is new.
@@ -211,45 +240,92 @@ priv fn same_message(left: Fragment, right: Fragment) -> bool {
 
 /// join_fragment adds a chunk to the fragment before or behind it, or starts a new one, and returns its index.
 ///
-/// Chunks that arrive in order extend one fragment, so a message costs time in proportion to its size.
+/// Chunks that arrive in order extend one fragment directly, while prepended or bridged fragments merge
+/// without quadratic copying across adversarial chunk orders.
 priv fn join_fragment(mut fragments: Vec<Fragment>, move part: Fragment, data: [u8]) -> u64 {
     // Look at both neighbors and join only fragments of the same stream and sequence number.
     let at = find_first(fragments.len()) { k => fragments[k].first > part.first }
     let joins_left = at > 0 && !part.begins && fragments[at - 1].next == part.first && !fragments[at - 1].ends && same_message(fragments[at - 1], part)
     let joins_right = at < fragments.len() && !part.ends && fragments[at].first == part.next && !fragments[at].begins && same_message(part, fragments[at])
 
-    // Append to the left one, and then the right one to it.
+    // Append to the left fragment, merging small-into-large when bridging to a right neighbor.
     if joins_left {
+        if joins_right && fragments.try_remove(at) is .Some(right) {
+            return merge_bridge(mut fragments, at - 1, data, move right)
+        }
         fragments[at - 1].data.push_bytes(data)
+        fragments[at - 1].total_len += data.len()
         fragments[at - 1].next = part.next
         fragments[at - 1].ends = part.ends
-        if joins_right && fragments.try_remove(at) is .Some(right) {
-            fragments[at - 1].data.push_bytes(right.data)
-            fragments[at - 1].next = right.next
-            fragments[at - 1].ends = right.ends
-        }
         return at - 1
     }
 
-    // Put the chunk before the right one.
-    part.data.push_bytes(data)
+    // Prepend directly onto the right fragment in O(chunk_len) without copying existing bytes.
     if joins_right {
-        part.data.push_bytes(fragments[at].data)
-        part.next = fragments[at].next
-        part.ends = fragments[at].ends
-        fragments[at] = move part
+        fragments[at].prepended.push(data.to_vec())
+        fragments[at].total_len += data.len()
+        fragments[at].first = part.first
+        fragments[at].begins = part.begins
         return at
     }
+
+    // Start a new multi-chunk fragment pre-sized to skip early doubling reallocations.
+    let buf: Vec<u8> = Vec.with_capacity_u8(std.num.max(data.len() * 4, 4096))
+    buf.push_bytes(data)
+    part.data = move buf
+    part.total_len = data.len()
     fragments.insert(at, move part) ?? ()
     at
 }
 
+/// merge_bridge combines fragments[idx], a bridging chunk, and right using small-into-large merging.
+priv fn merge_bridge(mut fragments: Vec<Fragment>, idx: u64, data: [u8], move right: Fragment) -> u64 {
+    // When left is at least as large as right, append data and right's bytes onto left.data.
+    if fragments[idx].total_len + data.len() >= right.total_len {
+        fragments[idx].data.push_bytes(data)
+        let k = right.prepended.len()
+        while k > 0 {
+            k -= 1
+            fragments[idx].data.push_bytes(right.prepended[k])
+        }
+        fragments[idx].data.push_bytes(right.data)
+        fragments[idx].total_len += data.len() + right.total_len
+        fragments[idx].next = right.next
+        fragments[idx].ends = right.ends
+        return idx
+    }
+
+    // Otherwise move left's payload chunks into right.prepended so large buffers are never recopied.
+    let left_total = fragments[idx].total_len
+    let left_first = fragments[idx].first
+    let left_begins = fragments[idx].begins
+    let left_data = std.mem.take(mut fragments[idx].data)
+    let left_prepended = std.mem.take(mut fragments[idx].prepended)
+    right.prepended.push(data.to_vec())
+
+    // Preserve reverse chunk order in right.prepended and install the merged fragment at idx.
+    if !left_data.is_empty() { right.prepended.push(move left_data) }
+    for chunk in move left_prepended { right.prepended.push(move chunk) }
+    right.total_len += data.len() + left_total
+    right.first = left_first
+    right.begins = left_begins
+    fragments[idx] = move right
+    idx
+}
+
 /// open_stream returns the index of an incoming stream.
 priv fn open_stream(mut i: Inbound, stream: u16) -> u64 {
-    if i.index.lookup(stream) is .Some(at) { return at }
-    i.index.insert(stream, i.streams.len())
+    // Check the single-slot cache first to avoid hash lookups on active streams.
+    if !i.streams.is_empty() && i.streams[i.last_stream_at].stream == stream { return i.last_stream_at }
+    if i.index.lookup(stream) is .Some(at) {
+        i.last_stream_at = at
+        return at
+    }
+    let at = i.streams.len()
+    i.index.insert(stream, at)
     i.streams.push(InStream { stream, next: SSN_BASE, waiting: std.BTreeMap.new() })
-    i.streams.len() - 1
+    i.last_stream_at = at
+    at
 }
 
 /// deliver_message gives a whole message to the host, or holds an ordered one until its turn.
@@ -268,20 +344,27 @@ priv fn deliver_message(mut a: Association, ordered: bool, stream: u16, ssn: u16
         if a.inbound.streams[at].waiting.contains(number) { return }
         a.inbound.buffered += data.len()
         a.inbound.waiting += 1
+        a.inbound.streams[at].min_waiting = std.num.min(a.inbound.streams[at].min_waiting, number)
         a.inbound.streams[at].waiting.insert(number, Waiting { ppid, data: move data })
         return
     }
     a.effects.push(.Message { stream, ppid, data: move data })
     a.inbound.streams[at].next += 1
-    deliver_waiting(mut a, at, 0)
+    if a.inbound.streams[at].min_waiting <= a.inbound.streams[at].next { deliver_waiting(mut a, at, 0) }
 }
 
 /// deliver_waiting gives the host the messages whose turn has come, and those up to a number that the peer skipped.
 priv fn deliver_waiting(mut a: Association, at: u64, skipped: u64) {
+    // Skip BTreeMap work entirely when the cached minimum waiting SSN is still behind a gap.
+    if a.inbound.streams[at].min_waiting > a.inbound.streams[at].next && a.inbound.streams[at].min_waiting > skipped { return }
     loop {
         // The first message must be the next one, unless what lies before it is skipped.
-        let .Some((number, waiting)) = a.inbound.streams[at].waiting.pop_first() else { break }
+        let .Some((number, waiting)) = a.inbound.streams[at].waiting.pop_first() else {
+            a.inbound.streams[at].min_waiting = std.u64.MAX
+            break
+        }
         if number > a.inbound.streams[at].next && number > skipped {
+            a.inbound.streams[at].min_waiting = number
             a.inbound.streams[at].waiting.insert(number, move waiting)
             break
         }
@@ -305,13 +388,15 @@ priv fn receive_forward(mut a: Association, value: [u8]) {
     a.inbound.gaps.retain { gap => gap.to > last }
     close_gap(mut a.inbound)
     let freed: u64 = 0
-    for fragment in a.inbound.fragments { if fragment.first <= last { freed += fragment.data.len() } }
+    for fragment in a.inbound.fragments { if fragment.first <= last { freed += fragment.total_len } }
     a.inbound.fragments.retain { fragment => fragment.first > last }
     a.inbound.buffered -= freed
 
-    // Move each ordered stream past its skipped messages.
+    // Move each ordered stream past its skipped messages, ignoring reserved stream IDs.
     for i in 1..value.len() / 4 {
-        let at = open_stream(mut a.inbound, std.bytes.load_u16_be(value, i * 4))
+        let stream = std.bytes.load_u16_be(value, i * 4)
+        if stream >= MAX_STREAMS { continue }
+        let at = open_stream(mut a.inbound, stream)
         let skipped = extend16(a.inbound.streams[at].next, std.bytes.load_u16_be(value, i * 4 + 2))
         if skipped < a.inbound.streams[at].next { continue }
         deliver_waiting(mut a, at, skipped)

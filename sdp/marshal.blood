@@ -3,8 +3,8 @@ namespace sdp
 
 /// marshal returns the text of the description in the field order of RFC 4566.
 pub fn Session.marshal(s: Session) -> str {
-    // Write the required version, origin, and session name lines.
-    let out = std.text.Builder.with_capacity(1024)
+    // Write the required version, origin, and session name lines into a tightly sized builder.
+    let out = std.text.Builder.with_capacity(estimate_marshal_capacity(s))
     out.push_str("v=")
     out.push_u64(s.version)
     out.push_str("\r\no=")
@@ -171,6 +171,20 @@ priv fn push_line(mut out: std.text.Builder, prefix: str, value: str) {
 /// push_optional writes one line when its value is present.
 priv fn push_optional(mut out: std.text.Builder, prefix: str, value: Option<str>) {
     if value is .Some(text) { push_line(mut out, prefix, text) }
+}
+
+/// estimate_marshal_capacity computes a tight initial byte capacity for Session.marshal.
+priv fn estimate_marshal_capacity(s: Session) -> u64 {
+    // Account for fixed session headers and session-level attributes.
+    let cap: u64 = 160 + s.origin.username.len() + s.origin.unicast_address.len() + s.name.len()
+    for a in s.attributes { cap += a.key.len() + a.value.len() + 6 }
+
+    // Account for each media section header and its attributes.
+    for m in s.media {
+        cap += 64 + m.formats.len() * 4
+        for a in m.attributes { cap += a.key.len() + a.value.len() + 6 }
+    }
+    cap
 }
 
 /// push_joined writes the parts with a separator between them.

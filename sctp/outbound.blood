@@ -80,6 +80,8 @@ priv struct Outbound {
     priv index: Map<u16, u64>
     /// lanes holds the streams in use.
     priv lanes: Vec<Lane>
+    /// last_lane_at caches the most recently accessed lane index to skip hash lookups.
+    priv last_lane_at: u64 = 0
     /// messages holds every message until its last chunk is acknowledged.
     priv messages: Queue<OutMessage>
     /// sending is the number of the first message with unsent bytes.
@@ -148,10 +150,17 @@ priv fn new_outbound(config: Config, tsn: u32) -> Outbound {
 
 /// open_lane returns the index of a stream's lane.
 priv fn open_lane(mut o: Outbound, stream: u16) -> u64 {
-    if o.index.lookup(stream) is .Some(lane) { return lane }
-    o.index.insert(stream, o.lanes.len())
+    // Check the single-slot cache first to avoid hash probes on active streams.
+    if !o.lanes.is_empty() && o.lanes[o.last_lane_at].stream == stream { return o.last_lane_at }
+    if o.index.lookup(stream) is .Some(lane) {
+        o.last_lane_at = lane
+        return lane
+    }
+    let lane = o.lanes.len()
+    o.index.insert(stream, lane)
     o.lanes.push(Lane { stream })
-    o.lanes.len() - 1
+    o.last_lane_at = lane
+    lane
 }
 
 /// queue_message appends a message to the queue that all streams share.
@@ -264,7 +273,7 @@ priv fn push_unsent(mut a: Association, mut packet: Vec<u8>, now: u64) {
             continue
         }
 
-        // Cut the next chunk.
+        // Cut the next chunk and write it directly using the already resolved message slot.
         let from = a.outbound.messages.items[at].cut
         let size = std.num.min(a.outbound.messages.items[at].data.len() - from, a.outbound.unit)
         if packet.len() + DATA_HEADER_SIZE + padded(size) > a.config.max_packet { break }
@@ -272,7 +281,7 @@ priv fn push_unsent(mut a: Association, mut packet: Vec<u8>, now: u64) {
         a.outbound.sent.items.push(SentChunk { message: number, from: from.to_u32(), size: size.to_u32(), sends: 1, misses: 0, state: .Flying, sent_at: now })
         advance_message(mut a.outbound, at, tsn, size)
         fly(mut a.outbound, size, now)
-        push_data(a.outbound, tsn, mut packet)
+        push_data_slice(a.outbound, tsn, at, from, from + size, mut packet)
     }
 }
 
@@ -308,11 +317,15 @@ priv fn pause(o: Outbound, timeouts: u64) -> u64 {
 
 /// push_data appends the DATA chunk with the number.
 priv fn push_data(o: Outbound, tsn: u64, mut packet: Vec<u8>) {
-    // The flags mark the first and last chunk of a message and an unordered message.
     let chunk = o.sent.items[slot(o.sent, tsn)]
     let at = slot(o.messages, chunk.message)
     let from = chunk.from.to_u64()
-    let to = from + chunk.size.to_u64()
+    push_data_slice(o, tsn, at, from, from + chunk.size.to_u64(), mut packet)
+}
+
+/// push_data_slice appends one DATA chunk for message slot at covering payload bytes [from..to).
+priv fn push_data_slice(o: Outbound, tsn: u64, at: u64, from: u64, to: u64, mut packet: Vec<u8>) {
+    // The flags mark the first and last chunk of a message and an unordered message.
     let flags: u8 = if to == o.messages.items[at].data.len() { 1 } else { 0 }
     if from == 0 { flags = flags | 2 }
     if !o.messages.items[at].options.ordered { flags = flags | 4 }

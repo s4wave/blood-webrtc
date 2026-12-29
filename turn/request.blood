@@ -69,14 +69,15 @@ priv fn send_request(mut c: Client, move purpose: Purpose, attempt: u64, now: u6
     let message = stun.Message.new(stun.MessageType { method, class: .Request }, id)
     c.add_attributes(mut message, purpose)?
 
-    // Sign it and send it.
+    // Sign it and send it, avoiding a packet clone for fire-and-forget Release requests.
     let signed = c.sign(mut message)?
     message.add_fingerprint()?
     let packet = message.into_vec()
+    if purpose == .Release {
+        c.effects.push(.Transmit { packet: move packet })
+        return
+    }
     c.effects.push(.Transmit { packet: packet.clone() })
-
-    // A release has nobody left to wait for its answer.
-    if purpose == .Release { return }
     let interval = c.config.initial_rto
     c.requests.push(Request { id, packet: move packet, purpose: move purpose, signed, attempt, sends: 1, interval, deadline: now + interval })
 }

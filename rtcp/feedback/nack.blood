@@ -42,7 +42,7 @@ pub fn Nack.of_sequences(sender_ssrc: u32, media_ssrc: u32, sequences: [u16]) ->
 
 /// sequences lists the lost packets in the order of the pairs.
 pub fn Nack.sequences(n: Nack) -> Vec<u16> {
-    let sequences: Vec<u16> = []
+    let sequences: Vec<u16> = Vec.with_capacity(n.pairs.len() * 2)
     for pair in n.pairs {
         sequences.push(pair.packet_id)
         for i in 0..16u16 {

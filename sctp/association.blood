@@ -333,7 +333,12 @@ priv fn abort_with(mut a: Association, cause: u16, reason: CloseReason) {
 
 /// finish drops the queued data and reports why the association ended.
 priv fn finish(mut a: Association, reason: CloseReason) {
+    // Wipe handshake cookies and queued state when ending the association.
     a.phase = .Ended
+    for i in 0..a.cookie.len() { a.cookie[i] = 0 }
+    for i in 0..a.peer_cookie.len() { a.peer_cookie[i] = 0 }
+    a.cookie.clear()
+    a.peer_cookie.clear()
     a.outbound = new_outbound(a.config, 0)
     a.inbound = new_inbound(0)
     a.effects.push(.Closed { reason })

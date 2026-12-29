@@ -181,12 +181,14 @@ priv fn run_held_reset(mut a: Association) {
     // An empty list means every stream.
     let streams = if request.streams.is_empty() { a.inbound.streams.map { s => s.stream } } else { request.streams.clone() }
     for stream in streams {
+        if stream >= MAX_STREAMS { continue }
         let at = open_stream(mut a.inbound, stream)
         let freed: u64 = 0
         a.inbound.streams[at].waiting.for_each { _, waiting => freed += waiting.data.len() }
         a.inbound.buffered -= freed
         a.inbound.waiting -= a.inbound.streams[at].waiting.len()
         a.inbound.streams[at].waiting.clear()
+        a.inbound.streams[at].min_waiting = std.u64.MAX
         a.inbound.streams[at].next = SSN_BASE
         a.effects.push(.PeerReset { stream })
     }

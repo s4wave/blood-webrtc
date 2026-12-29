@@ -52,4 +52,9 @@ test "flexfec03 rejects malformed headers and non-flexible packets" {
     let bad = Vec.filled<u8>(12, 0)
     bad[0] = 0x80
     assert (try FlexFecPacket.decode(bad)).err() == .Some(.InvalidHeader)
+
+    // Oversized SSRC count with truncated body must fail immediately before allocating.
+    let amp = Vec.filled<u8>(12, 0)
+    amp[8] = 255
+    assert (try FlexFecPacket.decode(amp)).err() == .Some(.UnexpectedEnd)
 }

@@ -1,14 +1,6 @@
 /// The functions in this file parse a session description line by line.
 namespace sdp
 
-/// MEDIA_KINDS lists the registered media types.
-priv const MEDIA_KINDS: [str; 5] = ["audio", "video", "text", "application", "message"]
-
-/// PROTOCOLS lists the accepted parts of a media transport protocol.
-priv const PROTOCOLS: [str; 16] = [
-    "UDP", "RTP", "AVP", "SAVP", "SAVPF", "TLS", "DTLS", "SCTP", "AVPF", "TCP", "MSRP", "BFCP", "UDT", "IX", "MRCPv2", "FEC"
-]
-
 /// BANDWIDTH_KINDS lists the registered bandwidth types.
 priv const BANDWIDTH_KINDS: [str; 5] = ["CT", "AS", "TIAS", "RS", "RR"]
 
@@ -48,11 +40,14 @@ priv enum After {
 
 /// unmarshal parses a session description, accepting lines that end with LF or CRLF.
 pub fn Session.unmarshal(text: str) -> Session fails { Error } {
-    // Start from an empty description without copying the input string.
+    // Start from an empty description with pre-sized top-level containers without copying the input string.
     let at: u64 = 0
     let session = Session {
         origin: Origin { username: "", session_id: 0, session_version: 0, network_type: "", address_type: "", unicast_address: "" }
         name: ""
+        times: Vec.with_capacity(1)
+        attributes: Vec.with_capacity(4)
+        media: Vec.with_capacity(4)
     }
 
     // Read lines until the text ends, checking each against the line before it.
@@ -80,22 +75,21 @@ pub fn Session.unmarshal_bytes(data: [u8]) -> Session fails { Error } {
 
 /// may_follow reports whether a line of this type may come next.
 priv fn may_follow(after: After, key: u8) -> bool {
-    let keys: str = match after {
-        .Start => "v",
-        .Version => "o",
-        .Origin => "s",
-        .Name => "iuepcbt",
-        .Information => "uepcbt",
-        .Uri => "epcbt",
-        .Email => "pcbt",
-        .Phone => "cbt",
-        .Connection => "bt",
-        .Time => "trzkam",
-        .Zones => "kam",
-        .Attribute => "am",
-        .Media => "micbka",
+    match after {
+        .Start => key == 'v',
+        .Version => key == 'o',
+        .Origin => key == 's',
+        .Name => key == 'i' || key == 'u' || key == 'e' || key == 'p' || key == 'c' || key == 'b' || key == 't',
+        .Information => key == 'u' || key == 'e' || key == 'p' || key == 'c' || key == 'b' || key == 't',
+        .Uri => key == 'e' || key == 'p' || key == 'c' || key == 'b' || key == 't',
+        .Email => key == 'p' || key == 'c' || key == 'b' || key == 't',
+        .Phone => key == 'c' || key == 'b' || key == 't',
+        .Connection => key == 'b' || key == 't',
+        .Time => key == 't' || key == 'r' || key == 'z' || key == 'k' || key == 'a' || key == 'm',
+        .Zones => key == 'k' || key == 'a' || key == 'm',
+        .Attribute => key == 'a' || key == 'm',
+        .Media => key == 'm' || key == 'i' || key == 'c' || key == 'b' || key == 'k' || key == 'a',
     }
-    std.text.find_byte_in(keys, 0, keys.len(), key) < keys.len()
 }
 
 /// read_session_line reads the value of a session level line and returns the state after it.
@@ -192,32 +186,35 @@ priv fn read_version(text: str, mut at: u64) -> u64 fails { Error } {
 
 /// read_origin reads the "o=" line and fills in an address that some cameras leave out.
 priv fn read_origin(text: str, mut at: u64) -> Origin fails { Error } {
-    // Read the fields that every origin has.
-    let username = read_field(text, mut at)?
+    // Read the fields that every origin has, interning common static tokens.
+    let (u_start, u_end) = read_field_span(text, mut at)?
+    let username = if span_equals(text, u_start, u_end, "-") { "-" } else { text[u_start..u_end].clone() }
     let session_id = read_number(text, mut at)?
     let session_version = read_number(text, mut at)?
     let network_type = read_network_type(text, mut at)?
 
     // Infer a missing address type and address.
     let (type_start, type_end) = read_field_span(text, mut at)?
-    let address_type = if type_start == type_end { "IP4" } else { text[type_start..type_end].clone() }
-    check_address_type(address_type)?
+    let address_type = if type_start == type_end { "IP4" } else { parse_address_type_span(text, type_start, type_end)? }
     let (addr_start, addr_end) = read_field_span(text, mut at)?
-    let any_address = if address_type == "IP6" { "::" } else { "0.0.0.0" }
-    let unicast_address = if addr_start == addr_end { any_address } else { text[addr_start..addr_end].clone() }
+    let unicast_address = if addr_start == addr_end {
+        if address_type == "IP6" { "::" } else { "0.0.0.0" }
+    } else {
+        intern_common_addr(text, addr_start, addr_end)
+    }
     Origin { username, session_id, session_version, network_type, address_type, unicast_address }
 }
 
 /// read_connection reads the value of a "c=" line.
 priv fn read_connection(text: str, mut at: u64) -> Connection fails { Error } {
-    // Check the registered types.
+    // Check the registered types without copying static strings.
     let network_type = read_network_type(text, mut at)?
-    let address_type = read_field(text, mut at)?
-    check_address_type(address_type)?
+    let (type_start, type_end) = read_field_span(text, mut at)?
+    let address_type = parse_address_type_span(text, type_start, type_end)?
 
     // Keep the address token whole.
     let (tok_start, tok_end) = read_field_span(text, mut at)?
-    let address: Option<Address> = if tok_start == tok_end { .None } else { .Some(Address { address: text[tok_start..tok_end].clone() }) }
+    let address: Option<Address> = if tok_start == tok_end { .None } else { .Some(Address { address: intern_common_addr(text, tok_start, tok_end) }) }
     Connection { network_type, address_type, address: move address }
 }
 
@@ -228,9 +225,19 @@ priv fn read_network_type(text: str, mut at: u64) -> str fails { Error } {
     "IN"
 }
 
-/// check_address_type rejects an unregistered address type.
-priv fn check_address_type(address_type: str) fails { Error } {
-    if address_type != "IP4" && address_type != "IP6" { fail .InvalidValue(address_type.clone()) }
+/// parse_address_type_span validates an address type span and returns a static literal.
+priv fn parse_address_type_span(text: str, start: u64, end: u64) -> str fails { Error } {
+    if span_equals(text, start, end, "IP4") { return "IP4" }
+    if span_equals(text, start, end, "IP6") { return "IP6" }
+    fail .InvalidValue(text[start..end].clone())
+}
+
+/// intern_common_addr returns a static string for common placeholder SDP addresses to avoid cloning.
+priv fn intern_common_addr(text: str, start: u64, end: u64) -> str {
+    if span_equals(text, start, end, "0.0.0.0") { return "0.0.0.0" }
+    if span_equals(text, start, end, "127.0.0.1") { return "127.0.0.1" }
+    if span_equals(text, start, end, "::") { return "::" }
+    text[start..end].clone()
 }
 
 /// read_bandwidth reads the value of a "b=" line.
@@ -257,15 +264,17 @@ priv fn read_time(text: str, mut at: u64) -> TimeDescription fails { Error } {
 /// read_repeat reads the value of an "r=" line.
 priv fn read_repeat(text: str, mut at: u64) -> RepeatTime fails { Error } {
     // The interval and duration are required.
-    let interval = parse_duration(read_field(text, mut at)?)?
-    let duration = parse_duration(read_field(text, mut at)?)?
+    let (i_start, i_end) = read_field_span(text, mut at)?
+    let interval = parse_duration_span(text, i_start, i_end)?
+    let (d_start, d_end) = read_field_span(text, mut at)?
+    let duration = parse_duration_span(text, d_start, d_end)?
 
     // The offsets run to the end of the line.
     let offsets: Vec<i64> = []
     loop {
         let (f_start, f_end) = read_field_span(text, mut at)?
         if f_start == f_end { break }
-        offsets.push(parse_duration(text[f_start..f_end].clone())?)
+        offsets.push(parse_duration_span(text, f_start, f_end)?)
     }
     RepeatTime { interval, duration, offsets: move offsets }
 }
@@ -277,7 +286,7 @@ priv fn read_time_zones(text: str, mut at: u64) -> Vec<TimeZone> fails { Error }
         let time_at = read_number(text, mut at)?
         let (o_start, o_end) = read_field_span(text, mut at)?
         if o_start == o_end { break }
-        zones.push(TimeZone { at: time_at, offset: parse_duration(text[o_start..o_end].clone())? })
+        zones.push(TimeZone { at: time_at, offset: parse_duration_span(text, o_start, o_end)? })
     }
     zones
 }
@@ -287,18 +296,17 @@ priv fn read_attribute(text: str, mut at: u64) -> Attribute fails { Error } {
     // A line without a colon, or that starts with one, is a property.
     let (start, stop) = read_line_span(text, mut at)?
     let colon = std.text.find_byte_in(text, start, stop, ':')
-    if colon == start || colon >= stop { return Attribute { key: text[start..stop].clone() } }
+    if colon == start || colon >= stop { return Attribute { key: intern_attr_key(text, start, stop) } }
 
-    // Slice key and value directly from the input text without an intermediate line copy.
-    Attribute { key: text[start..colon].clone(), value: text[colon + 1..stop].clone() }
+    // Slice key and value directly, interning static attribute keys without allocating.
+    Attribute { key: intern_attr_key(text, start, colon), value: text[colon + 1..stop].clone() }
 }
 
 /// read_media reads the value of an "m=" line.
 priv fn read_media(text: str, mut at: u64) -> Media fails { Error } {
     // Read the media type and port without splitting into temporary vectors.
     let (k_start, k_end) = read_field_span(text, mut at)?
-    if !contains_span(MEDIA_KINDS, text, k_start, k_end) { fail .InvalidValue(text[k_start..k_end].clone()) }
-    let kind = text[k_start..k_end].clone()
+    let .Some(kind) = intern_media_kind(text, k_start, k_end) else { fail .InvalidValue(text[k_start..k_end].clone()) }
     let (p_start, p_end) = read_field_span(text, mut at)?
     let slash = std.text.find_byte_in(text, p_start, p_end, '/')
     let port = parse_port_span(text, p_start, std.num.min(slash, p_end))?
@@ -308,14 +316,15 @@ priv fn read_media(text: str, mut at: u64) -> Media fails { Error } {
     let (pr_start, pr_end) = read_field_span(text, mut at)?
     let protocols = parse_protocols(text, pr_start, pr_end)?
 
-    // The formats run to the end of the line.
-    let formats: Vec<str> = Vec.with_capacity(4)
+    // The formats run to the end of the line; pre-size formats and attributes by media kind.
+    let formats: Vec<str> = Vec.with_capacity(if kind == "application" { 1 } else { 8 })
     loop {
         let (f_start, f_end) = read_field_span(text, mut at)?
         if f_start == f_end { break }
         formats.push(text[f_start..f_end].clone())
     }
-    Media { kind: move kind, port, port_count, protocols: move protocols, formats: move formats }
+    let attr_cap: u64 = if kind == "video" { 28 } else if kind == "audio" { 20 } else { 12 }
+    Media { kind, port, port_count, protocols: move protocols, formats: move formats, attributes: Vec.with_capacity(attr_cap) }
 }
 
 /// parse_protocols splits and validates a slash-separated media transport protocol span.
@@ -325,8 +334,8 @@ priv fn parse_protocols(text: str, start: u64, end: u64) -> Vec<str> fails { Err
     loop {
         let slash = std.text.find_byte_in(text, pos, end, '/')
         let seg_end = std.num.min(slash, end)
-        if !contains_span(PROTOCOLS, text, pos, seg_end) { fail .InvalidValue(text[start..end].clone()) }
-        protocols.push(text[pos..seg_end].clone())
+        let .Some(entry) = intern_protocol(text, pos, seg_end) else { fail .InvalidValue(text[start..end].clone()) }
+        protocols.push(entry)
         if slash >= end { break }
         pos = slash + 1
     }
@@ -347,11 +356,11 @@ priv fn parse_port_span(text: str, start: u64, end: u64) -> u16 fails { Error } 
     acc.to_u16()
 }
 
-/// parse_duration returns a number of seconds, where a final d, h, m or s states the unit.
-priv fn parse_duration(field: str) -> i64 fails { Error } {
-    // Read the unit.
-    if field.is_empty() { fail .InvalidValue("") }
-    let seconds: i64 = match field.byte(field.len() - 1) {
+/// parse_duration_span returns a number of seconds from text[start..end], where a final d, h, m or s states the unit.
+priv fn parse_duration_span(text: str, start: u64, end: u64) -> i64 fails { Error } {
+    // Read the optional unit suffix without copying the field.
+    if start >= end { fail .InvalidValue("") }
+    let seconds: i64 = match text.byte(end - 1) {
         'd' => 86400,
         'h' => 3600,
         'm' => 60,
@@ -359,14 +368,97 @@ priv fn parse_duration(field: str) -> i64 fails { Error } {
         _ => 0,
     }
 
-    // Scale the number without letting it wrap.
-    if seconds == 0 { return parse_signed(field)? }
-    let digits = field[..field.len() - 1].clone()
-    let count = parse_signed(digits)?
+    // Scale the signed integer without letting it wrap.
+    if seconds == 0 { return parse_signed_span(text, start, end)? }
+    let count = parse_signed_span(text, start, end - 1)?
     let scaled = try count.checked_mul(seconds)
     match scaled {
         .Ok(value) => value,
-        .Err(_) => fail .InvalidNumber(field.clone()),
+        .Err(_) => fail .InvalidNumber(text[start..end].clone()),
+    }
+}
+
+/// parse_signed_span parses text[start..end] as a signed 64-bit decimal integer without allocating.
+priv fn parse_signed_span(text: str, start: u64, end: u64) -> i64 fails { Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(text[start..end])
+    let .Some(value) = parsed else { fail .InvalidNumber(text[start..end].clone()) }
+    value
+}
+
+/// intern_attr_key returns a static literal for common WebRTC SDP attribute keys to avoid heap allocations.
+priv fn intern_attr_key(text: str, start: u64, end: u64) -> str {
+    // Dispatch on length and first byte so misses fall through in O(1).
+    let len = end - start
+    if len == 0 { return "" }
+    match (len, text.byte(start)) {
+        (3, 'm') if span_equals(text, start, end, ATTR_MID) => ATTR_MID,
+        (4, 'f') if span_equals(text, start, end, ATTR_FMTP) => ATTR_FMTP,
+        (4, 'm') if span_equals(text, start, end, ATTR_MSID) => ATTR_MSID,
+        (4, 'r') if span_equals(text, start, end, ATTR_RTCP) => ATTR_RTCP,
+        (4, 's') if span_equals(text, start, end, ATTR_SSRC) => ATTR_SSRC,
+        (5, 'g') if span_equals(text, start, end, ATTR_GROUP) => ATTR_GROUP,
+        (5, 's') if span_equals(text, start, end, ATTR_SETUP) => ATTR_SETUP,
+        (6, 'e') if span_equals(text, start, end, ATTR_EXTMAP) => ATTR_EXTMAP,
+        (6, 'r') if span_equals(text, start, end, ATTR_RTPMAP) => ATTR_RTPMAP,
+        (7, 'c') if span_equals(text, start, end, ATTR_CRYPTEX) => ATTR_CRYPTEX,
+        (7, 'i') if span_equals(text, start, end, ATTR_ICE_PWD) => ATTR_ICE_PWD,
+        (7, 'r') if span_equals(text, start, end, ATTR_RTCP_FB) => ATTR_RTCP_FB,
+        (8, 'i') if span_equals(text, start, end, "inactive") => "inactive",
+        (8, 'i') if span_equals(text, start, end, ATTR_ICE_LITE) => ATTR_ICE_LITE,
+        (8, 'r') if span_equals(text, start, end, ATTR_RTCP_MUX) => ATTR_RTCP_MUX,
+        (8, 'r') if span_equals(text, start, end, "recvonly") => "recvonly",
+        (8, 's') if span_equals(text, start, end, "sendonly") => "sendonly",
+        (8, 's') if span_equals(text, start, end, "sendrecv") => "sendrecv",
+        (9, 'c') if span_equals(text, start, end, ATTR_CANDIDATE) => ATTR_CANDIDATE,
+        (9, 'i') if span_equals(text, start, end, ATTR_ICE_UFRAG) => ATTR_ICE_UFRAG,
+        (9, 's') if span_equals(text, start, end, "sctp-port") => "sctp-port",
+        (10, 'r') if span_equals(text, start, end, ATTR_RTCP_RSIZE) => ATTR_RTCP_RSIZE,
+        (10, 's') if span_equals(text, start, end, ATTR_SSRC_GROUP) => ATTR_SSRC_GROUP,
+        (11, 'b') if span_equals(text, start, end, ATTR_BUNDLE_ONLY) => ATTR_BUNDLE_ONLY,
+        (11, 'f') if span_equals(text, start, end, ATTR_FINGERPRINT) => ATTR_FINGERPRINT,
+        (11, 'i') if span_equals(text, start, end, ATTR_ICE_OPTIONS) => ATTR_ICE_OPTIONS,
+        (13, 'm') if span_equals(text, start, end, ATTR_MSID_SEMANTIC) => ATTR_MSID_SEMANTIC,
+        (16, 'm') if span_equals(text, start, end, "max-message-size") => "max-message-size",
+        (17, 'e') if span_equals(text, start, end, ATTR_END_OF_CANDIDATES) => ATTR_END_OF_CANDIDATES,
+        (18, 'e') if span_equals(text, start, end, ATTR_EXTMAP_ALLOW_MIXED) => ATTR_EXTMAP_ALLOW_MIXED,
+        _ => text[start..end].clone(),
+    }
+}
+
+/// intern_media_kind returns the static literal matching a registered SDP media type span, if any.
+priv fn intern_media_kind(text: str, start: u64, end: u64) -> Option<str> {
+    // Match against the five registered RFC 4566 media types.
+    if span_equals(text, start, end, "audio") { return .Some("audio") }
+    if span_equals(text, start, end, "video") { return .Some("video") }
+    if span_equals(text, start, end, "application") { return .Some("application") }
+    if span_equals(text, start, end, "text") { return .Some("text") }
+    if span_equals(text, start, end, "message") { return .Some("message") }
+    .None
+}
+
+/// intern_protocol returns the static literal matching a registered media transport protocol span, if any.
+priv fn intern_protocol(text: str, start: u64, end: u64) -> Option<str> {
+    // Dispatch on length and first byte so WebRTC protocol tokens match in O(1).
+    let len = end - start
+    if len == 0 { return .None }
+    match (len, text.byte(start)) {
+        (2, 'I') if span_equals(text, start, end, "IX") => .Some("IX"),
+        (3, 'A') if span_equals(text, start, end, "AVP") => .Some("AVP"),
+        (3, 'F') if span_equals(text, start, end, "FEC") => .Some("FEC"),
+        (3, 'R') if span_equals(text, start, end, "RTP") => .Some("RTP"),
+        (3, 'T') if span_equals(text, start, end, "TCP") => .Some("TCP"),
+        (3, 'T') if span_equals(text, start, end, "TLS") => .Some("TLS"),
+        (3, 'U') if span_equals(text, start, end, "UDP") => .Some("UDP"),
+        (3, 'U') if span_equals(text, start, end, "UDT") => .Some("UDT"),
+        (4, 'A') if span_equals(text, start, end, "AVPF") => .Some("AVPF"),
+        (4, 'B') if span_equals(text, start, end, "BFCP") => .Some("BFCP"),
+        (4, 'D') if span_equals(text, start, end, "DTLS") => .Some("DTLS"),
+        (4, 'M') if span_equals(text, start, end, "MSRP") => .Some("MSRP"),
+        (4, 'S') if span_equals(text, start, end, "SAVP") => .Some("SAVP"),
+        (4, 'S') if span_equals(text, start, end, "SCTP") => .Some("SCTP"),
+        (5, 'S') if span_equals(text, start, end, "SAVPF") => .Some("SAVPF"),
+        (6, 'M') if span_equals(text, start, end, "MRCPv2") => .Some("MRCPv2"),
+        _ => .None,
     }
 }
 

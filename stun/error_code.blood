@@ -73,7 +73,15 @@ pub fn Message.add_error_code(mut m: Message, error: ErrorCode) fails { Error } 
     if error.code < 300 || error.code > 699 { fail .InvalidAttribute { kind: ATTR_ERROR_CODE } }
     if error.reason.len() > MAX_TEXT_BYTES { fail .TooLong { kind: ATTR_ERROR_CODE } }
 
-    // Split the code into its hundreds and the rest.
+    // Encode typical short reason phrases on the stack without allocating.
+    if error.reason.len() <= 60 {
+        let buf: [u8; 64] = [0u8; 64]
+        buf[2] = (error.code / 100).to_u8()
+        buf[3] = (error.code % 100).to_u8()
+        for i in 0..error.reason.len() { buf[4 + i] = error.reason.byte(i) }
+        m.add(ATTR_ERROR_CODE, buf[..4 + error.reason.len()])?
+        return
+    }
     let value = std.bytes.Bytes.with_capacity(4 + error.reason.len())
     value.push_u16_be(0)
     value.push_byte((error.code / 100).to_u8())
@@ -91,10 +99,12 @@ pub fn Message.error_code(m: Message) -> ErrorCode fails { Error } {
     let number = value[3].to_u64()
     if class < 3 || class > 6 || number > 99 { fail .InvalidAttribute { kind: ATTR_ERROR_CODE } }
 
-    // A garbled reason must not hide the code.
-    let reason = std.bytes.Bytes.with_capacity(value.len())
+    // Skip allocation when the reason phrase is empty; otherwise decode lossily.
+    let code = class * 100 + number
+    if value.len() == 4 { return ErrorCode { code, reason: "" } }
+    let reason = std.bytes.Bytes.with_capacity(value.len() - 4)
     reason.push_bytes(value[4..])
-    ErrorCode { code: class * 100 + number, reason: reason.into_str_lossy() }
+    ErrorCode { code, reason: reason.into_str_lossy() }
 }
 
 /// add_unknown_attributes appends an UNKNOWN-ATTRIBUTES attribute that lists the types.
@@ -110,8 +120,8 @@ pub fn Message.unknown_attributes(m: Message) -> Vec<u16> fails { Error } {
     let value = m.get(ATTR_UNKNOWN_ATTRIBUTES)?
     if value.len() % 2 != 0 { fail .InvalidAttribute { kind: ATTR_UNKNOWN_ATTRIBUTES } }
 
-    // Read the types in order.
-    let kinds: Vec<u16> = []
+    // Read the types in order into a pre-sized vector.
+    let kinds: Vec<u16> = Vec.with_capacity(value.len() / 2)
     for i in 0..value.len() / 2 { kinds.push(std.bytes.load_u16_be(value, i * 2)) }
     kinds
 }

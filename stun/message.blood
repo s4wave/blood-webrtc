@@ -53,10 +53,12 @@ pub fn Message.new(kind: MessageType, transaction_id: [u8; 12]) -> Message requi
 
 /// decode reads the message at the start of a packet and ignores bytes after it.
 pub fn Message.decode(packet: [u8]) -> Message fails { Error } {
-    // Check the header before trusting the length.
+    // Check the header before trusting the length, which RFC 8489 requires to be a multiple of 4 bytes.
     if packet.len() < HEADER_SIZE { fail .UnexpectedEnd }
-    if !is_message(packet) { fail .NotStun }
-    let end = HEADER_SIZE + std.bytes.load_u16_be(packet, 2).to_u64()
+    if packet[0] >= 64 || std.bytes.load_u32_be(packet, 4) != MAGIC_COOKIE { fail .NotStun }
+    let body_len = std.bytes.load_u16_be(packet, 2).to_u64()
+    if (body_len & 3) != 0 { fail .UnexpectedEnd }
+    let end = HEADER_SIZE + body_len
     if packet.len() < end { fail .UnexpectedEnd }
 
     // Index the attributes, which start on 4-byte boundaries.

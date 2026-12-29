@@ -112,10 +112,11 @@ pub fn Extensions.set(mut e: Extensions, id: u8, value: [u8]) fails { Error } {
     if !fits(form, id, value.len()) { fail .InvalidExtension { id } }
     e.form = form
 
-    // Replace the value in place.
+    // Replace the value in place, reusing existing buffer capacity.
     for i in 0..e.values.len() {
         if e.values[i].id == id {
-            e.values[i].value = value.to_vec()
+            e.values[i].value.clear()
+            e.values[i].value.push_bytes(value)
             return
         }
     }
@@ -155,6 +156,8 @@ priv fn read_extensions(profile: u16, data: [u8]) -> Extensions fails { Error } 
 
 /// read_one_byte reads values until the block or the reserved identifier ends them.
 priv fn read_one_byte(data: [u8]) -> Vec<Extension> fails { Error } {
+    // Skip allocation for empty blocks, then scan one-byte extension headers in wire order.
+    if data.is_empty() { return [] }
     let list: Vec<Extension> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < data.len() {
@@ -176,6 +179,8 @@ priv fn read_one_byte(data: [u8]) -> Vec<Extension> fails { Error } {
 
 /// read_two_byte reads values until the block ends.
 priv fn read_two_byte(data: [u8]) -> Vec<Extension> fails { Error } {
+    // Skip allocation for empty blocks, then scan two-byte extension headers in wire order.
+    if data.is_empty() { return [] }
     let list: Vec<Extension> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < data.len() {

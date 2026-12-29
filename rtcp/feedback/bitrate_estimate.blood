@@ -37,7 +37,11 @@ priv fn read_bitrate_estimate(body: [u8]) -> BitrateEstimate fails { Error } {
     let exponent = (body[13] >> 2).to_u64()
     let mantissa = std.bytes.load_u24_be(body, 13).to_u64() & MAX_MANTISSA
     let fits = mantissa <= u64.MAX >> exponent
-    let estimate = BitrateEstimate { sender_ssrc: std.bytes.load_u32_be(body, 0), bitrate: if fits { mantissa << exponent } else { u64.MAX } }
+    let estimate = BitrateEstimate {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        bitrate: if fits { mantissa << exponent } else { u64.MAX },
+        ssrcs: Vec.with_capacity(body[12].to_u64()),
+    }
 
     // Read the streams.
     for i in 4..body.len() / 4 { estimate.ssrcs.push(std.bytes.load_u32_be(body, i * 4)) }

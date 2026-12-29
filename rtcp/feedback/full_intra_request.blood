@@ -30,8 +30,12 @@ priv fn read_full_intra_request(body: [u8]) -> FullIntraRequest fails { Error } 
     if body.len() < 8 { fail .UnexpectedEnd }
     if body.len() == 8 || body.len() % 8 != 0 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
 
-    // Read each entry without its reserved bytes.
-    let r = FullIntraRequest { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    // Read each entry without its reserved bytes into a pre-sized vector.
+    let r = FullIntraRequest {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        media_ssrc: std.bytes.load_u32_be(body, 4),
+        entries: Vec.with_capacity(body.len() / 8 - 1),
+    }
     for i in 1..body.len() / 8 {
         r.entries.push(FirEntry { ssrc: std.bytes.load_u32_be(body, i * 8), sequence_number: body[i * 8 + 4] })
     }

@@ -60,10 +60,10 @@ pub fn Recorder.take_feedback(mut r: Recorder) -> Vec<rtcp.TransportFeedback> {
 
 /// report_from builds one report that starts at base, whose first received packet is first.
 priv fn Recorder.report_from(mut r: Recorder, base: i64, first: i64) -> rtcp.TransportFeedback {
-    // Count the times from the last multiple of the reference unit.
+    // Count the times from the last multiple of the reference unit and pre-size the status vector.
     let reference = r.arrivals.time_of(first) / rtcp.REFERENCE_MICROSECONDS
     let last = reference * rtcp.REFERENCE_MICROSECONDS
-    let statuses: Vec<rtcp.PacketStatus> = []
+    let statuses: Vec<rtcp.PacketStatus> = Vec.with_capacity(std.num.min((r.arrivals.end - base).to_u64(), 256))
     let next = base
     for number in first..r.arrivals.end {
         // Stop at a time that is too far from the last one to encode.

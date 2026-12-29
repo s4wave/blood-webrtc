@@ -21,24 +21,60 @@ pub struct Parameters {
 
 /// parse reads semicolon separated parameters, where the last value of a repeated key wins.
 pub fn Parameters.parse(line: str) -> Parameters {
-    // Split each part around its first equals sign.
-    let parsed: Vec<Parameter> = []
-    for part in line.split(";") {
-        let trimmed: view str = part.trim_view()
-        let at = std.text.find_byte_in(trimmed, 0, trimmed.len(), '=')
-        let value = if at < trimmed.len() { trimmed[at + 1..].clone() } else { "" }
-        let key: view str = trimmed[..at]
-        parsed.push(Parameter { key: key.to_owned().ascii_lower_str(), value: move value })
+    // Scan semicolon-separated parts directly as spans without allocating a split vector.
+    let parsed: Vec<Parameter> = Vec.with_capacity(4)
+    let pos: u64 = 0
+    loop {
+        let semi = std.text.find_byte_in(line, pos, line.len(), ';')
+        let seg_end = std.num.min(semi, line.len())
+        let (ts, te) = trim_span(line, pos, seg_end)
+        let eq = std.text.find_byte_in(line, ts, te, '=')
+        let key_end = std.num.min(eq, te)
+        let value = if eq < te { line[eq + 1..te].clone() } else { "" }
+        parsed.push(Parameter { key: lower_span(line, ts, key_end), value: move value })
+        if semi >= line.len() { break }
+        pos = semi + 1
     }
 
     // Keep the last parameter of each key, which the stable sort leaves at the end of its run.
+    if parsed.len() <= 1 { return Parameters { entries: move parsed } }
     parsed.sort_by { a, b => a.key.cmp(b.key) }
-    let entries: Vec<Parameter> = []
-    for parameter in move parsed {
-        if entries.len() > 0 && entries[entries.len() - 1].key == parameter.key { entries.truncate(entries.len() - 1) }
-        entries.push(parameter)
+    let write: u64 = 0
+    for read in 0..parsed.len() {
+        if read + 1 < parsed.len() && parsed[read].key == parsed[read + 1].key { continue }
+        if write != read { parsed[write] = parsed[read].clone() }
+        write += 1
     }
-    Parameters { entries: move entries }
+    parsed.truncate(write)
+    Parameters { entries: move parsed }
+}
+
+/// trim_span strips leading and trailing ASCII whitespace from line[start..end].
+priv fn trim_span(line: str, start: u64, end: u64) -> (u64, u64) {
+    // Advance start and retreat end past leading and trailing ASCII whitespace.
+    let s = start
+    let e = end
+    while s < e && is_trim_ws(line.byte(s)) { s += 1 }
+    while e > s && is_trim_ws(line.byte(e - 1)) { e -= 1 }
+    (s, e)
+}
+
+/// is_trim_ws reports whether b is ASCII whitespace stripped by trim.
+priv fn is_trim_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// lower_span returns line[start..end] in ASCII lowercase without an extra copy when already lowercase.
+priv fn lower_span(line: str, start: u64, end: u64) -> str {
+    // Fast path: return a direct slice clone when no ASCII uppercase byte is present.
+    let has_upper = for i in start..end {
+        let b = line.byte(i)
+        if b >= 'A' && b <= 'Z' { break true }
+    } else {
+        false
+    }
+    if !has_upper { return line[start..end].clone() }
+    line[start..end].clone().ascii_lower_str()
 }
 
 /// get returns the value of a lowercase key, or none when the line did not hold it.

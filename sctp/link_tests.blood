@@ -202,7 +202,12 @@ priv fn assert_consistent(a: Association) {
     // Count the data that waits for a missing part.
     let bytes: u64 = 0
     let waiting: u64 = 0
-    for fragment in a.inbound.fragments { bytes += fragment.data.len() }
+    for fragment in a.inbound.fragments {
+        let frag_bytes = fragment.data.len()
+        for chunk in fragment.prepended { frag_bytes += chunk.len() }
+        assert frag_bytes == fragment.total_len
+        bytes += fragment.total_len
+    }
     for stream in a.inbound.streams {
         waiting += stream.waiting.len()
         stream.waiting.for_each { _, message => bytes += message.data.len() }

@@ -31,13 +31,25 @@ priv fn cleanse_session_keys(mut k: SessionKeys) needs { blood_crypto.Native } {
 
 /// derive_keys returns the session keys behind a master key, for a key derivation rate of zero.
 priv fn derive_keys(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], first_label: u8) -> SessionKeys needs { blood_crypto.Native } fails { Error } {
+    // Validate master key and salt lengths before deriving any key stream.
     if key.len() != profile.key_length() || salt.len() != profile.salt_length() { fail .InvalidKey }
-    SessionKeys {
-        profile,
-        cipher_key: derive(key, salt, first_label, key.len())?,
-        auth_key: if is_aead(profile) { [] } else { derive(key, salt, first_label + 1, AUTH_KEY_SIZE)? },
-        salt: derive(key, salt, first_label + 2, salt.len())?,
+    let cipher_key = derive(key, salt, first_label, key.len())?
+
+    // Cleanse already-derived key material while preserving the original derivation error.
+    let auth_key: Vec<u8> = if is_aead(profile) {
+        []
+    } else {
+        derive(key, salt, first_label + 1, AUTH_KEY_SIZE) catch { e => {
+            blood_crypto.cleanse(mut cipher_key[..])
+            fail e
+        } }
     }
+    let session_salt = derive(key, salt, first_label + 2, salt.len()) catch { e => {
+        blood_crypto.cleanse(mut cipher_key[..])
+        blood_crypto.cleanse(mut auth_key[..])
+        fail e
+    } }
+    SessionKeys { profile, cipher_key: move cipher_key, auth_key: move auth_key, salt: move session_salt }
 }
 
 /// derive returns the first bytes of the key stream that belongs to a label.

@@ -330,4 +330,88 @@ test "Fingerprint.parse rejects malformed lengths, separators, and non-hex digit
     assert (try Fingerprint.parse("${valid}:AA")).err() == .Some(.InvalidFingerprint)
     assert (try Fingerprint.parse(bad_sep)).err() == .Some(.InvalidFingerprint)
     assert (try Fingerprint.parse(bad_hex)).err() == .Some(.InvalidFingerprint)
+    assert (try Fingerprint.parse("  sha-256\t00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF  ")).is_ok()
+    assert (try Fingerprint.parse("sha-256")).err() == .Some(.InvalidFingerprint)
+    assert (try Fingerprint.parse("   ")).err() == .Some(.InvalidFingerprint)
+}
+
+test "coalesced multi-record DTLS datagrams and forged packets recover cleanly" {
+    provide { blood_crypto.Native } {
+        let cert = blood_crypto.ecdsa_self_signed(1)?
+        let shared = config(cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move shared)
+        let fp = Fingerprint.of_certificate(cert.certificate_pem)?
+        let client = Transport.new(shared, .Client, [fp.clone()], MTU)?
+        defer Transport.free(move client)
+        let server = Transport.new(shared, .Server, [move fp], MTU)?
+        defer Transport.free(move server)
+        let c = Outcome {}
+        let s = Outcome {}
+        client.start()
+        server.start()
+        pump(mut client, mut server, mut c, mut s)
+
+        // Coalesce two valid DTLS ApplicationData records into one datagram.
+        client.send([1u8, 2, 3])?
+        let r1 = collect(mut client, mut c)
+        client.send([4u8, 5, 6, 7])?
+        let r2 = collect(mut client, mut c)
+        assert r1.len() == 1 && r2.len() == 1
+        let combined = r1[0].clone()
+        combined.push_bytes(r2[0])
+        server.receive(combined)
+        let _ = collect(mut server, mut s)
+        assert s.messages == [[1u8, 2, 3], [4u8, 5, 6, 7]]
+
+        // Feed a forged single-record ApplicationData datagram, then send a valid record.
+        let forged = r1[0].clone()
+        forged[forged.len() - 1] ^= 0xff
+        server.receive(forged)
+        let _ = collect(mut server, mut s)
+        client.send([8u8, 9])?
+        pump(mut client, mut server, mut c, mut s)
+        assert s.messages == [[1u8, 2, 3], [4u8, 5, 6, 7], [8u8, 9]]
+    }
+}
+
+test "single-record WantInput preserves largest record bound for subsequent small datagram" {
+    provide { blood_crypto.Native } {
+        let cert = blood_crypto.ecdsa_self_signed(1)?
+        let shared = config(cert, [.AeadAes128Gcm])?
+        defer blood_crypto.DtlsConfig.free(move shared)
+        let fp = Fingerprint.of_certificate(cert.certificate_pem)?
+        let client = Transport.new(shared, .Client, [fp.clone()], MTU)?
+        defer Transport.free(move client)
+        let server = Transport.new(shared, .Server, [move fp], MTU)?
+        defer Transport.free(move server)
+        let c = Outcome {}
+        let s = Outcome {}
+        client.start()
+        server.start()
+        pump(mut client, mut server, mut c, mut s)
+
+        // Feed a large single-record ApplicationData datagram that produces WantInput.
+        let large_payload = Vec.filled(900, 0x5au8)
+        client.send(large_payload)?
+        let large_pkts = collect(mut client, mut c)
+        assert large_pkts.len() == 1
+        let buffered = large_pkts[0].clone()
+        buffered[buffered.len() - 1] ^= 0xff
+        assert is_single_app_record(buffered)
+        server.receive(buffered)
+        assert server.has_buffered && server.largest == large_pkts[0].len()
+
+        // Follow with a small valid datagram; slow-path drain preserves the large bound and resets cleanly.
+        client.send([42u8])?
+        let small_pkts = collect(mut client, mut c)
+        assert small_pkts.len() == 1 && small_pkts[0].len() < 100
+        server.receive(small_pkts[0])
+        let _ = collect(mut server, mut s)
+        assert s.messages == [[42u8]] && !server.has_buffered && server.largest == 0
+
+        // Follow with the genuine large payload to verify untruncated delivery after recovery.
+        server.receive(large_pkts[0])
+        let _ = collect(mut server, mut s)
+        assert s.messages.len() == 2 && s.messages[1] == large_payload
+    }
 }

@@ -133,12 +133,16 @@ pub fn FlexFecPacket.decode(data: [u8]) -> FlexFecPacket fails { Error } {
     // Require the base header and reject non-flexible variants where R or F is set.
     if data.len() < FLEX_FEC_BASE_HEADER_SIZE { fail .UnexpectedEnd }
     if (data[0] & 0xc0) != 0 { fail .InvalidHeader }
+
+    // Validate the minimum byte budget for ssrc_count before allocating header.sources.
     let ssrc_count = data[8].to_u64()
+    if ssrc_count * 8 > data.len() - FLEX_FEC_BASE_HEADER_SIZE { fail .UnexpectedEnd }
     let header = FlexFecHeader {
         header_byte0: data[0] & 0x3f,
         header_byte1: data[1],
         length_recovery: std.bytes.load_u16_be(data, 2),
         timestamp_recovery: std.bytes.load_u32_be(data, 4),
+        sources: Vec.with_capacity(ssrc_count),
     }
 
     // Parse each SSRC block and its variable-length mask chain.

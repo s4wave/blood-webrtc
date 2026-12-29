@@ -19,24 +19,59 @@ pub fn Fingerprint.of_certificate(certificate_pem: [u8]) -> Fingerprint needs { 
 
 /// parse reads the value of a fingerprint attribute, such as "sha-256 AB:CD:...".
 pub fn Fingerprint.parse(value: str) -> Fingerprint fails { Error } {
-    // The name of the hash is not case sensitive, and a SHA-256 colon-separated hex string is exactly 95 bytes.
-    let fields = value.split_whitespace()
-    if fields.len() != 2 { fail .InvalidFingerprint }
-    if !std.text.eq_ignore_ascii_case(fields[0], ALGORITHM) { fail .UnsupportedAlgorithm }
-    let hex = fields[1]
-    if hex.len() != blood_crypto.SHA256_LENGTH * 3 - 1 { fail .InvalidFingerprint }
+    // Locate the two whitespace-separated tokens without allocating a split vector.
+    let at: u64 = 0
+    let (alg_start, alg_end) = next_ws_span(value, mut at)
+    if alg_start == alg_end { fail .InvalidFingerprint }
+    let (hex_start, hex_end) = next_ws_span(value, mut at)
+    if hex_start == hex_end { fail .InvalidFingerprint }
+    let (extra_start, extra_end) = next_ws_span(value, mut at)
+    if extra_start != extra_end { fail .InvalidFingerprint }
+
+    // Validate the algorithm name case-insensitively and the fixed 95-byte colon-separated SHA-256 hex length.
+    if !span_eq_ignore_ascii_case(value, alg_start, alg_end, ALGORITHM) { fail .UnsupportedAlgorithm }
+    if hex_end - hex_start != blood_crypto.SHA256_LENGTH * 3 - 1 { fail .InvalidFingerprint }
 
     // Decode all 32 colon-separated hex byte pairs directly into one buffer.
     let digest: Vec<u8> = Vec.with_capacity_u8(blood_crypto.SHA256_LENGTH)
     for i in 0..blood_crypto.SHA256_LENGTH {
-        let at = i * 3
-        if i > 0 && hex.byte(at - 1) != ':' { fail .InvalidFingerprint }
-        let hi = hex_nibble(hex.byte(at)) ?? fail .InvalidFingerprint
-        let lo = hex_nibble(hex.byte(at + 1)) ?? fail .InvalidFingerprint
+        let pos = hex_start + i * 3
+        if i > 0 && value.byte(pos - 1) != ':' { fail .InvalidFingerprint }
+        let hi = hex_nibble(value.byte(pos)) ?? fail .InvalidFingerprint
+        let lo = hex_nibble(value.byte(pos + 1)) ?? fail .InvalidFingerprint
         digest.push_byte((hi << 4) | lo)
     }
     Fingerprint { digest: move digest }
 }
+
+/// next_ws_span skips ASCII whitespace and returns the byte span of the next non-whitespace token.
+priv fn next_ws_span(text: str, mut at: u64) -> (u64, u64) {
+    while at < text.len() && is_ascii_ws(text.byte(at)) { at += 1 }
+    let start = at
+    while at < text.len() && !is_ascii_ws(text.byte(at)) { at += 1 }
+    (start, at)
+}
+
+/// is_ascii_ws reports whether b is an ASCII whitespace byte.
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// span_eq_ignore_ascii_case reports whether text[start..end] equals expected ignoring ASCII case.
+priv fn span_eq_ignore_ascii_case(text: str, start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        let a = text.byte(start + i)
+        let b = expected.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// HEX_UPPER holds the uppercase ASCII hexadecimal digits.
+priv const HEX_UPPER: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
 
 /// hex_nibble returns the 4-bit value of an ASCII hexadecimal digit, or none for other bytes.
 priv fn hex_nibble(b: u8) -> Option<u8> {
@@ -48,10 +83,16 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
 
 /// to_value returns the value of the fingerprint attribute.
 pub fn Fingerprint.to_value(f: Fingerprint) -> str {
-    let out = std.bytes.Bytes.new()
+    // Format "sha-256 XX:XX:..." directly into one pre-sized builder.
+    let cap = ALGORITHM.len() + 1 + if f.digest.is_empty() { 0 } else { f.digest.len() * 3 - 1 }
+    let out = std.text.Builder.with_capacity(cap)
+    out.push_str(ALGORITHM)
+    out.push_byte(' ')
     for i in 0..f.digest.len() {
         if i > 0 { out.push_byte(':') }
-        out.push_hex(f.digest[i].to_u64(), 2, .Upper)
+        let byte = f.digest[i]
+        out.push_byte(HEX_UPPER[(byte >> 4).to_u64()] & 127)
+        out.push_byte(HEX_UPPER[(byte & 15).to_u64()] & 127)
     }
-    "$ALGORITHM ${out.into_str_lossy()}"
+    out.finish()
 }

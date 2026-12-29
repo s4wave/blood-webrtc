@@ -80,39 +80,93 @@ pub fn Direction.parse(text: str) -> Direction fails { Error } {
 
 /// parse reads the value of an extmap attribute, such as "2/sendrecv URI parameters".
 pub fn ExtMap.parse(value: str) -> ExtMap fails { Error } {
-    // An identifier and a URI are required.
-    let fields = value.split_whitespace()
-    if fields.len() < 2 { fail .InvalidExtMap(value.clone()) }
+    // Scan the identifier and URI tokens without allocating a split vector.
+    let at: u64 = 0
+    let (id_start, id_end) = next_ws_span(value, mut at)
+    let (uri_start, uri_end) = next_ws_span(value, mut at)
+    if id_start == id_end || uri_start == uri_end { fail .InvalidExtMap(value.clone()) }
 
-    // The identifier may carry a direction.
-    let parts = fields[0].split("/")
-    let id = parse_unsigned(parts[0])?
-    if id < 1 || id > MAX_EXT_MAP_ID || parts.len() > 2 { fail .InvalidExtMap(value.clone()) }
-    let direction: Option<Direction> = if parts.len() == 2 { .Some(Direction.parse(parts[1])?) } else { .None }
+    // Parse the identifier and optional "/direction" directly from spans.
+    let slash = std.text.find_byte_in(value, id_start, id_end, '/')
+    let num_end = std.num.min(slash, id_end)
+    let id = parse_unsigned_span(value, id_start, num_end)?
+    if id < 1 || id > MAX_EXT_MAP_ID { fail .InvalidExtMap(value.clone()) }
+    let direction: Option<Direction> = if slash < id_end {
+        if std.text.find_byte_in(value, slash + 1, id_end, '/') < id_end { fail .InvalidExtMap(value.clone()) }
+        .Some(parse_direction_span(value, slash + 1, id_end)?)
+    } else {
+        .None
+    }
 
-    // Everything after the URI belongs to the extension.
-    check_uri(fields[1])?
-    let attributes: Option<str> = if fields.len() > 2 { .Some(std.text.join(fields.slice(2, fields.len()), " ")) } else { .None }
-    ExtMap { id, direction, uri: fields[1].clone(), attributes: move attributes }
+    // Validate the URI and normalize any remaining whitespace-separated extension parameters.
+    check_uri_span(value, uri_start, uri_end)?
+    let attributes = read_trailing_attributes(value, at)
+    ExtMap { id, direction, uri: value[uri_start..uri_end].clone(), attributes: move attributes }
+}
+
+/// parse_direction_span parses a direction name directly from text[start..end] without allocating.
+priv fn parse_direction_span(text: str, start: u64, end: u64) -> Direction fails { Error } {
+    // Match against the four registered SDP media direction tokens.
+    if span_equals(text, start, end, "sendrecv") { return .SendRecv }
+    if span_equals(text, start, end, "sendonly") { return .SendOnly }
+    if span_equals(text, start, end, "recvonly") { return .RecvOnly }
+    if span_equals(text, start, end, "inactive") { return .Inactive }
+    fail .InvalidDirection(text[start..end].clone())
+}
+
+/// next_ws_span skips ASCII whitespace and returns the byte span of the next token.
+priv fn next_ws_span(text: str, mut at: u64) -> (u64, u64) {
+    while at < text.len() && is_extmap_ws(text.byte(at)) { at += 1 }
+    let start = at
+    while at < text.len() && !is_extmap_ws(text.byte(at)) { at += 1 }
+    (start, at)
+}
+
+/// is_extmap_ws reports whether b is ASCII whitespace.
+priv fn is_extmap_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// read_trailing_attributes joins any remaining whitespace-separated tokens with single spaces.
+priv fn read_trailing_attributes(text: str, start: u64) -> Option<str> {
+    // Fast path: no trailing tokens avoids allocating a builder.
+    let at = start
+    let (s0, e0) = next_ws_span(text, mut at)
+    if s0 == e0 { return .None }
+    let (s1, e1) = next_ws_span(text, mut at)
+    if s1 == e1 { return .Some(text[s0..e0].clone()) }
+
+    // Join multiple trailing tokens with single ASCII spaces.
+    let out = std.text.Builder.with_capacity(text.len() - s0)
+    out.push_str(text[s0..e0])
+    out.push_byte(' ')
+    out.push_str(text[s1..e1])
+    loop {
+        let (ns, ne) = next_ws_span(text, mut at)
+        if ns == ne { break }
+        out.push_byte(' ')
+        out.push_str(text[ns..ne])
+    }
+    .Some(out.finish())
 }
 
 /// to_value returns the text of the attribute after "extmap:".
 pub fn ExtMap.to_value(e: ExtMap) -> str {
-    // Write the identifier and its direction.
-    let text = "${e.id}"
+    // Pre-size one builder for the identifier, optional direction, URI, and optional parameters.
+    let extra = if e.attributes is .Some(a) { a.len() + 1 } else { 0 }
+    let out = std.text.Builder.with_capacity(16 + e.uri.len() + extra)
+    out.push_u64(e.id)
     if e.direction is .Some(direction) {
-        text.push("/")
-        text.push(direction.as_str())
+        out.push_byte('/')
+        out.push_str(direction.as_str())
     }
-
-    // Write the URI and the extension's parameters.
-    text.push(" ")
-    text.push(e.uri)
+    out.push_byte(' ')
+    out.push_str(e.uri)
     if e.attributes is .Some(attributes) {
-        text.push(" ")
-        text.push(attributes)
+        out.push_byte(' ')
+        out.push_str(attributes)
     }
-    text
+    out.finish()
 }
 
 /// to_attribute returns the attribute that activates the extension.
@@ -122,13 +176,18 @@ pub fn ExtMap.to_attribute(e: ExtMap) -> Attribute {
 
 /// check_uri rejects control bytes, spaces and broken percent escapes, and leaves the scheme rules to the reader.
 priv fn check_uri(text: str) fails { Error } {
-    let i: u64 = 0
-    while i < text.len() {
+    check_uri_span(text, 0, text.len())?
+}
+
+/// check_uri_span validates text[start..end] as a URI without allocating on valid input.
+priv fn check_uri_span(text: str, start: u64, end: u64) fails { Error } {
+    let i = start
+    while i < end {
         let b = text.byte(i)
-        if b <= ' ' || b == 127 { fail .InvalidUri(text.clone()) }
+        if b <= ' ' || b == 127 { fail .InvalidUri(text[start..end].clone()) }
         if b == '%' {
-            if i + 2 >= text.len() || !std.text.is_ascii_hexdigit(text.byte(i + 1)) || !std.text.is_ascii_hexdigit(text.byte(i + 2)) {
-                fail .InvalidUri(text.clone())
+            if i + 2 >= end || !std.text.is_ascii_hexdigit(text.byte(i + 1)) || !std.text.is_ascii_hexdigit(text.byte(i + 2)) {
+                fail .InvalidUri(text[start..end].clone())
             }
             i += 2
         }

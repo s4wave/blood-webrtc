@@ -49,10 +49,17 @@ pub fn ReceiveLog.add(mut log: ReceiveLog, sequence: u16) {
 
 /// advance moves the window to a newer packet and forgets the numbers that it now covers.
 priv fn ReceiveLog.advance(mut log: ReceiveLog, sequence: u16, ahead: u64) {
+    // Clear whole words directly when the jump replaces the entire window.
     let size = log.requests.len()
-    for i in 1..=std.num.min(ahead, size) {
-        let at = log.slot(log.newest.wrapping_add((ahead - std.num.min(ahead, size) + i).to_u16()))
-        log.received[at / 64] &= ~(1u64 << (at % 64))
+    if ahead >= size {
+        for i in 0..log.received.len() { log.received[i] = 0 }
+        for i in 0..size { log.requests[i] = 0 }
+        log.newest = sequence
+        return
+    }
+    for i in 1..=ahead {
+        let at = log.slot(log.newest.wrapping_add(i.to_u16()))
+        log.received[at >> 6] &= ~(1u64 << (at & 63))
         log.requests[at] = 0
     }
     log.newest = sequence

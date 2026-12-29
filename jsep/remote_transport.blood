@@ -75,8 +75,26 @@ priv fn read_fingerprints(attributes: Vec<sdp.Attribute>) -> Vec<dtls.Fingerprin
 
 /// has_trickle reports whether the ICE options of either level name trickle.
 priv fn has_trickle(session: sdp.Session, media: sdp.Media) -> bool {
-    let options = "${session.attribute(sdp.ATTR_ICE_OPTIONS) ?? ""} ${media.attribute(sdp.ATTR_ICE_OPTIONS) ?? ""}"
-    options.split(" ").any { word => word == "trickle" }
+    if session.attribute(sdp.ATTR_ICE_OPTIONS) is .Some(opts) {
+        if has_space_token(opts, "trickle") { return true }
+    }
+    if media.attribute(sdp.ATTR_ICE_OPTIONS) is .Some(opts) {
+        if has_space_token(opts, "trickle") { return true }
+    }
+    false
+}
+
+/// has_space_token reports whether space-delimited text contains a token equal to target without allocating.
+priv fn has_space_token(text: str, target: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let space = std.text.find_byte_in(text, pos, text.len(), ' ')
+        let end = std.num.min(space, text.len())
+        if end - pos == target.len() && text[pos..end] == target { return true }
+        if space >= text.len() { break }
+        pos = space + 1
+    }
+    false
 }
 
 /// read_max_message_size returns the limit of the section for data channels, and refuses another SCTP port.

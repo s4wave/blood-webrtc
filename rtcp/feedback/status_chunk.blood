@@ -103,12 +103,27 @@ priv fn chunk_counts(word: u16, limit: u64) -> (u64, u64) {
 
 /// decode_chunk_statuses appends up to limit decoded statuses from one chunk directly into statuses, advancing delta_at.
 priv fn decode_chunk_statuses(word: u16, limit: u64, body: [u8], mut delta_at: u64, mut statuses: Vec<PacketStatus>) {
-    // Expand run-length chunks directly into PacketStatus values without an intermediate symbol vector.
+    // Expand run-length chunks directly with symbol dispatch hoisted outside the loop.
     if word >> 15 == 0 {
         let count = std.num.min((word & 0x1fff).to_u64(), limit)
         let sym = (word >> 13) & 3
-        for _ in 0..count {
-            statuses.push(read_status_symbol(sym, body, mut delta_at))
+        match sym {
+            SYMBOL_NOT_RECEIVED => { for _ in 0..count { statuses.push(.NotReceived) } }
+            SYMBOL_SMALL_DELTA => {
+                for _ in 0..count {
+                    let delta = body[delta_at].to_i16()
+                    delta_at += 1
+                    statuses.push(.Received { delta })
+                }
+            }
+            SYMBOL_LARGE_DELTA => {
+                for _ in 0..count {
+                    let delta = std.bytes.load_i16_be(body, delta_at)
+                    delta_at += 2
+                    statuses.push(.Received { delta })
+                }
+            }
+            _ => { for _ in 0..count { statuses.push(.ReceivedWithoutDelta) } }
         }
         return
     }
@@ -117,8 +132,13 @@ priv fn decode_chunk_statuses(word: u16, limit: u64, body: [u8], mut delta_at: u
     if (word >> 14) & 1 == 0 {
         let count = std.num.min(14, limit)
         for i in 0..count {
-            let sym = (word >> (13 - i).to_u16()) & 1
-            statuses.push(read_status_symbol(sym, body, mut delta_at))
+            if ((word >> (13 - i).to_u16()) & 1) == 0 {
+                statuses.push(.NotReceived)
+            } else {
+                let delta = body[delta_at].to_i16()
+                delta_at += 1
+                statuses.push(.Received { delta })
+            }
         }
         return
     }
@@ -149,8 +169,9 @@ priv fn read_status_symbol(symbol: u16, body: [u8], mut delta_at: u64) -> Packet
 
 /// encode_status_chunk encodes the longest prefix of statuses into one 16-bit chunk without allocating a symbol list.
 priv fn encode_status_chunk(statuses: [PacketStatus]) -> StatusChunk {
-    // Take 7 symbols of any type, 14 that fit single bits, or a run of equal ones.
+    // Scan symbols once, caching the first 14 on the stack for vector chunk packing.
     let first = symbol_of(statuses[0])
+    let cached: [u16; 14] = [0u16; 14]
     let count: u64 = 0
     let is_run = true
     let is_narrow = true
@@ -159,6 +180,7 @@ priv fn encode_status_chunk(statuses: [PacketStatus]) -> StatusChunk {
         let fits_narrow = count < 14 && is_narrow && symbol <= SYMBOL_SMALL_DELTA
         let fits_run = count < MAX_RUN && is_run && symbol == first
         if count >= 7 && !fits_narrow && !fits_run { break }
+        if count < 14 { cached[count] = symbol }
         is_run = is_run && symbol == first
         is_narrow = is_narrow && symbol <= SYMBOL_SMALL_DELTA
         count += 1
@@ -168,11 +190,11 @@ priv fn encode_status_chunk(statuses: [PacketStatus]) -> StatusChunk {
     if is_run { return StatusChunk { word: (first << 13) | count.to_u16(), count } }
     if count == 14 {
         let word: u16 = 0b10
-        for i in 0..14u64 { word = (word << 1) | symbol_of(statuses[i]) }
+        for i in 0..14u64 { word = (word << 1) | cached[i] }
         return StatusChunk { word, count }
     }
     let taken = std.num.min(count, 7)
     let word: u16 = 0b11
-    for i in 0..7u64 { word = (word << 2) | (if i < taken { symbol_of(statuses[i]) } else { 0 }) }
+    for i in 0..7u64 { word = (word << 2) | (if i < taken { cached[i] } else { 0 }) }
     StatusChunk { word, count: taken }
 }

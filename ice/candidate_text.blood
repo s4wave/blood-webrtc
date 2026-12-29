@@ -16,105 +16,193 @@ pub enum Error {
 pub fn Candidate.parse(line: str) -> Candidate fails { Error } {
     // Reject ASCII control bytes so candidate fields cannot inject SDP lines.
     if has_control_byte(line) { fail .InvalidCandidate }
+    let at: u64 = if line.starts_with("candidate:") { 10 } else { 0 }
+    let has_more = true
 
-    // Split the line into words.
-    let start: u64 = if line.starts_with("candidate:") { 10 } else { 0 }
-    let rest = line[start..line.len()].clone()
-    let words = rest.split(" ")
-    if words.len() < 8 || words[6] != "typ" || !is_ice_text(words[0], 0, 32) { fail .InvalidCandidate }
+    // Scan the eight mandatory space-separated fields directly as byte spans without allocating a split vector.
+    let (f0s, f0e) = next_space_field(line, mut at, mut has_more)?
+    let (f1s, f1e) = next_space_field(line, mut at, mut has_more)?
+    let (f2s, f2e) = next_space_field(line, mut at, mut has_more)?
+    let (f3s, f3e) = next_space_field(line, mut at, mut has_more)?
+    let (f4s, f4e) = next_space_field(line, mut at, mut has_more)?
+    let (f5s, f5e) = next_space_field(line, mut at, mut has_more)?
+    let (f6s, f6e) = next_space_field(line, mut at, mut has_more)?
+    let (f7s, f7e) = next_space_field(line, mut at, mut has_more)?
 
-    // Read the fixed fields.
-    let component = number(words[1], 65535)?.to_u16()
-    let transport = match std.text.ascii_lower_str(words[2]) {
-        "udp" => Transport.Udp,
-        "tcp" => Transport.Tcp,
-        _ => fail .InvalidCandidate,
-    }
-    let priority = number(words[3], 0xffff_ffff)?.to_u32()
-    let kind = match words[7] {
-        "host" => CandidateType.Host,
-        "srflx" => CandidateType.ServerReflexive,
-        "prflx" => CandidateType.PeerReflexive,
-        "relay" => CandidateType.Relay,
-        _ => fail .InvalidCandidate,
-    }
+    // Validate and decode the fixed fields.
+    if !span_equals(line, f6s, f6e, "typ") || !is_ice_span(line, f0s, f0e, 0, 32) { fail .InvalidCandidate }
+    let component = number_span(line, f1s, f1e, 65535)?.to_u16()
+    let transport = read_transport_span(line, f2s, f2e)?
+    let priority = number_span(line, f3s, f3e, 0xffff_ffff)?.to_u32()
+    let kind = read_kind_span(line, f7s, f7e)?
     let candidate = Candidate {
-        foundation: words[0].clone(), component, transport, priority, address: read_address(words[4])?, port: number(words[5], 65535)?.to_u16(), kind,
+        foundation: line[f0s..f0e].clone(),
+        component,
+        transport,
+        priority,
+        address: read_address_span(line, f4s, f4e)?,
+        port: number_span(line, f5s, f5e, 65535)?.to_u16(),
+        kind,
     }
 
-    // The related address comes before every other extension.
-    let at: u64 = 8
-    if at < words.len() && words[at] == "raddr" {
-        if words.len() < at + 4 || words[at + 2] != "rport" { fail .InvalidCandidate }
-        candidate.related = .Some(Related { address: words[at + 1].clone(), port: number(words[at + 3], 65535)?.to_u16() })
-        at += 4
-    }
-
-    // The rest comes in pairs.
-    while at < words.len() {
-        if words[at].is_empty() { fail .InvalidCandidate }
-        let value = if at + 1 < words.len() { words[at + 1].clone() } else { "" }
-        if words[at] == "tcptype" {
-            candidate.tcp_type = .Some(read_tcp_type(value)?)
-        } else {
-            candidate.extensions.push(Extension { key: words[at].clone(), value: move value })
-        }
-        at += 2
-    }
+    // Parse optional raddr/rport and trailing key-value extension pairs directly from spans.
+    parse_extensions(line, mut at, mut has_more, mut candidate)?
     candidate
+}
+
+/// parse_extensions reads the optional raddr/rport pair and trailing extension pairs into candidate.
+priv fn parse_extensions(line: str, mut at: u64, mut has_more: bool, mut candidate: Candidate) fails { Error } {
+    // Check whether the first trailing token is the optional raddr/rport pair.
+    if !has_more { return }
+    let (ks, ke) = next_space_field(line, mut at, mut has_more)?
+    if span_equals(line, ks, ke, "raddr") {
+        let (as_, ae) = next_space_field(line, mut at, mut has_more)?
+        let (rps, rpe) = next_space_field(line, mut at, mut has_more)?
+        let (ps, pe) = next_space_field(line, mut at, mut has_more)?
+        if !span_equals(line, rps, rpe, "rport") { fail .InvalidCandidate }
+        candidate.related = .Some(Related { address: line[as_..ae].clone(), port: number_span(line, ps, pe, 65535)?.to_u16() })
+        if !has_more { return }
+        let next = next_space_field(line, mut at, mut has_more)?
+        ks = next.0
+        ke = next.1
+    }
+
+    // Consume the remaining key-value pairs in wire order.
+    loop {
+        if ks == ke { fail .InvalidCandidate }
+        let (vs, ve) = if has_more { next_space_field(line, mut at, mut has_more)? } else { (at, at) }
+        if span_equals(line, ks, ke, "tcptype") {
+            candidate.tcp_type = .Some(read_tcp_type_span(line, vs, ve)?)
+        } else {
+            candidate.extensions.push(Extension { key: line[ks..ke].clone(), value: if vs == ve { "" } else { line[vs..ve].clone() } })
+        }
+        if !has_more { break }
+        let next = next_space_field(line, mut at, mut has_more)?
+        ks = next.0
+        ke = next.1
+    }
+}
+
+/// next_space_field returns the next single-space-delimited field span, matching str.split(" ") exactly.
+priv fn next_space_field(line: str, mut at: u64, mut has_more: bool) -> (u64, u64) fails { Error } {
+    // Advance past the next ASCII space or finish at the end of line.
+    if !has_more { fail .InvalidCandidate }
+    let start = at
+    let space = std.text.find_byte_in(line, start, line.len(), ' ')
+    if space < line.len() {
+        at = space + 1
+        return (start, space)
+    }
+    at = line.len()
+    has_more = false
+    (start, line.len())
+}
+
+/// read_transport_span decodes "udp" or "tcp" ignoring ASCII case.
+priv fn read_transport_span(line: str, start: u64, end: u64) -> Transport fails { Error } {
+    if span_eq_ignore_ascii_case(line, start, end, "udp") { return .Udp }
+    if span_eq_ignore_ascii_case(line, start, end, "tcp") { return .Tcp }
+    fail .InvalidCandidate
+}
+
+/// read_kind_span decodes the candidate type token directly from its span.
+priv fn read_kind_span(line: str, start: u64, end: u64) -> CandidateType fails { Error } {
+    // Match against the four registered ICE candidate type tokens.
+    if span_equals(line, start, end, "host") { return .Host }
+    if span_equals(line, start, end, "srflx") { return .ServerReflexive }
+    if span_equals(line, start, end, "prflx") { return .PeerReflexive }
+    if span_equals(line, start, end, "relay") { return .Relay }
+    fail .InvalidCandidate
 }
 
 /// text returns the candidate line without its prefix.
 pub fn Candidate.text(c: Candidate) -> str {
-    // Write the fixed fields.
-    let host = match c.address { .Ip(ip) => ip.text(), .Name(name) => name.clone() }
-    let line = "${c.foundation} ${c.component} ${transport_name(c.transport)} ${c.priority} ${host} ${c.port} typ ${type_name(c.kind)}"
+    // Write the fixed fields directly into one pre-sized builder.
+    let out = std.text.Builder.with_capacity(96)
+    out.push_str(c.foundation)
+    out.push_byte(' ')
+    out.push_u64(c.component.to_u64())
+    out.push_byte(' ')
+    out.push_str(transport_name(c.transport))
+    out.push_byte(' ')
+    out.push_u64(c.priority.to_u64())
 
-    // Add what is present.
-    if c.related is .Some(related) { line.push(" raddr ${related.address} rport ${related.port}") }
+    // Write the host address, port, and candidate type.
+    out.push_byte(' ')
+    match c.address {
+        .Ip(ip) => out.push_str(ip.text()),
+        .Name(name) => out.push_str(name),
+    }
+    out.push_byte(' ')
+    out.push_u64(c.port.to_u64())
+    out.push_str(" typ ")
+    out.push_str(type_name(c.kind))
+
+    // Append optional related address, TCP direction, and extensions.
+    if c.related is .Some(related) {
+        out.push_str(" raddr ")
+        out.push_str(related.address)
+        out.push_str(" rport ")
+        out.push_u64(related.port.to_u64())
+    }
     if c.tcp_type is .Some(tcp_type) {
-        line.push(match tcp_type {
+        out.push_str(match tcp_type {
             .Active => " tcptype active",
             .Passive => " tcptype passive",
             .SimultaneousOpen => " tcptype so",
         })
     }
-    for extension in c.extensions { line.push(" ${extension.key} ${extension.value}") }
-    line
-}
-
-/// read_tcp_type reads the direction of a TCP candidate.
-priv fn read_tcp_type(word: str) -> TcpType fails { Error } {
-    match std.text.ascii_lower_str(word) {
-        "active" => .Active,
-        "passive" => .Passive,
-        "so" => .SimultaneousOpen,
-        _ => fail .InvalidCandidate,
+    for extension in c.extensions {
+        out.push_byte(' ')
+        out.push_str(extension.key)
+        out.push_byte(' ')
+        out.push_str(extension.value)
     }
+    out.finish()
 }
 
-/// read_address reads an IP address without its zone, or a valid .local mDNS name.
-priv fn read_address(word: str) -> Address fails { Error } {
-    if word.ends_with(".local") {
-        if !is_local_name(word) { fail .InvalidCandidate }
-        return .Name(word.clone())
+/// read_tcp_type_span reads the direction of a TCP candidate directly from its span.
+priv fn read_tcp_type_span(line: str, start: u64, end: u64) -> TcpType fails { Error } {
+    if span_eq_ignore_ascii_case(line, start, end, "active") { return .Active }
+    if span_eq_ignore_ascii_case(line, start, end, "passive") { return .Passive }
+    if span_eq_ignore_ascii_case(line, start, end, "so") { return .SimultaneousOpen }
+    fail .InvalidCandidate
+}
+
+/// read_address_span reads an IP address without its zone, or a valid .local mDNS name, directly from line[start..end].
+priv fn read_address_span(line: str, start: u64, end: u64) -> Address fails { Error } {
+    if end - start >= 6 && span_equals(line, end - 6, end, ".local") {
+        if !is_local_name_span(line, start, end) { fail .InvalidCandidate }
+        return .Name(line[start..end].clone())
     }
-    let end = word.find("%") ?? word.len()
-    .Ip(std.sys.IpAddr.parse(word[0..end]) ?? fail .InvalidCandidate)
+    let zone = std.text.find_byte_in(line, start, end, '%')
+    let ip_end = std.num.min(zone, end)
+    .Ip(std.sys.IpAddr.parse(line[start..ip_end]) ?? fail .InvalidCandidate)
 }
 
-/// is_local_name reports whether word is a well-formed .local hostname without empty or oversized labels.
-priv fn is_local_name(word: str) -> bool {
-    if word.len() > 253 || !word.ends_with(".local") { return false }
-    let labels = word.split(".")
-    if labels.len() < 2 { return false }
-    labels.all { label => !label.is_empty() && label.len() <= 63 && is_hostname_label(label) }
+/// is_local_name_span reports whether line[start..end] is a well-formed .local hostname without allocating.
+priv fn is_local_name_span(line: str, start: u64, end: u64) -> bool {
+    // Require total length <= 253, trailing ".local", and at least two non-empty <= 63-byte hostname labels.
+    let len = end - start
+    if len > 253 || len < 6 || !span_equals(line, end - 6, end, ".local") { return false }
+    let pos = start
+    let labels: u64 = 0
+    loop {
+        let dot = std.text.find_byte_in(line, pos, end, '.')
+        let seg_end = std.num.min(dot, end)
+        let seg_len = seg_end - pos
+        if seg_len == 0 || seg_len > 63 || !is_hostname_label_span(line, pos, seg_end) { return false }
+        labels += 1
+        if dot >= end { break }
+        pos = dot + 1
+    }
+    labels >= 2
 }
 
-/// is_hostname_label reports whether label contains only printable ASCII hostname bytes without spaces or controls.
-priv fn is_hostname_label(label: str) -> bool {
-    for i in 0..label.len() {
-        let c = label.byte(i)
+/// is_hostname_label_span reports whether line[start..end] contains only printable ASCII hostname bytes.
+priv fn is_hostname_label_span(line: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let c = line.byte(i)
         if c <= 32 || c >= 127 { return false }
     }
     true
@@ -129,13 +217,14 @@ priv fn has_control_byte(text: str) -> bool {
     false
 }
 
-/// number reads a decimal number up to a limit.
-priv fn number(word: str, limit: u64) -> u64 fails { Error } {
+/// number_span reads a decimal number from line[start..end] up to limit without allocating.
+priv fn number_span(line: str, start: u64, end: u64, limit: u64) -> u64 fails { Error } {
     // Signs and spaces are not digits.
-    if word.is_empty() || word.len() > 10 { fail .InvalidCandidate }
+    let len = end - start
+    if len == 0 || len > 10 { fail .InvalidCandidate }
     let value: u64 = 0
-    for i in 0..word.len() {
-        let digit = word.byte(i)
+    for i in start..end {
+        let digit = line.byte(i)
         if digit < 48 || digit > 57 { fail .InvalidCandidate }
         value = value * 10 + (digit - 48).to_u64()
     }
@@ -143,13 +232,41 @@ priv fn number(word: str, limit: u64) -> u64 fails { Error } {
     value
 }
 
-/// is_ice_text reports whether a word has a permitted length and only letters, digits, plus signs and slashes.
-priv fn is_ice_text(word: str, shortest: u64, longest: u64) -> bool {
-    if word.len() < shortest || word.len() > longest { return false }
-    for i in 0..word.len() {
-        let c = word.byte(i)
+/// is_ice_span reports whether line[start..end] has a permitted length and only ICE text characters.
+priv fn is_ice_span(line: str, start: u64, end: u64, shortest: u64, longest: u64) -> bool {
+    let len = end - start
+    if len < shortest || len > longest { return false }
+    for i in start..end {
+        let c = line.byte(i)
         let is_alphanumeric = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
         if !is_alphanumeric && c != 43 && c != 47 { return false }
     }
     true
+}
+
+/// span_equals reports whether line[start..end] equals expected byte-for-byte.
+priv fn span_equals(line: str, start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        if line.byte(start + i) != expected.byte(i) { return false }
+    }
+    true
+}
+
+/// span_eq_ignore_ascii_case reports whether line[start..end] equals expected ignoring ASCII case.
+priv fn span_eq_ignore_ascii_case(line: str, start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        let a = line.byte(start + i)
+        let b = expected.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// is_ice_text reports whether a word has a permitted length and only letters, digits, plus signs and slashes.
+priv fn is_ice_text(word: str, shortest: u64, longest: u64) -> bool {
+    is_ice_span(word, 0, word.len(), shortest, longest)
 }

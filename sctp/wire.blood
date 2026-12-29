@@ -171,6 +171,9 @@ priv struct PeerInit {
     priv unknown: Vec<Vec<u8>> = []
 }
 
+/// MAX_UNKNOWN_PARAMS bounds reportable unknown parameters echoed from one INIT packet.
+priv const MAX_UNKNOWN_PARAMS: u64 = 32
+
 /// read_init reads the value of INIT or INIT_ACK, or returns none when a peer must not send it.
 priv fn read_init(value: [u8]) -> Option<PeerInit> {
     // A tag of zero and a side without streams are errors.
@@ -186,7 +189,7 @@ priv fn read_init(value: [u8]) -> Option<PeerInit> {
         let .Some(span) = read_span(value, at) else { return .None }
         let kind = std.bytes.load_u16_be(value, at)
         if !read_init_param(mut init, kind, value[span.from..span.to]) {
-            if kind & 0x4000 != 0 { init.unknown.push(value[at..span.to].to_vec()) }
+            if kind & 0x4000 != 0 && init.unknown.len() < MAX_UNKNOWN_PARAMS { init.unknown.push(value[at..span.to].to_vec()) }
             if kind & 0x8000 == 0 { break }
         }
         at = span.next

@@ -214,3 +214,22 @@ test "the required bit separates required from optional attributes" {
     assert attribute_name(0x7fff).is_none()
     assert attribute_name(0x0000).is_none()
 }
+
+test "non-4-byte-aligned message lengths and empty error reasons are handled accurately" {
+    // RFC 8489 section 5 requires the 16-bit STUN message length to be a multiple of 4 bytes.
+    for unaligned in [1u8, 2, 3, 5, 6, 7] {
+        let raw = binding().into_vec()
+        raw[3] = unaligned
+        for _ in 0..16u64 { raw.push(0) }
+        assert (try Message.decode(raw)).err() == .Some(.UnexpectedEnd)
+    }
+
+    // Empty, short, and long (>60 bytes) error reasons all roundtrip accurately.
+    let long_reason = "012345678901234567890123456789012345678901234567890123456789012345"
+    for reason in ["", "Role Conflict", long_reason] {
+        let m = binding()
+        m.add_error_code(ErrorCode { code: CODE_ROLE_CONFLICT, reason: reason.clone() })?
+        let decoded = Message.decode(m.bytes())?.error_code()?
+        assert decoded.code == CODE_ROLE_CONFLICT && decoded.reason == reason
+    }
+}

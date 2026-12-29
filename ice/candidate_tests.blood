@@ -173,7 +173,25 @@ test "control bytes and malformed .local hostnames in candidates are refused" {
         "1 1 udp 1 10.0.0.5 5000 typ host\r\na=injected:1",
         "1 1 udp 1 10.0.0.5 5000 typ host ufrag ab\ncd",
         "1 1 udp 1 10.0.0.5 5000 typ host ufrag ab\x00cd",
+        "1 1 udp 1  10.0.0.5 5000 typ host",
+        "1 1 udp 1 10.0.0.5 5000 typ host ",
     ] {
         assert (try Candidate.parse(line)) == .Err(.InvalidCandidate)
     }
+
+    // Verify zero-alloc span parser and Builder formatter round-trip mixed-case TCP, IPv6 zone, and .local candidates.
+    let tcp = Candidate.parse("candidate:f1 1 TCP 1518280447 fe80::1%eth0 9 typ host tcptype ACTIVE generation 0")?
+    assert tcp.transport == .Tcp && tcp.tcp_type == .Some(.Active) && tcp.extensions.len() == 1
+    assert Candidate.parse(tcp.text())? == tcp
+    let mdns = Candidate.parse("candidate:f2 1 udp 2122260223 peer-42.local 50000 typ host")?
+    assert Candidate.parse(mdns.text())? == mdns
+}
+
+test "router rejects STUN binding request with non-4-byte-aligned length" {
+    let a = std.sys.SocketAddr.localhost(1000)
+    let r = Router.new()
+    r.register("aaaa", 1)
+    let packet = named_check("aaaa")
+    packet[3] = packet[3] - 1
+    assert r.receivers(a, packet).is_empty()
 }

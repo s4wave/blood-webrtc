@@ -26,10 +26,13 @@ pub fn Receiver.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) ->
 pub fn Receiver.new_with_config(
     profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], config: Config
 ) -> Receiver needs { blood_crypto.Native } fails { Error } {
-    Receiver {
-        config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
-        rtp_windows: Map.new(), rtcp_windows: Map.new(),
-    }
+    // Derive RTP keys first and cleanse them while preserving the original error if RTCP fails.
+    let rtp = derive_keys(profile, key, salt, LABEL_RTP)?
+    let rtcp = derive_keys(profile, key, salt, LABEL_RTCP) catch { e => {
+        cleanse_session_keys(mut rtp)
+        fail e
+    } }
+    Receiver { config, rtp: move rtp, rtcp: move rtcp, rtp_windows: Map.new(), rtcp_windows: Map.new() }
 }
 
 /// config returns the SRTP options configured for this receiver.

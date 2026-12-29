@@ -90,3 +90,19 @@ test "a wanted codec compares only the fields it sets" {
     assert !Codec { clock_rate: 44100 }.accepts(got)
     assert !Codec { encoding_parameters: "1" }.accepts(got)
 }
+
+test "Session.codecs handles payload type 255 and all 256 payload types without collision" {
+    let media = Media { kind: "video", port: 9, protocols: ["UDP", "TLS", "RTP", "SAVPF"] }
+    for pt in 0..256u64 {
+        media.attributes.push(Attribute { key: ATTR_RTPMAP, value: "$pt C$pt/90000" })
+    }
+    media.attributes.push(Attribute { key: ATTR_RTCP_FB, value: "* nack" })
+    let origin = Origin {
+        username: "-", session_id: 1, session_version: 1, network_type: "IN", address_type: "IP4", unicast_address: "0.0.0.0",
+    }
+    let session = Session { origin, name: "-", media: [move media] }
+    let codecs = session.codecs()
+    assert codecs.len() == 256
+    assert codecs[0].payload_type == 0 && codecs[0].name == "PCMU"
+    assert codecs[255].payload_type == 255 && codecs[255].name == "C255" && codecs[255].rtcp_feedback == ["nack"]
+}

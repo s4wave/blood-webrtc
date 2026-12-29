@@ -62,9 +62,14 @@ pub fn Incoming.record(mut s: Incoming, header: rtp.Header, now: u64) {
     let ahead = sequence.wrapping_sub(p.newest)
     if ahead >= interceptor.SEQUENCE_HALF && p.newest.wrapping_sub(sequence).to_u64() >= WINDOW { return }
 
-    // A newer packet opens the numbers up to itself, whose places hold older arrivals.
+    // A newer packet opens the numbers up to itself, clearing whole words when the jump covers the window.
     if ahead > 0 && ahead < interceptor.SEQUENCE_HALF {
-        for i in 0..std.num.min(ahead.to_u64(), WINDOW) { s.clear(sequence.wrapping_sub(i.to_u16())) }
+        let span = ahead.to_u64()
+        if span >= WINDOW {
+            for i in 0..s.received.len() { s.received[i] = 0 }
+        } else {
+            for i in 0..span { s.clear(sequence.wrapping_sub(i.to_u16())) }
+        }
         if sequence < p.newest { p.cycles = p.cycles.wrapping_add(1) }
         p.newest = sequence
     }

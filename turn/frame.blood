@@ -33,14 +33,15 @@ pub fn is_channel_data(packet: [u8]) -> bool {
 /// encode_channel_data returns a frame that is padded to a 4-byte boundary, as stream connections require.
 pub fn encode_channel_data(channel: u16, data: [u8]) -> Vec<u8> requires data.len() <= MAX_DATA_BYTES {
     // The length leaves the padding out.
-    let frame = std.bytes.Bytes.with_capacity(CHANNEL_HEADER_SIZE + padded(data.len()))
+    let total = CHANNEL_HEADER_SIZE + padded(data.len())
+    let frame: Vec<u8> = Vec.with_capacity_u8(total)
     frame.push_u16_be(channel)
     frame.push_u16_be(data.len().to_u16())
     frame.push_bytes(data)
 
-    // Pad with zeros.
-    for _ in data.len()..padded(data.len()) { frame.push_byte(0) }
-    frame.into_vec()
+    // Pad with zeros to a 4-byte boundary.
+    while frame.len() < total { frame.push_byte(0) }
+    frame
 }
 
 /// channel_number returns the channel of a frame that is_channel_data accepted.

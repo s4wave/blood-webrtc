@@ -7,6 +7,9 @@ pub const FORMAT_CCFB: u8 = 11
 /// MAX_CCFB_METRICS is the largest number of packet metric blocks in one stream report block.
 pub const MAX_CCFB_METRICS: u64 = 16384
 
+/// MAX_CCFB_TOTAL_METRICS caps the combined metric count across all blocks of one CCFB packet.
+priv const MAX_CCFB_TOTAL_METRICS: u64 = 65535
+
 /// MAX_CCFB_OFFSET is the largest 13-bit arrival time offset in units of 1/1024 second.
 pub const MAX_CCFB_OFFSET: u16 = 0x1fff
 
@@ -83,17 +86,22 @@ priv fn read_ccfb(body: [u8]) -> CongestionControlFeedback fails { Error } {
     let end = body.len() - 4
     let feedback = CongestionControlFeedback {
         sender_ssrc: std.bytes.load_u32_be(body, 0),
+        blocks: Vec.with_capacity(2),
         report_timestamp: std.bytes.load_u32_be(body, end),
     }
 
     // Parse each word-aligned stream report block up to the report timestamp.
     let at: u64 = 4
+    let total_metrics: u64 = 0
     while at < end {
         if end - at < 8 { fail .UnexpectedEnd }
         let media_ssrc = std.bytes.load_u32_be(body, at)
         let begin_seq = std.bytes.load_u16_be(body, at + 4)
         let num_reports = std.bytes.load_u16_be(body, at + 6).to_u64()
-        if num_reports > MAX_CCFB_METRICS { fail .TooLong { kind: KIND_TRANSPORT_FEEDBACK } }
+        if num_reports > MAX_CCFB_METRICS || num_reports > MAX_CCFB_TOTAL_METRICS - total_metrics {
+            fail .TooLong { kind: KIND_TRANSPORT_FEEDBACK }
+        }
+        total_metrics += num_reports
         let padded = num_reports + (num_reports % 2)
         if end - (at + 8) < padded * 2 { fail .UnexpectedEnd }
 

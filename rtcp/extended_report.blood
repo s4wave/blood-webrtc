@@ -67,7 +67,7 @@ pub struct ExtendedReport {
 priv fn read_extended_report(body: [u8]) -> ExtendedReport fails { Error } {
     // Parse each 4-byte block header and its word-sized payload.
     if body.len() < 4 { fail .UnexpectedEnd }
-    let report = ExtendedReport { sender_ssrc: std.bytes.load_u32_be(body, 0) }
+    let report = ExtendedReport { sender_ssrc: std.bytes.load_u32_be(body, 0), blocks: Vec.with_capacity(2) }
     let at: u64 = 4
     while at < body.len() {
         if body.len() - at < 4 { fail .UnexpectedEnd }

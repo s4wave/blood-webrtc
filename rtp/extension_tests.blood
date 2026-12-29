@@ -121,3 +121,14 @@ test "a send time survives the wrap of its 24 bits" {
     }
     assert (try decode_abs_send_time([1, 2], 0)).is_err()
 }
+
+test "updating an existing extension reuses its buffer without allocating" {
+    let ext = Extensions.none()
+    ext.set(2, [0x00, 0x01])?
+    let start = std.perf.heap_allocs()
+    for i in 0..1000u64 {
+        ext.set_widening(2, [(i >> 8).to_u8(), (i & 255).to_u8()])?
+    }
+    assert std.perf.heap_allocs() == start
+    assert ext.get_view(2) == .Some([0x03u8, 0xe7])
+}

@@ -60,9 +60,9 @@ priv fn send_check(mut a: Agent, at: u64, now: u64) needs { blood_crypto.Native 
     let id = a.ids.next() ?? fail .CryptoUnavailable
     let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, id)
 
-    // Sign it with the password of the receiver.
+    // Sign it with the password of the receiver, encoding USERNAME on the stack when it fits.
     let signed = try {
-        message.add_text(stun.ATTR_USERNAME, "${remote.ufrag}:${a.local_credentials.ufrag}")?
+        add_username_pair(mut message, remote.ufrag, a.local_credentials.ufrag)?
         message.add(stun.ATTR_PRIORITY, be32(a.locals[local].candidate.peer_reflexive_priority()))?
         message.add(if a.controlling { stun.ATTR_ICE_CONTROLLING } else { stun.ATTR_ICE_CONTROLLED }, be64(a.tie_breaker))?
         if nominates { message.add(stun.ATTR_USE_CANDIDATE, [])? }
@@ -106,6 +106,22 @@ priv fn response(request: stun.Message, class: stun.Class) -> stun.Message {
     let id: [u8; 12] = [0u8; 12]
     for i in 0..12u64 { id[i] = request.transaction_id()[i] }
     stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class }, id)
+}
+
+/// add_username_pair appends USERNAME as "remote:local" on the stack when it fits, avoiding heap allocation.
+priv fn add_username_pair(mut message: stun.Message, remote: str, local: str) fails { stun.Error } {
+    // Typical ICE ufrags are 4 to 32 bytes; use a stack buffer up to 128 bytes.
+    let total = remote.len() + 1 + local.len()
+    if total <= 128 {
+        let buf: [u8; 128] = [0u8; 128]
+        for i in 0..remote.len() { buf[i] = remote.byte(i) }
+        buf[remote.len()] = ':'
+        let off = remote.len() + 1
+        for i in 0..local.len() { buf[off + i] = local.byte(i) }
+        message.add(stun.ATTR_USERNAME, buf[..total])?
+        return
+    }
+    message.add_text(stun.ATTR_USERNAME, "$remote:$local")?
 }
 
 /// be32 returns a number in network order on the stack.

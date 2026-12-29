@@ -30,10 +30,13 @@ pub fn Sender.new(profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8]) -> S
 pub fn Sender.new_with_config(
     profile: blood_crypto.SrtpProfile, key: [u8], salt: [u8], config: Config
 ) -> Sender needs { blood_crypto.Native } fails { Error } {
-    Sender {
-        config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
-        highest: Map.new(), next_rtcp: Map.new(),
-    }
+    // Derive RTP keys first and cleanse them while preserving the original error if RTCP fails.
+    let rtp = derive_keys(profile, key, salt, LABEL_RTP)?
+    let rtcp = derive_keys(profile, key, salt, LABEL_RTCP) catch { e => {
+        cleanse_session_keys(mut rtp)
+        fail e
+    } }
+    Sender { config, rtp: move rtp, rtcp: move rtcp, highest: Map.new(), next_rtcp: Map.new() }
 }
 
 /// config returns the SRTP options configured for this sender.

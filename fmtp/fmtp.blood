@@ -68,31 +68,28 @@ pub fn Fmtp.matches(a: Fmtp, b: Fmtp) -> bool {
 
 /// of_mime_type returns the matching rule for a MIME type, ignoring ASCII case.
 pub fn Kind.of_mime_type(mime_type: str) -> Kind {
-    match mime_type.ascii_lower_str() {
-        "video/h264" => .H264,
-        "video/h265" => .H265,
-        "video/vp9" => .Vp9,
-        "video/av1" => .Av1,
-        _ => .Generic,
-    }
+    // Compare directly against known video codec MIME types without allocating a lowercase copy.
+    if std.text.eq_ignore_ascii_case(mime_type, "video/h264") { return .H264 }
+    if std.text.eq_ignore_ascii_case(mime_type, "video/h265") { return .H265 }
+    if std.text.eq_ignore_ascii_case(mime_type, "video/vp9") { return .Vp9 }
+    if std.text.eq_ignore_ascii_case(mime_type, "video/av1") { return .Av1 }
+    .Generic
 }
 
 /// default_clock_rate returns the clock rate in hertz that an omitted clock rate implies.
 pub fn default_clock_rate(mime_type: str) -> u32 {
-    match mime_type.ascii_lower_str() {
-        "audio/opus" => 48000,
-        "audio/pcmu" => 8000,
-        "audio/pcma" => 8000,
-        _ => 90000,
-    }
+    if std.text.eq_ignore_ascii_case(mime_type, "audio/opus") { return 48000 }
+    if std.text.eq_ignore_ascii_case(mime_type, "audio/pcmu") || std.text.eq_ignore_ascii_case(mime_type, "audio/pcma") { return 8000 }
+    90000
 }
 
 /// default_channels returns the channel count that an omitted encoding parameter implies.
 ///
 /// RFC 8866 gives audio one channel, RFC 7587 fixes Opus at two, and video has no channel count.
 pub fn default_channels(mime_type: str) -> u16 {
-    let lower = mime_type.ascii_lower_str()
-    if lower == "audio/opus" { 2 } else if lower.starts_with("audio/") { 1 } else { 0 }
+    if std.text.eq_ignore_ascii_case(mime_type, "audio/opus") { return 2 }
+    if mime_type.len() >= 6 && std.text.eq_ignore_ascii_case(mime_type[..6], "audio/") { return 1 }
+    0
 }
 
 /// clock_rates_equal compares two clock rates after replacing zero with the codec's default.
@@ -136,11 +133,25 @@ priv fn h264_matches(a: Parameters, b: Parameters) -> bool {
 
 /// profile_of returns the profile_idc and profile-iop bytes of a hexadecimal profile-level-id.
 priv fn profile_of(id: str) -> Option<(u8, u8)> {
-    // An identifier is two or three whole bytes.
+    // An identifier is two or three whole hex bytes; validate all bytes without allocating.
     if id.len() != 4 && id.len() != 6 { return .None }
+    let b0 = hex_byte(id, 0)?
+    let b1 = hex_byte(id, 2)?
+    if id.len() == 6 { let _ = hex_byte(id, 4)? }
+    .Some((b0, b1))
+}
 
-    // Decode the whole identifier, so a malformed level also rejects it.
-    let decoded = try std.enc.hex_decode_vec(id)
-    let .Ok(bytes) = decoded else { return .None }
-    .Some((bytes[0], bytes[1]))
+/// hex_byte decodes two ASCII hex digits at text[at..at + 2].
+priv fn hex_byte(text: str, at: u64) -> Option<u8> {
+    let hi = hex_nibble(text.byte(at))?
+    let lo = hex_nibble(text.byte(at + 1))?
+    .Some((hi << 4) | lo)
+}
+
+/// hex_nibble returns the 4-bit value of an ASCII hex digit.
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
 }

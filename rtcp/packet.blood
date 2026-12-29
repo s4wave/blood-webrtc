@@ -40,7 +40,7 @@ pub enum Packet {
 pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
     // Each length leads to the next packet.
     if datagram.is_empty() { fail .Empty }
-    let packets: Vec<Packet> = Vec.with_capacity(4)
+    let packets: Vec<Packet> = Vec.with_capacity(std.num.min(datagram.len() / 8 + 1, 8))
     let statuses: u64 = 0
     let at: u64 = 0
     while at < datagram.len() {
@@ -56,9 +56,38 @@ pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
 
 /// marshal writes packets one behind the other.
 pub fn marshal(packets: [Packet]) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(256)
+    let out = std.bytes.Bytes.with_capacity(estimate_compound_size(packets))
     for p in packets { p.marshal_into(mut out)? }
     out.into_vec()
+}
+
+/// estimate_compound_size computes a tight initial byte capacity for marshaling a compound RTCP slice.
+priv fn estimate_compound_size(packets: [Packet]) -> u64 {
+    let total: u64 = 0
+    for p in packets {
+        total += match p {
+            .SenderReport(r) => 28 + r.reports.len() * 24 + r.extensions.len() + 4,
+            .ReceiverReport(r) => 8 + r.reports.len() * 24 + r.extensions.len() + 4,
+            .SourceDescription(d) => 4 + d.chunks.len() * 24,
+            .Goodbye(bye) => 4 + bye.sources.len() * 4 + bye.reason.len() + 4,
+            .Nack(n) => 12 + n.pairs.len() * 4,
+            .PictureLoss(_) => 12,
+            .FullIntraRequest(r) => 12 + r.entries.len() * 8,
+            .BitrateEstimate(e) => 20 + e.ssrcs.len() * 4,
+            .SliceLossIndication(s) => 12 + s.entries.len() * 4,
+            .Tmmbr(t) => 12 + t.entries.len() * 8,
+            .Tmmbn(t) => 12 + t.entries.len() * 8,
+            .CongestionControlFeedback(f) => {
+                let s: u64 = 12
+                for b in f.blocks { s += 8 + (b.metrics.len() + 1) * 2 }
+                s
+            },
+            .TransportFeedback(f) => 24 + f.statuses.len() * 2,
+            .ExtendedReport(r) => 8 + r.blocks.len() * 16,
+            .Raw(bytes) => bytes.len(),
+        }
+    }
+    std.num.max(total, 64)
 }
 
 /// read_packet reads the body by the packet type and the feedback format.

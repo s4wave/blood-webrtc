@@ -34,8 +34,8 @@ priv fn read_reports(body: [u8], from: u64, count: u8) -> Vec<ReceptionReport> f
     // Check the size of all blocks at once.
     if body.len() < from + count.to_u64() * REPORT_SIZE { fail .UnexpectedEnd }
 
-    // Read each block.
-    let reports: Vec<ReceptionReport> = []
+    // Read each block into a pre-sized vector.
+    let reports: Vec<ReceptionReport> = if count > 0 { Vec.with_capacity(count.to_u64()) } else { [] }
     for i in 0..count.to_u64() {
         let at = from + i * REPORT_SIZE
         reports.push(ReceptionReport {

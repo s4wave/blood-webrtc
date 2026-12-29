@@ -92,7 +92,9 @@ pub fn request_ufrag(packet: [u8]) -> Option<str> {
 priv fn request_ufrag_range(packet: [u8]) -> Option<(u64, u64)> {
     // Data packets are the common case and end immediately.
     if !stun.is_message(packet) || packet[0] != 0 || packet[1] != 1 { return .None }
-    let end = stun.HEADER_SIZE + std.bytes.load_u16_be(packet, 2).to_u64()
+    let body_len = std.bytes.load_u16_be(packet, 2).to_u64()
+    if (body_len & 3) != 0 { return .None }
+    let end = stun.HEADER_SIZE + body_len
     if packet.len() < end { return .None }
 
     // Walk STUN attributes in wire order, ignoring any attributes that appear after integrity or fingerprint.

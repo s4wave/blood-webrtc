@@ -30,7 +30,15 @@ pub fn long_term_key_text(username: str, realm: str, password: str) -> str {
 
 /// long_term_key_sha256 returns the RFC 8489 SHA-256 long term credential key.
 pub fn long_term_key_sha256(username: str, realm: str, password: str) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    blood_crypto.sha256(std.bytes.of_str(long_term_key_text(username, realm, password))) ?? fail .IntegrityUnavailable
+    // Assemble "username:realm:password" directly in a cleanseable byte buffer without an intermediate str.
+    let raw: Vec<u8> = Vec.with_capacity_u8(username.len() + 1 + realm.len() + 1 + password.len())
+    defer blood_crypto.cleanse(mut raw[..])
+    raw.push_str(username)
+    raw.push_byte(':')
+    raw.push_str(realm)
+    raw.push_byte(':')
+    raw.push_str(password)
+    blood_crypto.sha256(raw) ?? fail .IntegrityUnavailable
 }
 
 /// userhash_text returns the text hashed for RFC 8489 USERHASH.
@@ -148,8 +156,18 @@ pub fn Message.userhash(m: Message) -> [u8] fails { Error } {
 
 /// add_password_algorithm appends an RFC 8489 PASSWORD-ALGORITHM attribute.
 pub fn Message.add_password_algorithm(mut m: Message, algorithm: u16, params: [u8]) fails { Error } {
-    // Reject parameter payloads that cannot fit with the 4-byte header.
+    // Reject parameter payloads that cannot fit with the 4-byte header, using a stack buffer for small payloads.
     if params.len() > MAX_BODY_SIZE - 8 { fail .TooLong { kind: ATTR_PASSWORD_ALGORITHM } }
+    if params.len() <= 60 {
+        let buf: [u8; 64] = [0u8; 64]
+        buf[0] = (algorithm >> 8).to_u8()
+        buf[1] = (algorithm & 255).to_u8()
+        buf[2] = (params.len() >> 8).to_u8()
+        buf[3] = (params.len() & 255).to_u8()
+        for i in 0..params.len() { buf[4 + i] = params[i] }
+        m.add(ATTR_PASSWORD_ALGORITHM, buf[..4 + params.len()])?
+        return
+    }
     let value = std.bytes.Bytes.with_capacity(4 + params.len())
     value.push_u16_be(algorithm)
     value.push_u16_be(params.len().to_u16())
@@ -182,7 +200,7 @@ pub fn Message.add_password_algorithms(mut m: Message, algorithms: [u16]) fails 
 pub fn Message.password_algorithms(m: Message) -> Vec<u16> fails { Error } {
     // Walk algorithm entries, skipping each entry's padded parameter payload.
     let value = m.get(ATTR_PASSWORD_ALGORITHMS)?
-    let algorithms: Vec<u16> = []
+    let algorithms: Vec<u16> = Vec.with_capacity(std.num.min(value.len() / 4, 16))
     let at: u64 = 0
     while at < value.len() {
         if value.len() - at < 4 { fail .InvalidAttribute { kind: ATTR_PASSWORD_ALGORITHMS } }

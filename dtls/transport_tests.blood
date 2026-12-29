@@ -319,3 +319,15 @@ test "SrtpKeys.cleanse overwrites exported master keys and salts with zeros" {
         assert keys.remote.key.all({ b => b == 0 }) && keys.remote.salt.all({ b => b == 0 })
     }
 }
+
+test "Fingerprint.parse rejects malformed lengths, separators, and non-hex digits" {
+    let valid = "sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+    let lower = "SHA-256 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"
+    let bad_sep = "sha-256 00-11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+    let bad_hex = "sha-256 ZZ:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+    assert (try Fingerprint.parse(valid)).is_ok()
+    assert (try Fingerprint.parse(lower)).is_ok()
+    assert (try Fingerprint.parse("${valid}:AA")).err() == .Some(.InvalidFingerprint)
+    assert (try Fingerprint.parse(bad_sep)).err() == .Some(.InvalidFingerprint)
+    assert (try Fingerprint.parse(bad_hex)).err() == .Some(.InvalidFingerprint)
+}

@@ -3,11 +3,16 @@ namespace sdp
 
 /// marshal returns the text of the description in the field order of RFC 4566.
 pub fn Session.marshal(s: Session) -> str {
-    // Write the lines that identify the session.
-    let out = "v=${s.version}\r\no="
+    // Write the required version, origin, and session name lines.
+    let out = std.text.Builder.with_capacity(1024)
+    out.push_str("v=")
+    out.push_u64(s.version)
+    out.push_str("\r\no=")
     push_origin(mut out, s.origin)
-    out.push("\r\n")
+    out.push_str("\r\n")
     push_line(mut out, "s=", s.name)
+
+    // Write optional descriptive session headers.
     push_optional(mut out, "i=", s.information)
     push_optional(mut out, "u=", s.uri)
     push_optional(mut out, "e=", s.email)
@@ -23,19 +28,27 @@ pub fn Session.marshal(s: Session) -> str {
     push_optional(mut out, "k=", s.encryption_key)
     push_attributes(mut out, s.attributes)
     for media in s.media { push_media(mut out, media) }
-    out
+    out.finish()
 }
 
 /// push_media writes one media section.
-priv fn push_media(mut out: str, media: Media) {
-    // Write the "m=" line.
-    out.push("m=${media.kind} ${media.port}")
-    if media.port_count is .Some(count) { out.push("/$count") }
-    out.push(" ")
+priv fn push_media(mut out: std.text.Builder, media: Media) {
+    // Write the media kind and port specification.
+    out.push_str("m=")
+    out.push_str(media.kind)
+    out.push_byte(' ')
+    out.push_u64(media.port.to_u64())
+    if media.port_count is .Some(count) {
+        out.push_byte('/')
+        out.push_u64(count)
+    }
+
+    // Write the transport protocol stack and format list.
+    out.push_byte(' ')
     push_joined(mut out, media.protocols, "/")
-    out.push(" ")
+    out.push_byte(' ')
     push_joined(mut out, media.formats, " ")
-    out.push("\r\n")
+    out.push_str("\r\n")
 
     // Write the lines that belong to it.
     push_optional(mut out, "i=", media.title)
@@ -46,86 +59,124 @@ priv fn push_media(mut out: str, media: Media) {
 }
 
 /// push_origin writes the value of the "o=" line.
-priv fn push_origin(mut out: str, o: Origin) {
-    out.push("${o.username} ${o.session_id} ${o.session_version} ${o.network_type} ${o.address_type} ${o.unicast_address}")
+priv fn push_origin(mut out: std.text.Builder, o: Origin) {
+    // Emit each field separated by single ASCII spaces without intermediate string allocations.
+    out.push_str(o.username)
+    out.push_byte(' ')
+    out.push_u64(o.session_id)
+    out.push_byte(' ')
+    out.push_u64(o.session_version)
+    out.push_byte(' ')
+    out.push_str(o.network_type)
+    out.push_byte(' ')
+
+    // Finish with the address type and unicast address.
+    out.push_str(o.address_type)
+    out.push_byte(' ')
+    out.push_str(o.unicast_address)
 }
 
 /// push_connection writes the "c=" line when it is present.
-priv fn push_connection(mut out: str, connection: Option<Connection>) {
+priv fn push_connection(mut out: std.text.Builder, connection: Option<Connection>) {
     // Write the network and address types.
     let .Some(c) = connection else { return }
-    out.push("c=${c.network_type} ${c.address_type}")
+    out.push_str("c=")
+    out.push_str(c.network_type)
+    out.push_byte(' ')
+    out.push_str(c.address_type)
 
     // Write the address with its multicast fields.
     if c.address is .Some(address) {
-        out.push(" ")
-        out.push(address.address)
-        if address.ttl is .Some(ttl) { out.push("/$ttl") }
-        if address.range is .Some(range) { out.push("/$range") }
+        out.push_byte(' ')
+        out.push_str(address.address)
+        if address.ttl is .Some(ttl) {
+            out.push_byte('/')
+            out.push_u64(ttl)
+        }
+        if address.range is .Some(range) {
+            out.push_byte('/')
+            out.push_u64(range)
+        }
     }
-    out.push("\r\n")
+    out.push_str("\r\n")
 }
 
 /// push_bandwidths writes the "b=" lines.
-priv fn push_bandwidths(mut out: str, bandwidths: Vec<Bandwidth>) {
+priv fn push_bandwidths(mut out: std.text.Builder, bandwidths: Vec<Bandwidth>) {
     for b in bandwidths {
-        out.push(if b.experimental { "b=X-" } else { "b=" })
-        out.push("${b.kind}:${b.value}\r\n")
+        out.push_str(if b.experimental { "b=X-" } else { "b=" })
+        out.push_str(b.kind)
+        out.push_byte(':')
+        out.push_u64(b.value)
+        out.push_str("\r\n")
     }
 }
 
 /// push_times writes each "t=" line with its "r=" lines.
-priv fn push_times(mut out: str, times: Vec<TimeDescription>) {
+priv fn push_times(mut out: std.text.Builder, times: Vec<TimeDescription>) {
     for time in times {
-        out.push("t=${time.start} ${time.stop}\r\n")
+        out.push_str("t=")
+        out.push_u64(time.start)
+        out.push_byte(' ')
+        out.push_u64(time.stop)
+        out.push_str("\r\n")
         for repeat in time.repeats {
-            out.push("r=${repeat.interval} ${repeat.duration}")
-            for offset in repeat.offsets { out.push(" $offset") }
-            out.push("\r\n")
+            out.push_str("r=")
+            out.push_i64(repeat.interval)
+            out.push_byte(' ')
+            out.push_i64(repeat.duration)
+            for offset in repeat.offsets {
+                out.push_byte(' ')
+                out.push_i64(offset)
+            }
+            out.push_str("\r\n")
         }
     }
 }
 
 /// push_time_zones writes the "z=" line when it has an adjustment.
-priv fn push_time_zones(mut out: str, zones: Vec<TimeZone>) {
+priv fn push_time_zones(mut out: std.text.Builder, zones: Vec<TimeZone>) {
+    // Emit each adjustment pair separated by spaces.
     if zones.is_empty() { return }
-    out.push("z=")
+    out.push_str("z=")
     for i in 0..zones.len() {
-        if i > 0 { out.push(" ") }
-        out.push("${zones[i].at} ${zones[i].offset}")
+        if i > 0 { out.push_byte(' ') }
+        out.push_u64(zones[i].at)
+        out.push_byte(' ')
+        out.push_i64(zones[i].offset)
     }
-    out.push("\r\n")
+    out.push_str("\r\n")
 }
 
 /// push_attributes writes the "a=" lines, where an empty value omits the colon.
-priv fn push_attributes(mut out: str, attributes: Vec<Attribute>) {
+priv fn push_attributes(mut out: std.text.Builder, attributes: Vec<Attribute>) {
     for attribute in attributes {
-        out.push("a=")
-        out.push(attribute.key)
+        out.push_str("a=")
+        out.push_str(attribute.key)
         if !attribute.value.is_empty() {
-            out.push(":")
-            out.push(attribute.value)
+            out.push_byte(':')
+            out.push_str(attribute.value)
         }
-        out.push("\r\n")
+        out.push_str("\r\n")
     }
 }
 
 /// push_line writes one line with its type prefix.
-priv fn push_line(mut out: str, prefix: str, value: str) {
-    out.push(prefix)
-    out.push(value)
-    out.push("\r\n")
+priv fn push_line(mut out: std.text.Builder, prefix: str, value: str) {
+    out.push_str(prefix)
+    out.push_str(value)
+    out.push_str("\r\n")
 }
 
 /// push_optional writes one line when its value is present.
-priv fn push_optional(mut out: str, prefix: str, value: Option<str>) {
+priv fn push_optional(mut out: std.text.Builder, prefix: str, value: Option<str>) {
     if value is .Some(text) { push_line(mut out, prefix, text) }
 }
 
 /// push_joined writes the parts with a separator between them.
-priv fn push_joined(mut out: str, parts: Vec<str>, separator: str) {
+priv fn push_joined(mut out: std.text.Builder, parts: Vec<str>, separator: str) {
     for i in 0..parts.len() {
-        if i > 0 { out.push(separator) }
-        out.push(parts[i])
+        if i > 0 { out.push_str(separator) }
+        out.push_str(parts[i])
     }
 }

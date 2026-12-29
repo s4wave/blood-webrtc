@@ -39,7 +39,11 @@ priv fn read_slice_loss(body: [u8]) -> SliceLossIndication fails { Error } {
     if body.len() == 8 || body.len() % 4 != 0 { fail .InvalidPacket { kind: KIND_PAYLOAD_FEEDBACK } }
 
     // Unpack each 32-bit FCI entry into 13-bit first, 13-bit number, and 6-bit picture ID.
-    let s = SliceLossIndication { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    let s = SliceLossIndication {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        media_ssrc: std.bytes.load_u32_be(body, 4),
+        entries: Vec.with_capacity(body.len() / 4 - 2),
+    }
     for i in 2..body.len() / 4 {
         let word = std.bytes.load_u32_be(body, i * 4)
         s.entries.push(SliEntry {

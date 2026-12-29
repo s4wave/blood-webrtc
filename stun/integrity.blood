@@ -43,11 +43,20 @@ pub fn compute_userhash(username: str, realm: str) -> Vec<u8> needs { blood_cryp
     blood_crypto.sha256(std.bytes.of_str(userhash_text(username, realm))) ?? fail .IntegrityUnavailable
 }
 
+/// STACK_COVERED_MAX is the largest message prefix copied onto the stack when verifying integrity.
+priv const STACK_COVERED_MAX: u64 = 256
+
 /// add_integrity appends the MESSAGE-INTEGRITY attribute, after which only a FINGERPRINT may follow.
 pub fn Message.add_integrity(mut m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
-    let covered = covered_bytes(m, ATTR_MESSAGE_INTEGRITY, m.bytes().len(), INTEGRITY_SIZE)?
-    let code = integrity_code(key, covered)?
-    m.add(ATTR_MESSAGE_INTEGRITY, code)?
+    // Patch the header length in place so HMAC-SHA1 hashes m.raw directly without copying.
+    if !may_follow(m.slots, ATTR_MESSAGE_INTEGRITY) { fail .OutOfOrder { kind: ATTR_MESSAGE_INTEGRITY } }
+    let old_body = m.raw.len() - HEADER_SIZE
+    let new_body = old_body + INTEGRITY_SIZE
+    if new_body > MAX_BODY_SIZE { fail .TooLong { kind: ATTR_MESSAGE_INTEGRITY } }
+    m.raw.put_u16_be(2, new_body.to_u16())
+    let code = try integrity_code(key, m.raw.view_of())
+    m.raw.put_u16_be(2, old_body.to_u16())
+    m.add(ATTR_MESSAGE_INTEGRITY, code?)?
 }
 
 /// check_integrity fails unless the key produced the MESSAGE-INTEGRITY attribute.
@@ -57,9 +66,25 @@ pub fn Message.check_integrity(m: Message, key: [u8]) needs { blood_crypto.Nativ
     if value.len() != INTEGRITY_CODE_SIZE { fail .InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY } }
     let start = attribute_start(m, ATTR_MESSAGE_INTEGRITY)?
 
-    // Compare without revealing how many bytes match.
-    let expected = integrity_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY, start, INTEGRITY_SIZE)?)?
+    // Compare without revealing how many bytes match, using a stack buffer for typical STUN packets.
+    let expected = covered_hmac_sha1(m, key, start)?
     if !blood_crypto.constant_time_eq(value, expected) { fail .IntegrityMismatch }
+}
+
+/// covered_hmac_sha1 computes HMAC-SHA1 over m[0..end] with the header length adjusted for MESSAGE-INTEGRITY.
+priv fn covered_hmac_sha1(m: Message, key: [u8], end: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Use a stack buffer for messages up to STACK_COVERED_MAX bytes to avoid heap allocation.
+    let body = end + INTEGRITY_SIZE - HEADER_SIZE
+    if body > MAX_BODY_SIZE { fail .TooLong { kind: ATTR_MESSAGE_INTEGRITY } }
+    if end <= STACK_COVERED_MAX {
+        let buf: [u8; 256] = [0u8; 256]
+        let src = m.bytes()
+        for i in 0..end { buf[i] = src[i] }
+        buf[2] = (body >> 8).to_u8()
+        buf[3] = (body & 255).to_u8()
+        return integrity_code(key, buf[..end])?
+    }
+    integrity_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY, end, INTEGRITY_SIZE)?)?
 }
 
 /// integrity_code returns the HMAC-SHA1 code of the bytes, or fails when the key is empty or no native library is installed.
@@ -69,9 +94,15 @@ priv fn integrity_code(key: [u8], covered: [u8]) -> Vec<u8> needs { blood_crypto
 
 /// add_integrity_sha256 appends the RFC 8489 MESSAGE-INTEGRITY-SHA256 attribute, after which only a FINGERPRINT may follow.
 pub fn Message.add_integrity_sha256(mut m: Message, key: [u8]) needs { blood_crypto.Native } fails { Error } {
-    let covered = covered_bytes(m, ATTR_MESSAGE_INTEGRITY_SHA256, m.bytes().len(), INTEGRITY_SHA256_SIZE)?
-    let code = integrity_sha256_code(key, covered)?
-    m.add(ATTR_MESSAGE_INTEGRITY_SHA256, code)?
+    // Patch the header length in place so HMAC-SHA256 hashes m.raw directly without copying.
+    if !may_follow(m.slots, ATTR_MESSAGE_INTEGRITY_SHA256) { fail .OutOfOrder { kind: ATTR_MESSAGE_INTEGRITY_SHA256 } }
+    let old_body = m.raw.len() - HEADER_SIZE
+    let new_body = old_body + INTEGRITY_SHA256_SIZE
+    if new_body > MAX_BODY_SIZE { fail .TooLong { kind: ATTR_MESSAGE_INTEGRITY_SHA256 } }
+    m.raw.put_u16_be(2, new_body.to_u16())
+    let code = try integrity_sha256_code(key, m.raw.view_of())
+    m.raw.put_u16_be(2, old_body.to_u16())
+    m.add(ATTR_MESSAGE_INTEGRITY_SHA256, code?)?
 }
 
 /// check_integrity_sha256 fails unless the key produced the MESSAGE-INTEGRITY-SHA256 attribute.
@@ -81,9 +112,25 @@ pub fn Message.check_integrity_sha256(m: Message, key: [u8]) needs { blood_crypt
     if value.len() != INTEGRITY_SHA256_CODE_SIZE { fail .InvalidAttribute { kind: ATTR_MESSAGE_INTEGRITY_SHA256 } }
     let start = attribute_start(m, ATTR_MESSAGE_INTEGRITY_SHA256)?
 
-    // Compare without revealing how many bytes match.
-    let expected = integrity_sha256_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY_SHA256, start, INTEGRITY_SHA256_SIZE)?)?
+    // Compare without revealing how many bytes match, using a stack buffer for typical STUN packets.
+    let expected = covered_hmac_sha256(m, key, start)?
     if !blood_crypto.constant_time_eq(value, expected) { fail .IntegrityMismatch }
+}
+
+/// covered_hmac_sha256 computes HMAC-SHA256 over m[0..end] with the header length adjusted for MESSAGE-INTEGRITY-SHA256.
+priv fn covered_hmac_sha256(m: Message, key: [u8], end: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Use a stack buffer for messages up to STACK_COVERED_MAX bytes to avoid heap allocation.
+    let body = end + INTEGRITY_SHA256_SIZE - HEADER_SIZE
+    if body > MAX_BODY_SIZE { fail .TooLong { kind: ATTR_MESSAGE_INTEGRITY_SHA256 } }
+    if end <= STACK_COVERED_MAX {
+        let buf: [u8; 256] = [0u8; 256]
+        let src = m.bytes()
+        for i in 0..end { buf[i] = src[i] }
+        buf[2] = (body >> 8).to_u8()
+        buf[3] = (body & 255).to_u8()
+        return integrity_sha256_code(key, buf[..end])?
+    }
+    integrity_sha256_code(key, covered_bytes(m, ATTR_MESSAGE_INTEGRITY_SHA256, end, INTEGRITY_SHA256_SIZE)?)?
 }
 
 /// add_userhash appends the RFC 8489 USERHASH attribute, which must be 32 bytes long.

@@ -306,7 +306,7 @@ priv fn report_unknown(mut a: Association, kind: u8, flags: u8, value: [u8]) {
 priv fn send_chunk(mut a: Association, kind: u8, flags: u8, value: [u8]) {
     // Without a tag the peer would not accept it.
     if a.peer_tag == 0 { return }
-    let packet = new_packet(a.config, a.peer_tag)
+    let packet = new_packet_with_capacity(a.config, a.peer_tag, HEADER_SIZE + 4 + padded(value.len()))
     let at = begin_chunk(mut packet, kind, flags)
     packet.push_bytes(value)
     end_chunk(mut packet, at)

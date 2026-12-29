@@ -59,9 +59,10 @@ pub fn Header.unmarshal(packet: [u8]) -> ParsedHeader fails { Error } {
     if packet[0] >> 6 != VERSION { fail .InvalidVersion { version: packet[0] >> 6 } }
 
     // Read the contributing sources.
-    let size = MIN_HEADER_SIZE + (packet[0] & 15).to_u64() * 4
+    let csrc_count = (packet[0] & 15).to_u64()
+    let size = MIN_HEADER_SIZE + csrc_count * 4
     if packet.len() < size { fail .UnexpectedEnd }
-    let csrc: Vec<u32> = []
+    let csrc: Vec<u32> = if csrc_count > 0 { Vec.with_capacity(csrc_count) } else { [] }
     for i in 3..size / 4 { csrc.push(std.bytes.load_u32_be(packet, i * 4)) }
 
     // Read the extension block, whose length counts 4-byte words.

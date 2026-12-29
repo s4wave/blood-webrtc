@@ -85,10 +85,18 @@ priv fn read_span(data: [u8], at: u64) -> Option<Span> {
 /// padded returns the size rounded up to 4 bytes.
 priv fn padded(size: u64) -> u64 { (size + 3) & ~3u64 }
 
+/// ZERO_CHECKSUM is the four zero bytes that stand in for the checksum field during CRC-32C verification.
+priv const ZERO_CHECKSUM: [u8; 4] = [0, 0, 0, 0]
+
 /// new_packet returns a packet with only a header, whose checksum is still zero.
 priv fn new_packet(config: Config, tag: u32) -> Vec<u8> {
+    new_packet_with_capacity(config, tag, config.max_packet)
+}
+
+/// new_packet_with_capacity returns a packet with only a header and the requested buffer capacity.
+priv fn new_packet_with_capacity(config: Config, tag: u32, capacity: u64) -> Vec<u8> {
     // Both sides use one port.
-    let out: Vec<u8> = Vec.with_capacity_u8(config.max_packet)
+    let out: Vec<u8> = Vec.with_capacity_u8(std.num.max(capacity, HEADER_SIZE))
     out.push_u16_be(config.port)
     out.push_u16_be(config.port)
     out.push_u32_be(tag)
@@ -105,7 +113,7 @@ priv fn seal_packet(mut packet: Vec<u8>) {
 priv fn has_checksum(packet: [u8]) -> bool {
     // The field counts as zero.
     let crc = std.hash.crc32c(packet[..8])
-    crc = std.hash.crc32c_from(crc, [0u8, 0, 0, 0])
+    crc = std.hash.crc32c_from(crc, ZERO_CHECKSUM)
     std.hash.crc32c_from(crc, packet[HEADER_SIZE..]) == std.bytes.load_u32_le(packet, 8)
 }
 

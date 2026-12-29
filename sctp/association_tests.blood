@@ -433,3 +433,26 @@ test "malformed SACK gaps, cross-stream fragments, odd reconfig, and partial for
     receive_reconfig(mut idle.a.side, Vec.filled(16, 0u8), idle.now)
     assert idle.a.side.reconfig.held.is_none()
 }
+
+test "cached SACK gap intervals coalesce and clear on reneging timeout" {
+    // Send 10 chunks and acknowledge overlapping out-of-order gaps behind chunk 0.
+    let l = link()
+    connect_a(mut l)
+    l.a.side.outbound.window = 1 << 20
+    for i in 0..10u64 { l.a.side.send(1, 51, body(i, 1000), SendOptions {}, l.now)? }
+    let _ = file(mut l.a)
+    let base = l.a.side.outbound.sent.first - 1
+
+    // Coalesce disjoint and touching gaps, then verify reneging timeout clears cached gaps and revives chunks.
+    acknowledge(mut l.a.side, low32(base), [Gap { from: base + 2, to: base + 4 }, Gap { from: base + 6, to: base + 8 }], l.now)
+    acknowledge(mut l.a.side, low32(base), [Gap { from: base + 4, to: base + 7 }, Gap { from: base + 9, to: base + 10 }], l.now)
+    assert l.a.side.outbound.acked_gaps.len() == 1
+    assert l.a.side.outbound.acked_gaps[0].from == base + 2 && l.a.side.outbound.acked_gaps[0].to == base + 10
+
+    // Abandon chunk 0 so only arrived chunks remain behind it, then trigger reneging timeout.
+    abandon_chunk(mut l.a.side.outbound, 0, base + 1)
+    assert l.a.side.outbound.flying == 0 && l.a.side.outbound.lost.is_empty()
+    expire_outbound(mut l.a.side, l.now + 2 * SECOND)
+    assert l.a.side.outbound.acked_gaps.is_empty()
+    assert l.a.side.outbound.sent.items[slot(l.a.side.outbound.sent, base + 2)].state == .Lost
+}

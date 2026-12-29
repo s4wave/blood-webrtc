@@ -15,71 +15,179 @@ priv struct Gap {
 
 /// receive_sack reads a SACK.
 priv fn receive_sack(mut a: Association, value: [u8], now: u64) {
-    // Check that the gap blocks are there.
+    // Check that the gap blocks are present and well-formed before modifying outbound state.
     if value.len() < 12 || !(carries_data(a.phase)) { return }
     let count = std.bytes.load_u16_be(value, 8).to_u64()
-    if value.len() < 12 + count * 4 { return }
+    let gap_end = 12 + count * 4
+    if value.len() < gap_end { return }
     let cumulative = std.bytes.load_u32_be(value, 0)
     let near = extend32(a.outbound.sent.first - 1, cumulative)
-
-    // The blocks count from the cumulative number.
-    let gaps: Vec<Gap> = []
     for i in 0..count {
         let from = std.bytes.load_u16_be(value, 12 + i * 4).to_u64()
         let to = std.bytes.load_u16_be(value, 14 + i * 4).to_u64()
         if from == 0 || to < from { return }
-        gaps.push(Gap { from: near + from, to: near + to })
     }
 
     // An old SACK also carries an old window.
     if near + 1 >= a.outbound.sent.first { a.outbound.peer_window = std.bytes.load_u32_be(value, 4).to_u64() }
-    acknowledge(mut a, cumulative, gaps, now)
+    acknowledge_wire(mut a, cumulative, value[12..gap_end], now)
 }
 
-/// acknowledge takes every number up to the cumulative one, and those in the gaps, as arrived.
-priv fn acknowledge(mut a: Association, number: u32, gaps: Vec<Gap>, now: u64) {
+/// AckProgress carries state across the cumulative and gap phases of an acknowledgment.
+@derive(Copy)
+priv struct AckProgress {
+    /// cumulative is the extended cumulative TSN acknowledged by the peer.
+    priv cumulative: u64
+    /// was_full reports whether the congestion window was full before this SACK.
+    priv was_full: bool
+    /// advanced reports whether the cumulative TSN moved past sent.first.
+    priv advanced: bool
+    /// bytes is the total newly acknowledged payload bytes.
+    priv bytes: u64
+    /// highest is the highest newly acknowledged TSN in a gap block.
+    priv highest: u64
+    /// covered is the highest TSN already walked by earlier gap blocks in this SACK.
+    priv covered: u64
+    /// round_trip is the latest valid RTT sample from a first-transmission chunk.
+    priv round_trip: Option<u64>
+}
+
+/// begin_acknowledge validates the cumulative TSN and retires every chunk up to it.
+priv fn begin_acknowledge(mut a: Association, number: u32, now: u64) -> Option<AckProgress> {
     // An old one says nothing, and one for chunks that were never sent is wrong.
     let cumulative = extend32(a.outbound.sent.first - 1, number)
-    if cumulative + 1 < a.outbound.sent.first || cumulative >= queue_end(a.outbound.sent) { return }
+    if cumulative + 1 < a.outbound.sent.first || cumulative >= queue_end(a.outbound.sent) { return .None }
     let was_full = a.outbound.flying + a.outbound.unit > a.outbound.window
     let advanced = cumulative >= a.outbound.sent.first
     a.errors = 0
 
-    // Drop what the peer has for good.
+    // Drop what the peer has for good and prune cached gap intervals below the new frontier.
     let bytes: u64 = 0
     let round_trip: Option<u64> = .None
     while a.outbound.sent.first <= cumulative {
         bytes += arrive(mut a.outbound, a.outbound.sent.first, now, mut round_trip)
         drop_first(mut a.outbound.sent)
     }
+    if advanced { trim_acked_gaps(mut a.outbound.acked_gaps, a.outbound.sent.first) }
     drop_finished(mut a.outbound)
+    .Some(AckProgress { cumulative, was_full, advanced, bytes, highest: 0, covered: cumulative, round_trip })
+}
 
-    // Keep what arrived behind a gap until the gap closes, because the peer may still give it up.
-    let highest: u64 = 0
-    let covered = cumulative
-    for gap in gaps {
-        let to = std.num.min(gap.to, queue_end(a.outbound.sent) - 1)
-        let start = std.num.max(gap.from, covered + 1)
-        if start > to { continue }
+/// apply_gap_block records one [gap_from..gap_to] SACK gap block against acked_gaps without revisiting old arrivals.
+priv fn apply_gap_block(mut o: Outbound, gap_from: u64, gap_to: u64, now: u64, mut progress: AckProgress) {
+    // Clamp the block to sent chunks and skip any overlap with earlier blocks in this SACK.
+    let to = std.num.min(gap_to, queue_end(o.sent) - 1)
+    let start = std.num.max(gap_from, progress.covered + 1)
+    if start > to { return }
 
-        // Blocks that overlap must not make this walk the same chunks again.
-        for tsn in start..to + 1 {
-            let fresh = arrive(mut a.outbound, tsn, now, mut round_trip)
+    // Visit only newly arrived TSNs in [start..to] and merge the interval into acked_gaps.
+    progress.bytes += arrive_uncovered(mut o, start, to, now, mut progress.round_trip, mut progress.highest)
+    merge_acked_gap(mut o.acked_gaps, start, to)
+    progress.covered = std.num.max(progress.covered, to)
+    if progress.advanced && o.recovery > 0 { progress.highest = std.num.max(progress.highest, to) }
+}
+
+/// finish_acknowledge updates RTT, congestion window, miss counts, and timers after processing all gap blocks.
+priv fn finish_acknowledge(mut a: Association, progress: AckProgress, now: u64) {
+    // Update timeout counters and RTT estimate when new data was acknowledged.
+    if progress.advanced || progress.bytes > 0 { a.outbound.timeouts = 0 }
+    if progress.round_trip is .Some(time) { measure(mut a.outbound, a.config, time) }
+
+    // Update congestion control, fast retransmit misses, partial reliability skips, and timers.
+    if a.outbound.recovery > 0 && progress.cumulative >= a.outbound.recovery { a.outbound.recovery = 0 }
+    if progress.advanced && progress.was_full && a.outbound.recovery == 0 { grow(mut a.outbound, progress.bytes) }
+    count_misses(mut a.outbound, progress.highest)
+    advance_skip(mut a.outbound, now)
+    restart_timer(mut a.outbound, progress.advanced, now)
+}
+
+/// acknowledge_wire processes a SACK directly from validated wire gap bytes without allocating a Gap vector.
+priv fn acknowledge_wire(mut a: Association, number: u32, gap_bytes: [u8], now: u64) {
+    // Retire cumulative chunks, then stream wire gap blocks in place.
+    let .Some(progress) = begin_acknowledge(mut a, number, now) else { return }
+    for i in 0..gap_bytes.len() / 4 {
+        let gap_from = progress.cumulative + std.bytes.load_u16_be(gap_bytes, i * 4).to_u64()
+        let gap_to = progress.cumulative + std.bytes.load_u16_be(gap_bytes, i * 4 + 2).to_u64()
+        apply_gap_block(mut a.outbound, gap_from, gap_to, now, mut progress)
+    }
+    finish_acknowledge(mut a, progress, now)
+}
+
+/// acknowledge takes every number up to the cumulative one, and those in the gaps, as arrived.
+priv fn acknowledge(mut a: Association, number: u32, gaps: Vec<Gap>, now: u64) {
+    let .Some(progress) = begin_acknowledge(mut a, number, now) else { return }
+    for gap in gaps { apply_gap_block(mut a.outbound, gap.from, gap.to, now, mut progress) }
+    finish_acknowledge(mut a, progress, now)
+}
+
+/// arrive_uncovered marks every TSN in [start..to] not already recorded in acked_gaps as arrived.
+priv fn arrive_uncovered(mut o: Outbound, start: u64, to: u64, now: u64, mut round_trip: Option<u64>, mut highest: u64) -> u64 {
+    // Jump directly to the first cached gap that could overlap [start..to].
+    let bytes: u64 = 0
+    let cursor = start
+    let k = find_first(o.acked_gaps.len()) { idx => o.acked_gaps[idx].to >= start }
+    while k < o.acked_gaps.len() && cursor <= to {
+        let g = o.acked_gaps[k]
+        if g.from > to { break }
+        if cursor < g.from {
+            for tsn in cursor..g.from {
+                let fresh = arrive(mut o, tsn, now, mut round_trip)
+                if fresh > 0 { highest = tsn }
+                bytes += fresh
+            }
+        }
+        cursor = std.num.max(cursor, g.to + 1)
+        k += 1
+    }
+
+    // Visit any uncovered tail after the last overlapping cached gap.
+    if cursor <= to {
+        for tsn in cursor..to + 1 {
+            let fresh = arrive(mut o, tsn, now, mut round_trip)
             if fresh > 0 { highest = tsn }
             bytes += fresh
         }
-        covered = std.num.max(covered, to)
-        if advanced && a.outbound.recovery > 0 { highest = std.num.max(highest, to) }
     }
-    if advanced || bytes > 0 { a.outbound.timeouts = 0 }
-    if round_trip is .Some(time) { measure(mut a.outbound, a.config, time) }
+    bytes
+}
 
-    // Learn about the path.
-    if a.outbound.recovery > 0 && cumulative >= a.outbound.recovery { a.outbound.recovery = 0 }
-    if advanced && was_full && a.outbound.recovery == 0 { grow(mut a.outbound, bytes) }
-    count_misses(mut a.outbound, highest)
-    advance_skip(mut a.outbound, now)
-    restart_timer(mut a.outbound, advanced, now)
+/// trim_acked_gaps drops cached acknowledged intervals below floor and clamps any straddling interval.
+priv fn trim_acked_gaps(mut gaps: Vec<Gap>, floor: u64) {
+    // Advance past every interval that ended strictly before floor and clamp the leading edge.
+    if gaps.is_empty() { return }
+    let drop: u64 = 0
+    while drop < gaps.len() && gaps[drop].to < floor { drop += 1 }
+    if drop > 0 { gaps.drop_front(drop) }
+    if !gaps.is_empty() && gaps[0].from < floor { gaps[0].from = floor }
+}
+
+/// merge_acked_gap inserts [from..to] into the sorted disjoint acked_gaps list, coalescing touching intervals.
+priv fn merge_acked_gap(mut gaps: Vec<Gap>, from: u64, to: u64) {
+    // Find the first interval that ends at or adjacent to from.
+    let at = find_first(gaps.len()) { idx => gaps[idx].to + 1 >= from }
+    if at == gaps.len() {
+        gaps.push(Gap { from, to })
+        return
+    }
+    if gaps[at].from > to + 1 {
+        gaps.insert(at, Gap { from, to }) ?? ()
+        return
+    }
+
+    // Merge every overlapping or adjacent interval into gaps[at].
+    let merged_from = std.num.min(from, gaps[at].from)
+    let merged_to = std.num.max(to, gaps[at].to)
+    let end = at + 1
+    while end < gaps.len() && gaps[end].from <= merged_to + 1 {
+        merged_to = std.num.max(merged_to, gaps[end].to)
+        end += 1
+    }
+    gaps[at] = Gap { from: merged_from, to: merged_to }
+    if end > at + 1 {
+        let remove_count = end - (at + 1)
+        for i in end..gaps.len() { gaps[i - remove_count] = gaps[i] }
+        gaps.truncate(gaps.len() - remove_count)
+    }
 }
 
 /// arrive marks a chunk as acknowledged and returns its size, or 0 when that is old news.
@@ -123,15 +231,21 @@ priv fn grow(mut o: Outbound, bytes: u64) {
 
 /// count_misses counts against every chunk that the peer skipped below the highest new arrival, and shrinks the window once per loss.
 priv fn count_misses(mut o: Outbound, highest: u64) {
-    // A chunk that was repeated waits for the timer instead.
+    // Skip acknowledged intervals in O(1) so a long gap visits only the missing holes.
+    if highest <= o.sent.first { return }
     let found = false
-    for tsn in o.sent.first..highest {
-        let at = slot(o.sent, tsn)
-        if o.sent.items[at].state != .Flying || o.sent.items[at].sends > 1 { continue }
-        o.sent.items[at].misses += 1
-        if o.sent.items[at].misses < MAX_MISSES { continue }
-        lose(mut o, tsn)
-        found = true
+    let cursor = o.sent.first
+    for k in 0..o.acked_gaps.len() {
+        let g = o.acked_gaps[k]
+        if g.from >= highest { break }
+        if cursor < g.from {
+            if scan_misses(mut o, cursor, g.from) { found = true }
+        }
+        cursor = std.num.max(cursor, g.to + 1)
+        if cursor >= highest { break }
+    }
+    if cursor < highest {
+        if scan_misses(mut o, cursor, highest) { found = true }
     }
     if !found { return }
 
@@ -142,6 +256,20 @@ priv fn count_misses(mut o: Outbound, highest: u64) {
     o.threshold = std.num.max(o.window / 2, o.fast_rtx_wnd)
     o.window = std.num.max(o.threshold, o.min_cwnd)
     o.partial = 0
+}
+
+/// scan_misses increments miss counts for first-transmission flying chunks in [from..to) and reports whether any became lost.
+priv fn scan_misses(mut o: Outbound, from: u64, to: u64) -> bool {
+    let found = false
+    for tsn in from..to {
+        let at = slot(o.sent, tsn)
+        if o.sent.items[at].state != .Flying || o.sent.items[at].sends > 1 { continue }
+        o.sent.items[at].misses += 1
+        if o.sent.items[at].misses < MAX_MISSES { continue }
+        lose(mut o, tsn)
+        found = true
+    }
+    found
 }
 
 /// lose queues a flying chunk to be sent again.
@@ -170,6 +298,7 @@ priv fn expire_outbound(mut a: Association, now: u64) {
 
     // A peer may drop what it acknowledged behind a gap, so repeat even that when nothing else is left.
     let only_arrived = a.outbound.flying == 0 && a.outbound.lost.is_empty()
+    if only_arrived { a.outbound.acked_gaps.clear() }
     for tsn in a.outbound.sent.first..queue_end(a.outbound.sent) {
         let at = slot(a.outbound.sent, tsn)
         if a.outbound.sent.items[at].state == .Flying { lose(mut a.outbound, tsn) }

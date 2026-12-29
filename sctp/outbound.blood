@@ -88,6 +88,8 @@ priv struct Outbound {
     priv sent: Queue<SentChunk>
     /// lost orders the numbers of the lost chunks.
     priv lost: std.BTreeMap<u64, ()>
+    /// acked_gaps holds disjoint sorted intervals of acknowledged chunks strictly behind sent.first.
+    priv acked_gaps: Vec<Gap>
     /// flying counts the bytes of the flying chunks.
     priv flying: u64 = 0
     /// peer_window is the space that the peer last reported.
@@ -139,7 +141,7 @@ priv fn new_outbound(config: Config, tsn: u32) -> Outbound {
     let first = TSN_BASE + tsn.to_u64()
     Outbound {
         unit, first_tsn: first, index: Map.new(), lanes: [], messages: new_queue(0), sending: 0, sent: new_queue(first), lost: std.BTreeMap.new(),
-        peer_window: 0, window: initial_window, min_cwnd, fast_rtx_wnd, cwnd_ca_step, threshold: config.receive_window,
+        acked_gaps: [], peer_window: 0, window: initial_window, min_cwnd, fast_rtx_wnd, cwnd_ca_step, threshold: config.receive_window,
         rto: config.initial_rto, max_rto: config.max_rto, skipped: first - 1,
     }
 }
@@ -185,9 +187,9 @@ priv fn flush(mut a: Association, now: u64) {
     let has_data = carries_data(a.phase)
     if has_data && a.outbound.skip_due { send_skip(mut a, now) }
 
-    // Fill one packet after the other.
+    // Fill one packet after the other with right-sized buffers for SACK-only and single-small-message packets.
     while a.inbound.ack_now || (has_data && (may_resend(a.outbound) || may_send(a.outbound))) {
-        let packet = new_packet(a.config, a.peer_tag)
+        let packet = new_packet_with_capacity(a.config, a.peer_tag, flush_packet_capacity(a, has_data))
         if a.inbound.ack_now { push_sack(mut a, mut packet) }
         if has_data {
             push_lost(mut a, mut packet, now)
@@ -198,6 +200,23 @@ priv fn flush(mut a: Association, now: u64) {
 
     // The loop may have given up on more chunks, and without this the peer would hear of it only after a timeout.
     if has_data && a.outbound.skip_due { send_skip(mut a, now) }
+}
+
+/// flush_packet_capacity estimates the byte capacity needed for the next outbound packet in flush.
+priv fn flush_packet_capacity(a: Association, has_data: bool) -> u64 {
+    // Size SACK-only packets tightly instead of reserving a full MTU.
+    let sack_bytes = if a.inbound.ack_now { 16 + a.inbound.gaps.len() * 4 + a.inbound.duplicates.len() * 4 } else { 0 }
+    if !has_data || (!may_resend(a.outbound) && !may_send(a.outbound)) {
+        return std.num.min(a.config.max_packet, HEADER_SIZE + sack_bytes)
+    }
+
+    // Size packets carrying a single trailing small message tightly; multi-message bursts take a full MTU.
+    if a.outbound.lost.is_empty() && a.outbound.sending + 1 == queue_end(a.outbound.messages) {
+        let at = slot(a.outbound.messages, a.outbound.sending)
+        let rem = a.outbound.messages.items[at].data.len() - a.outbound.messages.items[at].cut
+        return std.num.min(a.config.max_packet, HEADER_SIZE + sack_bytes + DATA_HEADER_SIZE + padded(rem))
+    }
+    a.config.max_packet
 }
 
 /// push_lost adds lost chunks to a packet, and gives up on those whose message has no tries left.

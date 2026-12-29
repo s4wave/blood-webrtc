@@ -73,6 +73,8 @@ pub linear struct Transport {
     priv peer_cert_der: Option<Vec<u8>>
     /// phase is the position in the life of the connection.
     priv phase: Phase
+    /// max_write_cached caches conn.max_write() once connected to avoid an FFI call per send.
+    priv max_write_cached: u64
     /// largest is the size of the largest datagram that may still wait in conn, which bounds the next message.
     priv largest: u64
     /// effects queues the actions for the host.
@@ -91,7 +93,10 @@ pub fn Transport.new_with_config(
     config: blood_crypto.DtlsConfig, move options: Config, role: Role, move expected: Vec<Fingerprint>, mtu: u32
 ) -> Transport needs { blood_crypto.Native } fails { Error } {
     let conn = if role == .Client { config.connect(mtu) ?? fail .InvalidConfig } else { config.accept(mtu) ?? fail .InvalidConfig }
-    Transport { conn: move conn, options: move options, role, expected: move expected, peer_cert_der: .None, phase: .Idle, largest: 0, effects: [] }
+    Transport {
+        conn: move conn, options: move options, role, expected: move expected, peer_cert_der: .None,
+        phase: .Idle, max_write_cached: 0, largest: 0, effects: [],
+    }
 }
 
 /// free releases the native connection.
@@ -132,7 +137,7 @@ pub fn Transport.version(t: Transport) -> i32 needs { blood_crypto.Native } {
 
 /// max_message returns the size of the largest message that fits one datagram, or 0 without a connection.
 pub fn Transport.max_message(t: Transport) -> u64 needs { blood_crypto.Native } {
-    if t.phase == .Connected { t.conn.max_write() } else { 0 }
+    if t.phase == .Connected { t.max_write_cached } else { 0 }
 }
 
 /// next_deadline returns when tick has work, or none when no flight waits for an answer.
@@ -161,7 +166,7 @@ pub fn Transport.receive(mut t: Transport, packet: [u8]) needs { blood_crypto.Na
 pub fn Transport.send(mut t: Transport, message: [u8]) needs { blood_crypto.Native } fails { Error } {
     // Only a verified peer gets data.
     if t.phase != .Connected { fail .NotConnected }
-    if message.is_empty() || message.len() > t.conn.max_write() { fail .InvalidMessage }
+    if message.is_empty() || message.len() > t.max_write_cached { fail .InvalidMessage }
 
     // The size was the only thing left to refuse, so another failure ends the connection.
     let step = try t.conn.write(message)
@@ -201,10 +206,10 @@ priv fn advance(mut t: Transport) needs { blood_crypto.Native } {
 
 /// verify_peer accepts the peer only with a signaled certificate, unless insecure_skip_verify is set.
 priv fn verify_peer(mut t: Transport) needs { blood_crypto.Native } {
-    // Capture the peer certificate and check its fingerprint unless skipped.
+    // Capture the peer certificate once and hash it directly instead of reading it twice over FFI.
     let cert_der = try t.conn.peer_certificate()
     if !t.options.insecure_skip_verify {
-        let digest = t.conn.peer_fingerprint() ?? []
+        let digest = if cert_der is .Ok(der) { blood_crypto.sha256(der) ?? [] } else { [] }
         let matched = digest.len() == blood_crypto.SHA256_LENGTH
             && t.expected.any { fingerprint => blood_crypto.constant_time_eq(fingerprint.digest, digest) }
         if !matched {
@@ -219,6 +224,7 @@ priv fn verify_peer(mut t: Transport) needs { blood_crypto.Native } {
     match move exported {
         .Ok(srtp) => {
             if move cert_der is .Ok(der) && !der.is_empty() { t.peer_cert_der = .Some(move der) }
+            t.max_write_cached = t.conn.max_write()
             t.phase = .Connected
             t.effects.push(.Connected { srtp: move srtp })
         }

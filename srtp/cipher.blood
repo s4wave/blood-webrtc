@@ -68,10 +68,13 @@ priv fn open_rtp(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, ind
 
     // Put the rollover count where the code was, as the sender did.
     let size = packet.len() - tag_size
-    let tag = packet[size..].to_vec()
+    let tag: [u8; 10] = [0u8; 10]
+    for i in 0..tag_size { tag[i] = packet[size + i] }
     packet.truncate(size)
     packet.push_u32_be((index >> 16).to_u32())
-    if !blood_crypto.constant_time_eq(tag, authenticate(keys, packet)?[..tag_size]) { fail .Refused }
+
+    // Authenticate in constant time and decrypt the payload in place.
+    if !blood_crypto.constant_time_eq(tag[..tag_size], authenticate(keys, packet)?[..tag_size]) { fail .Refused }
     packet.truncate(size)
     apply_stream(keys, header.ssrc, index, mut packet[header.size..size])?
     packet
@@ -79,10 +82,10 @@ priv fn open_rtp(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, ind
 
 /// seal_rtp_cryptex encrypts CSRCs, RFC 8285 header extensions, and payload per RFC 9335.
 priv fn seal_rtp_cryptex(keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // Determine the wire extension header and plaintext layout for cryptex.
-    let wire_ext: Vec<u8> = []
+    // Determine the wire extension header and delegate packets that do not use cryptex.
     let ext_offset = header.ext_offset
-    let payload_after_ext: u64 = ext_offset
+    let csrc_len = ext_offset - FIXED_HEADER_SIZE
+    let wire_ext: [u8; 4] = [0u8; 4]
     if header.has_ext {
         let wire_id = if header.ext_profile == EXT_ONE_BYTE_ID {
             CRYPTEX_ONE_BYTE_ID
@@ -91,44 +94,73 @@ priv fn seal_rtp_cryptex(keys: SessionKeys, move packet: Vec<u8>, header: RtpHea
         } else {
             return seal_rtp(keys, move packet, header, index)?
         }
-        wire_ext.push_u16_be(wire_id)
-        wire_ext.push_bytes(packet[ext_offset + 2..ext_offset + 4])
-        payload_after_ext = ext_offset + 4
-    } else if header.size > FIXED_HEADER_SIZE {
-        packet[0] = packet[0] | 0x10
-        wire_ext.push_u16_be(CRYPTEX_ONE_BYTE_ID)
-        wire_ext.push_u16_be(0)
-    } else {
-        return seal_rtp(keys, move packet, header, index)?
+        put_u16_be_arr(mut wire_ext, 0, wire_id)
+        wire_ext[2] = packet[ext_offset + 2]
+        wire_ext[3] = packet[ext_offset + 3]
+        return seal_rtp_cryptex_in_place(keys, move packet, header, index, wire_ext, csrc_len)?
     }
+    if header.size == FIXED_HEADER_SIZE { return seal_rtp(keys, move packet, header, index)? }
 
-    // Assemble the encrypted region: CSRC list || extension payload || RTP payload.
-    let csrc_len = ext_offset - FIXED_HEADER_SIZE
-    let plain: Vec<u8> = Vec.with_capacity_u8(csrc_len + (packet.len() - payload_after_ext))
-    plain.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
-    plain.push_bytes(packet[payload_after_ext..])
+    // CSRCs without an original extension header insert an empty cryptex extension header per RFC 9335.
+    packet[0] = packet[0] | 0x10
+    put_u16_be_arr(mut wire_ext, 0, CRYPTEX_ONE_BYTE_ID)
+    seal_rtp_cryptex_csrc_only(keys, move packet, header, index, wire_ext, csrc_len)?
+}
 
-    // Encrypt with AEAD or AES-CM and reassemble in wire order.
+/// seal_rtp_cryptex_in_place encrypts a cryptex packet that already carries a 4-byte extension header without extra copies.
+priv fn seal_rtp_cryptex_in_place(
+    keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64, wire_ext: [u8; 4], csrc_len: u64
+) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Shift the CSRC list right by 4 bytes so CSRCs || extension payload || RTP payload are contiguous at offset 16.
+    let ext_offset = header.ext_offset
+    shift_right_4(mut packet, FIXED_HEADER_SIZE, csrc_len)
     if is_aead(keys.profile) {
-        let aad: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4)
-        aad.push_bytes(packet[..FIXED_HEADER_SIZE])
-        aad.push_bytes(wire_ext)
-        let sealed = seal(keys, header.ssrc, index, aad, plain)?
-        let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + sealed.len())
-        out.push_bytes(packet[..FIXED_HEADER_SIZE])
-        out.push_bytes(sealed[..csrc_len])
-        out.push_bytes(wire_ext)
-        out.push_bytes(sealed[csrc_len..])
-        return out
+        let aad = cryptex_aad(packet[..FIXED_HEADER_SIZE], wire_ext)
+        let sealed = seal(keys, header.ssrc, index, aad, packet[FIXED_HEADER_SIZE + 4..])?
+        packet.truncate(FIXED_HEADER_SIZE)
+        packet.push_bytes(sealed[..csrc_len])
+        packet.push_bytes(wire_ext)
+        packet.push_bytes(sealed[csrc_len..])
+        return packet
     }
 
-    // Apply AES-CM keystream to CSRCs + extension payload + RTP payload and reassemble in wire order.
-    apply_stream(keys, header.ssrc, index, mut plain[..])?
-    let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + plain.len() + rtp_tag_size(keys.profile) + 4)
+    // Apply AES-CM in place and restore wire order.
+    let size = packet.len()
+    apply_stream(keys, header.ssrc, index, mut packet[FIXED_HEADER_SIZE + 4..size])?
+    shift_left_4(mut packet, FIXED_HEADER_SIZE, csrc_len)
+    write_ext4(mut packet, ext_offset, wire_ext)
+
+    // Append the rollover-authenticated tag.
+    packet.push_u32_be((index >> 16).to_u32())
+    let code = authenticate(keys, packet)?
+    packet.truncate(size)
+    packet.push_bytes(code[..rtp_tag_size(keys.profile)])
+    packet
+}
+
+/// seal_rtp_cryptex_csrc_only encrypts a packet with CSRCs and no original extension header.
+priv fn seal_rtp_cryptex_csrc_only(
+    keys: SessionKeys, move packet: Vec<u8>, header: RtpHeader, index: u64, wire_ext: [u8; 4], csrc_len: u64
+) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
+    // Assemble the contiguous plaintext (CSRCs || RTP payload) and encrypt for AEAD profiles.
+    if is_aead(keys.profile) {
+        let aad = cryptex_aad(packet[..FIXED_HEADER_SIZE], wire_ext)
+        let sealed = seal(keys, header.ssrc, index, aad, packet[FIXED_HEADER_SIZE..])?
+        packet.truncate(FIXED_HEADER_SIZE)
+        packet.push_bytes(sealed[..csrc_len])
+        packet.push_bytes(wire_ext)
+        packet.push_bytes(sealed[csrc_len..])
+        return packet
+    }
+
+    // Apply AES-CM to CSRCs || RTP payload and reassemble with the synthetic 4-byte extension header.
+    let plain_len = packet.len() - FIXED_HEADER_SIZE
+    apply_stream(keys, header.ssrc, index, mut packet[FIXED_HEADER_SIZE..])?
+    let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + plain_len + rtp_tag_size(keys.profile) + 4)
     out.push_bytes(packet[..FIXED_HEADER_SIZE])
-    out.push_bytes(plain[..csrc_len])
+    out.push_bytes(packet[FIXED_HEADER_SIZE..FIXED_HEADER_SIZE + csrc_len])
     out.push_bytes(wire_ext)
-    out.push_bytes(plain[csrc_len..])
+    out.push_bytes(packet[FIXED_HEADER_SIZE + csrc_len..])
 
     // Authenticate the wire packet with the rollover count and append the truncated tag.
     let size = out.len()
@@ -151,48 +183,71 @@ priv fn open_rtp_cryptex(keys: SessionKeys, move packet: Vec<u8>, header: RtpHea
     let ext_offset = header.ext_offset
     let csrc_len = ext_offset - FIXED_HEADER_SIZE
 
-    // Build the restored 4-byte extension header with the original RFC 8285 profile ID.
-    let restored_ext: Vec<u8> = []
-    restored_ext.push_u16_be(restored_id)
-    restored_ext.push_bytes(packet[ext_offset + 2..ext_offset + 4])
-
-    // Authenticate and decrypt for AEAD profiles.
+    // Build the restored 4-byte extension header and authenticate/decrypt for AEAD profiles in place.
+    let restored_ext: [u8; 4] = [0u8; 4]
+    put_u16_be_arr(mut restored_ext, 0, restored_id)
+    restored_ext[2] = packet[ext_offset + 2]
+    restored_ext[3] = packet[ext_offset + 3]
     if is_aead(keys.profile) {
-        let aad: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4)
-        aad.push_bytes(packet[..FIXED_HEADER_SIZE])
-        aad.push_bytes(packet[ext_offset..ext_offset + 4])
-        let sealed: Vec<u8> = Vec.with_capacity_u8(csrc_len + (packet.len() - ext_offset - 4))
-        sealed.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
-        sealed.push_bytes(packet[ext_offset + 4..])
-        let plain = open(keys, header.ssrc, index, aad, sealed)?
-        let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + plain.len())
-        out.push_bytes(packet[..FIXED_HEADER_SIZE])
-        out.push_bytes(plain[..csrc_len])
-        out.push_bytes(restored_ext)
-        out.push_bytes(plain[csrc_len..])
-        return out
+        let wire_ext: [u8; 4] = [packet[ext_offset], packet[ext_offset + 1], packet[ext_offset + 2], packet[ext_offset + 3]]
+        let aad = cryptex_aad(packet[..FIXED_HEADER_SIZE], wire_ext)
+        shift_right_4(mut packet, FIXED_HEADER_SIZE, csrc_len)
+        let plain = open(keys, header.ssrc, index, aad, packet[FIXED_HEADER_SIZE + 4..])?
+        packet.truncate(FIXED_HEADER_SIZE)
+        packet.push_bytes(plain[..csrc_len])
+        packet.push_bytes(restored_ext)
+        packet.push_bytes(plain[csrc_len..])
+        return packet
     }
 
-    // Verify HMAC-SHA1 over the wire packet and rollover count.
+    // Verify HMAC-SHA1 over the wire packet and rollover count, then decrypt in place.
     let size = packet.len() - tag_size
-    let tag = packet[size..].to_vec()
+    let tag: [u8; 10] = [0u8; 10]
+    for i in 0..tag_size { tag[i] = packet[size + i] }
     packet.truncate(size)
     packet.push_u32_be((index >> 16).to_u32())
-    if !blood_crypto.constant_time_eq(tag, authenticate(keys, packet)?[..tag_size]) { fail .Refused }
+    if !blood_crypto.constant_time_eq(tag[..tag_size], authenticate(keys, packet)?[..tag_size]) { fail .Refused }
+    packet.truncate(size)
 
-    // Decrypt CSRCs, extension payload, and RTP payload with AES-CM.
-    let cipher: Vec<u8> = Vec.with_capacity_u8(csrc_len + (size - ext_offset - 4))
-    cipher.push_bytes(packet[FIXED_HEADER_SIZE..ext_offset])
-    cipher.push_bytes(packet[ext_offset + 4..size])
-    apply_stream(keys, header.ssrc, index, mut cipher[..])?
+    // Shift CSRCs right to form contiguous ciphertext, apply AES-CM in place, and restore wire order.
+    shift_right_4(mut packet, FIXED_HEADER_SIZE, csrc_len)
+    apply_stream(keys, header.ssrc, index, mut packet[FIXED_HEADER_SIZE + 4..size])?
+    shift_left_4(mut packet, FIXED_HEADER_SIZE, csrc_len)
+    write_ext4(mut packet, ext_offset, restored_ext)
+    packet
+}
 
-    // Reassemble the plaintext packet in wire order.
-    let out: Vec<u8> = Vec.with_capacity_u8(FIXED_HEADER_SIZE + 4 + cipher.len())
-    out.push_bytes(packet[..FIXED_HEADER_SIZE])
-    out.push_bytes(cipher[..csrc_len])
-    out.push_bytes(restored_ext)
-    out.push_bytes(cipher[csrc_len..])
-    out
+/// shift_right_4 moves len bytes at packet[from..from + len] four bytes to the right in reverse order.
+priv fn shift_right_4(mut packet: Vec<u8>, from: u64, len: u64) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        packet[from + i + 4] = packet[from + i]
+    }
+}
+
+/// shift_left_4 moves len bytes at packet[from + 4..from + 4 + len] four bytes to the left.
+priv fn shift_left_4(mut packet: Vec<u8>, from: u64, len: u64) {
+    for i in 0..len { packet[from + i] = packet[from + i + 4] }
+}
+
+/// write_ext4 writes a 4-byte extension header into packet at offset.
+priv fn write_ext4(mut packet: Vec<u8>, offset: u64, ext: [u8; 4]) {
+    for i in 0..4u64 { packet[offset + i] = ext[i] }
+}
+
+/// put_u16_be_arr writes a big-endian 16-bit integer into a 4-byte array at offset.
+priv fn put_u16_be_arr(mut out: [u8; 4], offset: u64, value: u16) {
+    out[offset] = (value >> 8).to_u8()
+    out[offset + 1] = (value & 255).to_u8()
+}
+
+/// cryptex_aad builds the 16-byte RFC 9335 AEAD associated data on the stack.
+priv fn cryptex_aad(fixed_header: [u8], wire_ext: [u8; 4]) -> [u8; 16] {
+    let aad: [u8; 16] = [0u8; 16]
+    for i in 0..12u64 { aad[i] = fixed_header[i] }
+    for i in 0..4u64 { aad[12 + i] = wire_ext[i] }
+    aad
 }
 
 /// seal_rtcp encrypts a compound behind its first header and appends the index and the code.
@@ -201,7 +256,8 @@ priv fn seal_rtcp(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, index: u32
     let size = packet.len()
     let word = index | RTCP_ENCRYPTED
     if is_aead(keys.profile) {
-        let sealed = seal(keys, ssrc, index.to_u64(), rtcp_associated(packet[..RTCP_HEADER_SIZE], word), packet[RTCP_HEADER_SIZE..size])?
+        let aad = rtcp_associated_fixed(packet[..RTCP_HEADER_SIZE], word)
+        let sealed = seal(keys, ssrc, index.to_u64(), aad, packet[RTCP_HEADER_SIZE..size])?
         packet.truncate(RTCP_HEADER_SIZE)
         packet.push_bytes(sealed)
         packet.push_u32_be(word)
@@ -242,13 +298,33 @@ priv fn open_rtcp(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, at: u64, w
 
 /// open_rtcp_aead opens a compound of an AEAD profile, where a readable one is associated data as a whole.
 priv fn open_rtcp_aead(keys: SessionKeys, move packet: Vec<u8>, ssrc: u32, at: u64, word: u32) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // A readable compound has only the code to open.
+    // Encrypted compounds have an 8-byte header that fits on the stack; readable ones authenticate the whole compound.
     let encrypted = word & RTCP_ENCRYPTED != 0
-    let start = if encrypted { RTCP_HEADER_SIZE } else { at - blood_crypto.AEAD_TAG_LENGTH }
-    let plain = open(keys, ssrc, (word & ~RTCP_ENCRYPTED).to_u64(), rtcp_associated(packet[..start], word), packet[start..at])?
+    let index = (word & ~RTCP_ENCRYPTED).to_u64()
+    if encrypted {
+        let aad = rtcp_associated_fixed(packet[..RTCP_HEADER_SIZE], word)
+        let plain = open(keys, ssrc, index, aad, packet[RTCP_HEADER_SIZE..at])?
+        packet.truncate(RTCP_HEADER_SIZE)
+        packet.push_bytes(plain)
+        return packet
+    }
+    let start = at - blood_crypto.AEAD_TAG_LENGTH
+    let plain = open(keys, ssrc, index, rtcp_associated(packet[..start], word), packet[start..at])?
     packet.truncate(start)
     packet.push_bytes(plain)
     packet
+}
+
+/// rtcp_associated_fixed returns the 12-byte authenticated header and index word of an encrypted RTCP compound.
+priv fn rtcp_associated_fixed(head: [u8], word: u32) -> [u8; 12] {
+    // Copy the 8-byte readable RTCP header and append the big-endian index word on the stack.
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { out[i] = head[i] }
+    out[8] = (word >> 24).to_u8()
+    out[9] = ((word >> 16) & 255).to_u8()
+    out[10] = ((word >> 8) & 255).to_u8()
+    out[11] = (word & 255).to_u8()
+    out
 }
 
 /// rtcp_associated returns the authenticated part of a compound with its index word.
@@ -261,7 +337,7 @@ priv fn rtcp_associated(head: [u8], word: u32) -> Vec<u8> {
 
 /// apply_stream encrypts or decrypts data in place in counter mode.
 priv fn apply_stream(keys: SessionKeys, ssrc: u32, index: u64, mut data: [u8]) needs { blood_crypto.Native } fails { Error } {
-    let counter = nonce(keys.salt, 2, ssrc, index, blood_crypto.AES_BLOCK_LENGTH)
+    let counter = ctr_nonce(keys.salt, ssrc, index)
     blood_crypto.aes128_ctr(keys.cipher_key, counter, mut data) catch { e => fail from_crypto(e) }
 }
 
@@ -272,24 +348,32 @@ priv fn authenticate(keys: SessionKeys, data: [u8]) -> Vec<u8> needs { blood_cry
 
 /// seal encrypts with an AEAD profile.
 priv fn seal(keys: SessionKeys, ssrc: u32, index: u64, associated: [u8], plain: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    let iv = nonce(keys.salt, 0, ssrc, index, blood_crypto.AEAD_NONCE_LENGTH)
+    let iv = aead_nonce(keys.salt, ssrc, index)
     aead(keys.profile).seal(keys.cipher_key, iv, associated, plain) catch { e => fail from_crypto(e) }
 }
 
 /// open decrypts with an AEAD profile.
 priv fn open(keys: SessionKeys, ssrc: u32, index: u64, associated: [u8], sealed: [u8]) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    let iv = nonce(keys.salt, 0, ssrc, index, blood_crypto.AEAD_NONCE_LENGTH)
+    let iv = aead_nonce(keys.salt, ssrc, index)
     aead(keys.profile).open(keys.cipher_key, iv, associated, sealed) catch { e => fail from_crypto(e) }
 }
 
-/// nonce mixes the stream and the 48-bit packet index into the salt.
-///
-/// RFC 3711 section 4.1.1 and RFC 7714 section 8.1 use the same layout, which starts 2 bytes later in counter mode.
-priv fn nonce(salt: [u8], shift: u64, ssrc: u32, index: u64, size: u64) -> Vec<u8> {
-    // The stream takes 4 bytes and the index the 6 behind them.
-    let out: Vec<u8> = Vec.filled(size, 0u8)
+/// aead_nonce builds the 12-byte RFC 7714 section 8.1 AEAD nonce on the stack.
+priv fn aead_nonce(salt: [u8], ssrc: u32, index: u64) -> [u8; 12] {
+    // Copy the 12-byte salt and XOR in the SSRC at byte 2 and the 48-bit index at byte 6.
+    let out: [u8; 12] = [0u8; 12]
     for i in 0..salt.len() { out[i] = salt[i] }
-    for i in 0..4u64 { out[shift + 2 + i] = out[shift + 2 + i] ^ ((ssrc >> (24 - 8 * i.to_u32())) & 255).to_u8() }
-    for i in 0..6u64 { out[shift + 6 + i] = out[shift + 6 + i] ^ ((index >> (40 - 8 * i)) & 255).to_u8() }
+    for i in 0..4u64 { out[2 + i] = out[2 + i] ^ ((ssrc >> (24 - 8 * i.to_u32())) & 255).to_u8() }
+    for i in 0..6u64 { out[6 + i] = out[6 + i] ^ ((index >> (40 - 8 * i)) & 255).to_u8() }
+    out
+}
+
+/// ctr_nonce builds the 16-byte RFC 3711 section 4.1.1 counter-mode IV on the stack.
+priv fn ctr_nonce(salt: [u8], ssrc: u32, index: u64) -> [u8; 16] {
+    // Copy the 14-byte salt and XOR in the SSRC at byte 4 and the 48-bit index at byte 8.
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..salt.len() { out[i] = salt[i] }
+    for i in 0..4u64 { out[4 + i] = out[4 + i] ^ ((ssrc >> (24 - 8 * i.to_u32())) & 255).to_u8() }
+    for i in 0..6u64 { out[8 + i] = out[8 + i] ^ ((index >> (40 - 8 * i)) & 255).to_u8() }
     out
 }

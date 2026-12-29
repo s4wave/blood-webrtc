@@ -40,15 +40,14 @@ pub enum Packet {
 pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
     // Each length leads to the next packet.
     if datagram.is_empty() { fail .Empty }
-    let packets: Vec<Packet> = []
+    let packets: Vec<Packet> = Vec.with_capacity(4)
     let statuses: u64 = 0
     let at: u64 = 0
     while at < datagram.len() {
-        // Limit the statuses of the whole datagram, because two bytes can expand to thousands.
+        // Limit the statuses of the whole datagram before expanding feedback chunks, because two bytes can expand to thousands.
         let frame = read_frame(datagram, at)?
-        let packet = read_packet(frame, datagram[at..frame.end], datagram[at + HEADER_SIZE..frame.body_end])?
+        let packet = read_packet(frame, datagram[at..frame.end], datagram[at + HEADER_SIZE..frame.body_end], MAX_STATUSES - statuses)?
         if packet is .TransportFeedback(f) { statuses += f.statuses.len() }
-        if statuses > MAX_STATUSES { fail .TooLong { kind: frame.kind } }
         packets.push(move packet)
         at = frame.end
     }
@@ -57,13 +56,13 @@ pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
 
 /// marshal writes packets one behind the other.
 pub fn marshal(packets: [Packet]) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(256)
     for p in packets { p.marshal_into(mut out)? }
     out.into_vec()
 }
 
 /// read_packet reads the body by the packet type and the feedback format.
-priv fn read_packet(frame: Frame, whole: [u8], body: [u8]) -> Packet fails { Error } {
+priv fn read_packet(frame: Frame, whole: [u8], body: [u8], status_budget: u64) -> Packet fails { Error } {
     match (frame.kind, frame.count) {
         (KIND_SENDER_REPORT, count) => .SenderReport(read_sender_report(body, count)?),
         (KIND_RECEIVER_REPORT, count) => .ReceiverReport(read_receiver_report(body, count)?),
@@ -73,7 +72,7 @@ priv fn read_packet(frame: Frame, whole: [u8], body: [u8]) -> Packet fails { Err
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBR) => .Tmmbr(read_tmmbr(body)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBN) => .Tmmbn(read_tmmbn(body)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_CCFB) => .CongestionControlFeedback(read_ccfb(body)?),
-        (KIND_TRANSPORT_FEEDBACK, FORMAT_TRANSPORT_WIDE) => .TransportFeedback(read_transport_feedback(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_TRANSPORT_WIDE) => .TransportFeedback(read_transport_feedback(body, status_budget)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_PICTURE_LOSS) => .PictureLoss(read_picture_loss(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_SLI) => .SliceLossIndication(read_slice_loss(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_FULL_INTRA) => .FullIntraRequest(read_full_intra_request(body)?),

@@ -91,7 +91,7 @@ priv fn read_xr_block(block_type: u8, type_specific: u8, data: [u8]) -> XrBlock 
         },
         XR_BLOCK_DLRR => {
             if data.len() % 12 != 0 { fail .InvalidPacket { kind: KIND_EXTENDED_REPORT } }
-            let items: Vec<DlrrItem> = []
+            let items: Vec<DlrrItem> = Vec.with_capacity(data.len() / 12)
             for i in 0..data.len() / 12 {
                 let offset = i * 12
                 items.push(DlrrItem {

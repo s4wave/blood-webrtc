@@ -12,9 +12,9 @@ pub struct Receiver {
     /// rtcp opens RTCP compounds.
     priv rtcp: SessionKeys
     /// rtp_windows holds the window of each RTP stream.
-    priv rtp_windows: std.BTreeMap<u32, ReplayWindow>
+    priv rtp_windows: Map<u32, ReplayWindow>
     /// rtcp_windows holds the window of each RTCP sender.
-    priv rtcp_windows: std.BTreeMap<u32, ReplayWindow>
+    priv rtcp_windows: Map<u32, ReplayWindow>
 }
 
 /// new derives the session keys of a direction from its master key and salt with default options.
@@ -28,7 +28,7 @@ pub fn Receiver.new_with_config(
 ) -> Receiver needs { blood_crypto.Native } fails { Error } {
     Receiver {
         config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
-        rtp_windows: std.BTreeMap.new(), rtcp_windows: std.BTreeMap.new(),
+        rtp_windows: Map.new(), rtcp_windows: Map.new(),
     }
 }
 
@@ -45,19 +45,28 @@ pub fn Receiver.cleanse(mut r: Receiver) needs { blood_crypto.Native } {
 pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     // Find the index and refuse a replay before any cryptography unless replay protection is disabled.
     let header = read_header(packet)?
-    let known = r.rtp_windows.get_cloned(header.ssrc)
-    let index = if known is .Some(window) { estimate_index(window.highest, header.sequence) } else { header.sequence.to_u64() }
+    let slot = r.rtp_windows.index_of_opt(header.ssrc)
+    let index = if slot is .Some(at) {
+        estimate_index(r.rtp_windows.values_view()[at].highest, header.sequence)
+    } else {
+        header.sequence.to_u64()
+    }
     if index > MAX_RTP_INDEX { fail .KeyExhausted }
-    if !r.config.disable_srtp_replay_protection && known is .Some(window) && !is_new(window, index) { fail .Replayed }
+    if !r.config.disable_srtp_replay_protection && slot is .Some(at) && !is_new(r.rtp_windows.values_view()[at], index) { fail .Replayed }
 
-    // Remember only an authentic packet.
+    // Remember only an authentic packet, updating an existing window in place.
     let plain = if r.config.cryptex {
         open_rtp_cryptex(r.rtp, move packet, header, index)?
     } else {
         open_rtp(r.rtp, move packet, header, index)?
     }
-    let window_size = if r.config.disable_srtp_replay_protection { 64 } else { r.config.srtp_replay_protection_window }
-    r.rtp_windows.insert(header.ssrc, recorded(move known, index, window_size))
+    if slot is .Some(at) {
+        let windows = r.rtp_windows.values_view_mut()
+        record(mut windows[at], index)
+    } else {
+        let window_size = if r.config.disable_srtp_replay_protection { 64 } else { r.config.srtp_replay_protection_window }
+        r.rtp_windows.insert(header.ssrc, new_window_with_size(index, window_size))
+    }
     plain
 }
 
@@ -65,22 +74,20 @@ pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs
 pub fn Receiver.open_rtcp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     // The packet states its index.
     let ssrc = read_rtcp_ssrc(packet)?
-    let at = rtcp_index_offset(r.rtcp.profile, packet)?
-    let word = std.bytes.load_u32_be(packet, at)
+    let at_offset = rtcp_index_offset(r.rtcp.profile, packet)?
+    let word = std.bytes.load_u32_be(packet, at_offset)
     let index = (word & ~RTCP_ENCRYPTED).to_u64()
-    let known = r.rtcp_windows.get_cloned(ssrc)
-    if !r.config.disable_srtcp_replay_protection && known is .Some(window) && !is_new(window, index) { fail .Replayed }
+    let slot = r.rtcp_windows.index_of_opt(ssrc)
+    if !r.config.disable_srtcp_replay_protection && slot is .Some(at) && !is_new(r.rtcp_windows.values_view()[at], index) { fail .Replayed }
 
-    // Remember only an authentic compound.
-    let plain = open_rtcp(r.rtcp, move packet, ssrc, at, word)?
-    let window_size = if r.config.disable_srtcp_replay_protection { 64 } else { r.config.srtcp_replay_protection_window }
-    r.rtcp_windows.insert(ssrc, recorded(move known, index, window_size))
+    // Remember only an authentic compound, updating an existing window in place.
+    let plain = open_rtcp(r.rtcp, move packet, ssrc, at_offset, word)?
+    if slot is .Some(at) {
+        let windows = r.rtcp_windows.values_view_mut()
+        record(mut windows[at], index)
+    } else {
+        let window_size = if r.config.disable_srtcp_replay_protection { 64 } else { r.config.srtcp_replay_protection_window }
+        r.rtcp_windows.insert(ssrc, new_window_with_size(index, window_size))
+    }
     plain
-}
-
-/// recorded returns the window of a stream after one more authentic packet.
-priv fn recorded(move known: Option<ReplayWindow>, index: u64, size: u64) -> ReplayWindow {
-    let .Some(window) = move known else { return new_window_with_size(index, size) }
-    record(mut window, index)
-    move window
 }

@@ -138,3 +138,19 @@ test "zero-length run status chunk in transport feedback is rejected" {
     ]
     assert (try unmarshal(bytes)).err() == .Some(.InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK })
 }
+
+test "truncated run-length amplification feedback fails before allocating statuses" {
+    // 8 RLE chunks claiming 8191 small-delta packets each (65535 total) with zero delta bytes following.
+    let bytes: Vec<u8> = [
+        0x8f, 0xcd, 0x00, 0x08,
+        0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x02,
+        0x00, 0x01, 0xff, 0xff,
+        0x00, 0x00, 0x00, 0x01,
+        0x3f, 0xff, 0x3f, 0xff, 0x3f, 0xff, 0x3f, 0xff,
+        0x3f, 0xff, 0x3f, 0xff, 0x3f, 0xff, 0x3f, 0xff,
+    ]
+    let before = std.perf.heap_bytes()
+    assert (try unmarshal(bytes)).err() == .Some(.UnexpectedEnd)
+    assert std.perf.heap_bytes() - before < 4096
+}

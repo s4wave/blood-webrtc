@@ -48,8 +48,8 @@ priv enum After {
 
 /// unmarshal parses a session description, accepting lines that end with LF or CRLF.
 pub fn Session.unmarshal(text: str) -> Session fails { Error } {
-    // Start from an empty description.
-    let lexer = new_lexer(text)
+    // Start from an empty description without copying the input string.
+    let at: u64 = 0
     let session = Session {
         origin: Origin { username: "", session_id: 0, session_version: 0, network_type: "", address_type: "", unicast_address: "" }
         name: ""
@@ -57,13 +57,13 @@ pub fn Session.unmarshal(text: str) -> Session fails { Error } {
 
     // Read lines until the text ends, checking each against the line before it.
     let after = After.Start
-    while read_type(mut lexer)? is .Some(key) {
-        if !may_follow(after, key) { fail .Syntax { at: lexer.at - 1 } }
+    while read_type(text, mut at)? is .Some(key) {
+        if !may_follow(after, key) { fail .Syntax { at: at - 1 } }
         if after is .Media || key == 'm' {
-            read_media_line(mut lexer, mut session, key)?
+            read_media_line(text, mut at, mut session, key)?
             after = .Media
         } else {
-            after = read_session_line(mut lexer, mut session, key)?
+            after = read_session_line(text, mut at, mut session, key)?
         }
     }
     session
@@ -99,133 +99,133 @@ priv fn may_follow(after: After, key: u8) -> bool {
 }
 
 /// read_session_line reads the value of a session level line and returns the state after it.
-priv fn read_session_line(mut l: Lexer, mut s: Session, key: u8) -> After fails { Error } {
+priv fn read_session_line(text: str, mut at: u64, mut s: Session, key: u8) -> After fails { Error } {
     match key {
         'v' => {
-            s.version = read_version(mut l)?
+            s.version = read_version(text, mut at)?
             .Version
         },
         'o' => {
-            s.origin = read_origin(mut l)?
+            s.origin = read_origin(text, mut at)?
             .Origin
         },
         's' => {
-            s.name = read_line(mut l)?
+            s.name = read_line(text, mut at)?
             .Name
         },
         'i' => {
-            s.information = .Some(read_line(mut l)?)
+            s.information = .Some(read_line(text, mut at)?)
             .Information
         },
         'u' => {
-            let uri = read_line(mut l)?
+            let uri = read_line(text, mut at)?
             check_uri(uri)?
             s.uri = .Some(move uri)
             .Uri
         },
         'e' => {
-            s.email = .Some(read_line(mut l)?)
+            s.email = .Some(read_line(text, mut at)?)
             .Email
         },
         'p' => {
-            s.phone = .Some(read_line(mut l)?)
+            s.phone = .Some(read_line(text, mut at)?)
             .Phone
         },
         'c' => {
-            s.connection = .Some(read_connection(mut l)?)
+            s.connection = .Some(read_connection(text, mut at)?)
             .Connection
         },
         'b' => {
-            s.bandwidths.push(read_bandwidth(mut l)?)
+            s.bandwidths.push(read_bandwidth(text, mut at)?)
             .Connection
         },
         't' => {
-            s.times.push(read_time(mut l)?)
+            s.times.push(read_time(text, mut at)?)
             .Time
         },
         'r' => {
-            let repeat = read_repeat(mut l)?
+            let repeat = read_repeat(text, mut at)?
             let last = s.times.len() - 1
             s.times[last].repeats.push(move repeat)
             .Time
         },
         'z' => {
-            s.time_zones = read_time_zones(mut l)?
+            s.time_zones = read_time_zones(text, mut at)?
             .Zones
         },
         'k' => {
-            s.encryption_key = .Some(read_line(mut l)?)
+            s.encryption_key = .Some(read_line(text, mut at)?)
             .Attribute
         },
         _ => {
-            s.attributes.push(read_attribute(mut l)?)
+            s.attributes.push(read_attribute(text, mut at)?)
             .Attribute
         },
     }
 }
 
 /// read_media_line reads a line of the media section, where "m=" starts a new one.
-priv fn read_media_line(mut l: Lexer, mut s: Session, key: u8) fails { Error } {
+priv fn read_media_line(text: str, mut at: u64, mut s: Session, key: u8) fails { Error } {
     // Start a section.
     if key == 'm' {
-        s.media.push(read_media(mut l)?)
+        s.media.push(read_media(text, mut at)?)
         return
     }
 
     // Add the line to the last section.
     let last = s.media.len() - 1
     match key {
-        'i' => { s.media[last].title = .Some(read_line(mut l)?) },
-        'c' => { s.media[last].connection = .Some(read_connection(mut l)?) },
-        'b' => { s.media[last].bandwidths.push(read_bandwidth(mut l)?) },
-        'k' => { s.media[last].encryption_key = .Some(read_line(mut l)?) },
-        _ => { s.media[last].attributes.push(read_attribute(mut l)?) },
+        'i' => { s.media[last].title = .Some(read_line(text, mut at)?) },
+        'c' => { s.media[last].connection = .Some(read_connection(text, mut at)?) },
+        'b' => { s.media[last].bandwidths.push(read_bandwidth(text, mut at)?) },
+        'k' => { s.media[last].encryption_key = .Some(read_line(text, mut at)?) },
+        _ => { s.media[last].attributes.push(read_attribute(text, mut at)?) },
     }
 }
 
 /// read_version reads the protocol version, which JSEP requires to be zero.
-priv fn read_version(mut l: Lexer) -> u64 fails { Error } {
-    let version = read_number(mut l)?
+priv fn read_version(text: str, mut at: u64) -> u64 fails { Error } {
+    let version = read_number(text, mut at)?
     if version != 0 { fail .InvalidValue("$version") }
     version
 }
 
 /// read_origin reads the "o=" line and fills in an address that some cameras leave out.
-priv fn read_origin(mut l: Lexer) -> Origin fails { Error } {
+priv fn read_origin(text: str, mut at: u64) -> Origin fails { Error } {
     // Read the fields that every origin has.
-    let username = read_field(mut l)?
-    let session_id = read_number(mut l)?
-    let session_version = read_number(mut l)?
-    let network_type = read_network_type(mut l)?
+    let username = read_field(text, mut at)?
+    let session_id = read_number(text, mut at)?
+    let session_version = read_number(text, mut at)?
+    let network_type = read_network_type(text, mut at)?
 
     // Infer a missing address type and address.
-    let stated_type = read_field(mut l)?
-    let address_type = if stated_type.is_empty() { "IP4" } else { stated_type }
+    let (type_start, type_end) = read_field_span(text, mut at)?
+    let address_type = if type_start == type_end { "IP4" } else { text[type_start..type_end].clone() }
     check_address_type(address_type)?
-    let stated_address = read_field(mut l)?
+    let (addr_start, addr_end) = read_field_span(text, mut at)?
     let any_address = if address_type == "IP6" { "::" } else { "0.0.0.0" }
-    let unicast_address = if stated_address.is_empty() { any_address } else { stated_address }
+    let unicast_address = if addr_start == addr_end { any_address } else { text[addr_start..addr_end].clone() }
     Origin { username, session_id, session_version, network_type, address_type, unicast_address }
 }
 
 /// read_connection reads the value of a "c=" line.
-priv fn read_connection(mut l: Lexer) -> Connection fails { Error } {
+priv fn read_connection(text: str, mut at: u64) -> Connection fails { Error } {
     // Check the registered types.
-    let network_type = read_network_type(mut l)?
-    let address_type = read_field(mut l)?
+    let network_type = read_network_type(text, mut at)?
+    let address_type = read_field(text, mut at)?
     check_address_type(address_type)?
 
     // Keep the address token whole.
-    let token = read_field(mut l)?
-    let address: Option<Address> = if token.is_empty() { .None } else { .Some(Address { address: move token }) }
+    let (tok_start, tok_end) = read_field_span(text, mut at)?
+    let address: Option<Address> = if tok_start == tok_end { .None } else { .Some(Address { address: text[tok_start..tok_end].clone() }) }
     Connection { network_type, address_type, address: move address }
 }
 
 /// read_network_type reads the network type, for which only IN is registered.
-priv fn read_network_type(mut l: Lexer) -> str fails { Error } {
-    let network_type = read_field(mut l)?
-    if network_type != "IN" { fail .InvalidValue(move network_type) }
-    network_type
+priv fn read_network_type(text: str, mut at: u64) -> str fails { Error } {
+    let (start, end) = read_field_span(text, mut at)?
+    if !span_equals(text, start, end, "IN") { fail .InvalidValue(text[start..end].clone()) }
+    "IN"
 }
 
 /// check_address_type rejects an unregistered address type.
@@ -234,99 +234,117 @@ priv fn check_address_type(address_type: str) fails { Error } {
 }
 
 /// read_bandwidth reads the value of a "b=" line.
-priv fn read_bandwidth(mut l: Lexer) -> Bandwidth fails { Error } {
-    // Split the type from the number.
-    let line = read_line(mut l)?
-    let parts = line.split(":")
-    if parts.len() != 2 { fail .InvalidValue(move line) }
+priv fn read_bandwidth(text: str, mut at: u64) -> Bandwidth fails { Error } {
+    // Split the type from the number in place without allocating the whole line or a split vector.
+    let (start, stop) = read_line_span(text, mut at)?
+    let colon = std.text.find_byte_in(text, start, stop, ':')
+    if colon >= stop || std.text.find_byte_in(text, colon + 1, stop, ':') < stop { fail .InvalidValue(text[start..stop].clone()) }
 
     // Accept registered types and experimental ones.
-    let experimental = parts[0].starts_with("X-")
-    if !experimental && !contains(BANDWIDTH_KINDS, parts[0]) { fail .InvalidValue(move line) }
-    let kind = if experimental { parts[0][2..].clone() } else { parts[0].clone() }
-    Bandwidth { experimental, kind: move kind, value: parse_unsigned(parts[1])? }
+    let experimental = colon - start >= 2 && text.byte(start) == 'X' && text.byte(start + 1) == '-'
+    if !experimental && !contains_span(BANDWIDTH_KINDS, text, start, colon) { fail .InvalidValue(text[start..stop].clone()) }
+    let kind = if experimental { text[start + 2..colon].clone() } else { text[start..colon].clone() }
+    Bandwidth { experimental, kind: move kind, value: parse_unsigned_span(text, colon + 1, stop)? }
 }
 
 /// read_time reads the value of a "t=" line.
-priv fn read_time(mut l: Lexer) -> TimeDescription fails { Error } {
-    let start = read_number(mut l)?
-    let stop = read_number(mut l)?
+priv fn read_time(text: str, mut at: u64) -> TimeDescription fails { Error } {
+    let start = read_number(text, mut at)?
+    let stop = read_number(text, mut at)?
     TimeDescription { start, stop }
 }
 
 /// read_repeat reads the value of an "r=" line.
-priv fn read_repeat(mut l: Lexer) -> RepeatTime fails { Error } {
+priv fn read_repeat(text: str, mut at: u64) -> RepeatTime fails { Error } {
     // The interval and duration are required.
-    let interval = parse_duration(read_field(mut l)?)?
-    let duration = parse_duration(read_field(mut l)?)?
+    let interval = parse_duration(read_field(text, mut at)?)?
+    let duration = parse_duration(read_field(text, mut at)?)?
 
     // The offsets run to the end of the line.
     let offsets: Vec<i64> = []
     loop {
-        let field = read_field(mut l)?
-        if field.is_empty() { break }
-        offsets.push(parse_duration(field)?)
+        let (f_start, f_end) = read_field_span(text, mut at)?
+        if f_start == f_end { break }
+        offsets.push(parse_duration(text[f_start..f_end].clone())?)
     }
     RepeatTime { interval, duration, offsets: move offsets }
 }
 
 /// read_time_zones reads the pairs of a "z=" line.
-priv fn read_time_zones(mut l: Lexer) -> Vec<TimeZone> fails { Error } {
+priv fn read_time_zones(text: str, mut at: u64) -> Vec<TimeZone> fails { Error } {
     let zones: Vec<TimeZone> = []
     loop {
-        let at = read_number(mut l)?
-        let offset = read_field(mut l)?
-        if offset.is_empty() { break }
-        zones.push(TimeZone { at, offset: parse_duration(offset)? })
+        let time_at = read_number(text, mut at)?
+        let (o_start, o_end) = read_field_span(text, mut at)?
+        if o_start == o_end { break }
+        zones.push(TimeZone { at: time_at, offset: parse_duration(text[o_start..o_end].clone())? })
     }
     zones
 }
 
 /// read_attribute reads the value of an "a=" line and splits it at the first colon.
-priv fn read_attribute(mut l: Lexer) -> Attribute fails { Error } {
+priv fn read_attribute(text: str, mut at: u64) -> Attribute fails { Error } {
     // A line without a colon, or that starts with one, is a property.
-    let line = read_line(mut l)?
-    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
-    if colon == 0 || colon >= line.len() { return Attribute { key: move line } }
+    let (start, stop) = read_line_span(text, mut at)?
+    let colon = std.text.find_byte_in(text, start, stop, ':')
+    if colon == start || colon >= stop { return Attribute { key: text[start..stop].clone() } }
 
-    // Split a value attribute around the colon.
-    let key = line[..colon].clone()
-    let value = line[colon + 1..].clone()
-    Attribute { key: move key, value: move value }
+    // Slice key and value directly from the input text without an intermediate line copy.
+    Attribute { key: text[start..colon].clone(), value: text[colon + 1..stop].clone() }
 }
 
 /// read_media reads the value of an "m=" line.
-priv fn read_media(mut l: Lexer) -> Media fails { Error } {
-    // Read the media type and port.
-    let kind = read_field(mut l)?
-    if !contains(MEDIA_KINDS, kind) { fail .InvalidValue(move kind) }
-    let ports = read_field(mut l)?.split("/")
-    let port = parse_port(ports[0])?
-    let port_count: Option<u64> = if ports.len() > 1 { .Some(parse_unsigned(ports[1])?) } else { .None }
+priv fn read_media(text: str, mut at: u64) -> Media fails { Error } {
+    // Read the media type and port without splitting into temporary vectors.
+    let (k_start, k_end) = read_field_span(text, mut at)?
+    if !contains_span(MEDIA_KINDS, text, k_start, k_end) { fail .InvalidValue(text[k_start..k_end].clone()) }
+    let kind = text[k_start..k_end].clone()
+    let (p_start, p_end) = read_field_span(text, mut at)?
+    let slash = std.text.find_byte_in(text, p_start, p_end, '/')
+    let port = parse_port_span(text, p_start, std.num.min(slash, p_end))?
+    let port_count: Option<u64> = if slash < p_end { .Some(parse_unsigned_span(text, slash + 1, p_end)?) } else { .None }
 
-    // Check each part of the protocol.
-    let protocol = read_field(mut l)?
-    let protocols = protocol.split("/")
-    for part in protocols {
-        if !contains(PROTOCOLS, part) { fail .InvalidValue(move protocol) }
-    }
+    // Check each slash-separated part of the protocol.
+    let (pr_start, pr_end) = read_field_span(text, mut at)?
+    let protocols = parse_protocols(text, pr_start, pr_end)?
 
     // The formats run to the end of the line.
-    let formats: Vec<str> = []
+    let formats: Vec<str> = Vec.with_capacity(4)
     loop {
-        let format = read_field(mut l)?
-        if format.is_empty() { break }
-        formats.push(move format)
+        let (f_start, f_end) = read_field_span(text, mut at)?
+        if f_start == f_end { break }
+        formats.push(text[f_start..f_end].clone())
     }
     Media { kind: move kind, port, port_count, protocols: move protocols, formats: move formats }
 }
 
-/// parse_port returns a transport port.
-priv fn parse_port(field: str) -> u16 fails { Error } {
-    let parsed: Option<u64> = try std.num.parse_u64(field)
-    let .Some(port) = parsed else { fail .InvalidPort(field.clone()) }
-    if port > 65535 { fail .InvalidPort(field.clone()) }
-    port.to_u16()
+/// parse_protocols splits and validates a slash-separated media transport protocol span.
+priv fn parse_protocols(text: str, start: u64, end: u64) -> Vec<str> fails { Error } {
+    let protocols: Vec<str> = Vec.with_capacity(4)
+    let pos = start
+    loop {
+        let slash = std.text.find_byte_in(text, pos, end, '/')
+        let seg_end = std.num.min(slash, end)
+        if !contains_span(PROTOCOLS, text, pos, seg_end) { fail .InvalidValue(text[start..end].clone()) }
+        protocols.push(text[pos..seg_end].clone())
+        if slash >= end { break }
+        pos = slash + 1
+    }
+    protocols
+}
+
+/// parse_port_span returns a transport port from text[start..end] without allocating.
+priv fn parse_port_span(text: str, start: u64, end: u64) -> u16 fails { Error } {
+    // Reject empty, non-numeric, or out-of-range port spans.
+    if start >= end { fail .InvalidPort(text[start..end].clone()) }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) { fail .InvalidPort(text[start..end].clone()) }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 65535 { fail .InvalidPort(text[start..end].clone()) }
+    }
+    acc.to_u16()
 }
 
 /// parse_duration returns a number of seconds, where a final d, h, m or s states the unit.
@@ -352,10 +370,10 @@ priv fn parse_duration(field: str) -> i64 fails { Error } {
     }
 }
 
-/// contains reports whether the list holds the text.
-priv fn contains(list: [str], text: str) -> bool {
+/// contains_span reports whether the list holds a string equal to text[start..end].
+priv fn contains_span(list: [str], text: str, start: u64, end: u64) -> bool {
     for entry in list {
-        if entry == text { return true }
+        if span_equals(text, start, end, entry) { return true }
     }
     false
 }

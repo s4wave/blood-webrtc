@@ -40,10 +40,14 @@ priv fn is_new(w: ReplayWindow, index: u64) -> bool {
 
 /// record stores an authentic packet, for which is_new held.
 priv fn record(mut w: ReplayWindow, index: u64) {
-    // Forget the indexes that the window leaves behind.
+    // Forget the indexes that the window leaves behind, clearing whole words when the whole window shifts.
     if index > w.highest {
-        let steps = std.num.min(index - w.highest, w.size)
-        for i in 0..steps { mark(mut w, index - i, false) }
+        let delta = index - w.highest
+        if delta >= w.size {
+            for i in 0..w.seen.len() { w.seen[i] = 0 }
+        } else {
+            for i in 0..delta { mark(mut w, index - i, false) }
+        }
         w.highest = index
     }
     mark(mut w, index, true)

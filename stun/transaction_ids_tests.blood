@@ -20,5 +20,7 @@ test "transaction identifiers repeat for one seed and never within it" {
             assert seen.insert(id[0..12].to_vec())
         }
         assert ids.next_u64()? == same.next_u64()?
+        ids.cleanse()
+        assert ids.seed.all({ b => b == 0 })
     }
 }

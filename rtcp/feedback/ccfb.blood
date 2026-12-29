@@ -97,7 +97,7 @@ priv fn read_ccfb(body: [u8]) -> CongestionControlFeedback fails { Error } {
         let padded = num_reports + (num_reports % 2)
         if end - (at + 8) < padded * 2 { fail .UnexpectedEnd }
 
-        let metrics: Vec<CcfbMetric> = []
+        let metrics: Vec<CcfbMetric> = Vec.with_capacity(num_reports)
         for i in 0..num_reports {
             let word = std.bytes.load_u16_be(body, at + 8 + i * 2)
             let received = (word & 0x8000) != 0

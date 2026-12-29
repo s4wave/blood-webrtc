@@ -108,16 +108,15 @@ priv fn response(request: stun.Message, class: stun.Class) -> stun.Message {
     stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class }, id)
 }
 
-/// be32 returns a number in network order.
-priv fn be32(value: u32) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(4)
-    out.push_u32_be(value)
-    out.into_vec()
+/// be32 returns a number in network order on the stack.
+priv fn be32(value: u32) -> [u8; 4] {
+    [(value >> 24).to_u8(), ((value >> 16) & 255).to_u8(), ((value >> 8) & 255).to_u8(), (value & 255).to_u8()]
 }
 
-/// be64 returns a number in network order.
-priv fn be64(value: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(8)
-    out.push_u64_be(value)
-    out.into_vec()
+/// be64 returns a number in network order on the stack.
+priv fn be64(value: u64) -> [u8; 8] {
+    [
+        (value >> 56).to_u8(), ((value >> 48) & 255).to_u8(), ((value >> 40) & 255).to_u8(), ((value >> 32) & 255).to_u8(),
+        ((value >> 24) & 255).to_u8(), ((value >> 16) & 255).to_u8(), ((value >> 8) & 255).to_u8(), (value & 255).to_u8(),
+    ]
 }

@@ -9,7 +9,9 @@ priv const FAMILY_V6: u8 = 2
 
 /// add_address appends an attribute with the address in the clear, such as MAPPED-ADDRESS.
 pub fn Message.add_address(mut m: Message, kind: u16, address: std.sys.SocketAddr) fails { Error } {
-    m.add(kind, encode_address(address))?
+    let value: [u8; 20] = [0u8; 20]
+    let len = encode_address_into(address, mut value)
+    m.add(kind, value[..len])?
 }
 
 /// address reads an attribute with the address in the clear.
@@ -19,39 +21,52 @@ pub fn Message.address(m: Message, kind: u16) -> std.sys.SocketAddr fails { Erro
 
 /// add_xor_address appends an attribute with the masked address, such as XOR-MAPPED-ADDRESS.
 pub fn Message.add_xor_address(mut m: Message, kind: u16, address: std.sys.SocketAddr) fails { Error } {
-    let value = encode_address(address)
-    mask(mut value, m.bytes())
-    m.add(kind, value)?
+    let value: [u8; 20] = [0u8; 20]
+    let len = encode_address_into(address, mut value)
+    mask_arr(mut value, len, m.bytes())
+    m.add(kind, value[..len])?
 }
 
 /// xor_address reads an attribute with the masked address.
 pub fn Message.xor_address(m: Message, kind: u16) -> std.sys.SocketAddr fails { Error } {
-    // Refuse a value of any other size before copying it.
+    // Refuse a value of any other size before copying it onto the stack.
     let masked = m.get(kind)?
-    if masked.len() != 8 && masked.len() != 20 { fail .InvalidAttribute { kind } }
-    let value = masked.to_vec()
-    mask(mut value, m.bytes())
-    decode_address(kind, value)?
+    let len = masked.len()
+    if len != 8 && len != 20 { fail .InvalidAttribute { kind } }
+    let value: [u8; 20] = [0u8; 20]
+    for i in 0..len { value[i] = masked[i] }
+    mask_arr(mut value, len, m.bytes())
+    decode_address(kind, value[..len])?
 }
 
-/// encode_address returns the unmasked value and writes an IPv4 address that is mapped into IPv6 as IPv4.
-priv fn encode_address(address: std.sys.SocketAddr) -> Vec<u8> {
+/// encode_address_into writes the unmasked address into out and returns its byte length (8 or 20).
+priv fn encode_address_into(address: std.sys.SocketAddr, mut out: [u8; 20]) -> u64 {
     // Write the reserved byte, the family and the port.
-    let value = std.bytes.Bytes.with_capacity(20)
     let mapped = mapped_v4(address)
-    value.push_byte(0)
-    value.push_byte(if address.is_v4() || mapped { FAMILY_V4 } else { FAMILY_V6 })
-    value.push_u16_be(address.port())
+    let port = address.port()
+    out[0] = 0
+    out[1] = if address.is_v4() || mapped { FAMILY_V4 } else { FAMILY_V6 }
+    out[2] = (port >> 8).to_u8()
+    out[3] = (port & 255).to_u8()
 
     // Write the address in network order.
     match address.ip() {
-        .V4(ip) => value.push_bytes(ip.octets()),
+        .V4(ip) => {
+            let octets = ip.octets()
+            for i in 0..4u64 { out[4 + i] = octets[i] }
+            8
+        }
         .V6(ip) => {
             let octets = ip.octets()
-            value.push_bytes(if mapped { octets[12..16] } else { octets[0..16] })
+            if mapped {
+                for i in 0..4u64 { out[4 + i] = octets[12 + i] }
+                8
+            } else {
+                for i in 0..16u64 { out[4 + i] = octets[i] }
+                20
+            }
         }
     }
-    value.into_vec()
 }
 
 /// decode_address reads an unmasked value and ignores its first byte, as RFC 8489 section 14.1 requires.
@@ -70,11 +85,11 @@ priv fn decode_address(kind: u16, value: [u8]) -> std.sys.SocketAddr fails { Err
     std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
 }
 
-/// mask applies the XOR of RFC 8489 section 14.2 to the port and address, and undoes it when applied again.
-priv fn mask(mut value: Vec<u8>, message: [u8]) {
+/// mask_arr applies the XOR of RFC 8489 section 14.2 to the port and address on a stack buffer.
+priv fn mask_arr(mut value: [u8; 20], len: u64, message: [u8]) {
     // The port and the address both start at the magic cookie, which the transaction identifier follows.
-    for i in 2..std.num.min(value.len(), 4) { value[i] = value[i] ^ message[i + 2] }
-    for i in 4..std.num.min(value.len(), 20) { value[i] = value[i] ^ message[i] }
+    for i in 2..std.num.min(len, 4) { value[i] = value[i] ^ message[i + 2] }
+    for i in 4..std.num.min(len, 20) { value[i] = value[i] ^ message[i] }
 }
 
 /// mapped_v4 reports whether an IPv6 address stands for an IPv4 address.

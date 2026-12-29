@@ -30,10 +30,18 @@ pub fn TransactionIds.next_u64(mut ids: TransactionIds) -> u64 needs { blood_cry
     std.bytes.load_u64_be(ids.derive()?, 0)
 }
 
+/// cleanse overwrites the secret derivation seed in memory with zeros.
+pub fn TransactionIds.cleanse(mut ids: TransactionIds) needs { blood_crypto.Native } {
+    blood_crypto.cleanse(mut ids.seed[..])
+}
+
 /// derive returns the HMAC of a counter that never repeats.
 priv fn TransactionIds.derive(mut ids: TransactionIds) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    let counter = std.bytes.Bytes.with_capacity(8)
-    counter.push_u64_be(ids.count)
+    let n = ids.count
     ids.count += 1
-    blood_crypto.hmac_sha1(ids.seed, counter.view_of()) ?? fail .IntegrityUnavailable
+    let counter: [u8; 8] = [
+        (n >> 56).to_u8(), ((n >> 48) & 255).to_u8(), ((n >> 40) & 255).to_u8(), ((n >> 32) & 255).to_u8(),
+        ((n >> 24) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8(),
+    ]
+    blood_crypto.hmac_sha1(ids.seed, counter) ?? fail .IntegrityUnavailable
 }

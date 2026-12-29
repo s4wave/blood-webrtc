@@ -60,20 +60,74 @@ pub fn Router.learn(mut r: Router, remote: std.sys.SocketAddr, agent: u64) {
 /// apart, as when two agents ask one server. Data carries no name and goes to the agent that learned the address last.
 pub fn Router.receivers(r: Router, from: std.sys.SocketAddr, packet: [u8]) -> Vec<u64> {
     // The name counts even when another agent has used the address before.
-    if request_ufrag(packet) is .Some(ufrag) {
-        return if r.fragments.lookup(ufrag) is .Some(agent) { [agent] } else { [] }
+    if request_ufrag_range(packet) is .Some((start, end)) {
+        return if r.fragments.lookup_bytes(packet[start..end]) is .Some(agent) { [agent] } else { [] }
     }
     let .Some(owners) = r.owners.get_view(from) else { return [] }
     let first: u64 = if stun.is_message(packet) { 0 } else { owners.len() - 1 }
     owners[first..owners.len()].to_vec()
 }
 
+/// for_each_receiver visits each agent expecting packet without allocating an intermediate list.
+pub fn Router.for_each_receiver(r: Router, from: std.sys.SocketAddr, packet: [u8], f: |u64| -> ()) {
+    // Connectivity checks route directly by their local username fragment.
+    if request_ufrag_range(packet) is .Some((start, end)) {
+        if r.fragments.lookup_bytes(packet[start..end]) is .Some(agent) { f(agent) }
+        return
+    }
+
+    // STUN responses fan out to all agents sharing the remote address; data goes to the latest owner.
+    let .Some(owners) = r.owners.get_view(from) else { return }
+    let first: u64 = if stun.is_message(packet) { 0 } else { owners.len() - 1 }
+    for id in owners[first..owners.len()] { f(id) }
+}
+
 /// request_ufrag returns the receiver's username fragment of a connectivity check, or none for any other packet.
 pub fn request_ufrag(packet: [u8]) -> Option<str> {
-    // Data packets are the common case and end here.
+    let .Some((start, end)) = request_ufrag_range(packet) else { return .None }
+    (try std.text.from_utf8_slice(packet[start..end])).ok()
+}
+
+/// request_ufrag_range returns the byte span of the receiver's username fragment in a STUN Binding request without copying.
+priv fn request_ufrag_range(packet: [u8]) -> Option<(u64, u64)> {
+    // Data packets are the common case and end immediately.
     if !stun.is_message(packet) || packet[0] != 0 || packet[1] != 1 { return .None }
-    let .Ok(message) = try stun.Message.decode(packet) else { return .None }
-    let .Ok(username) = try message.text(stun.ATTR_USERNAME) else { return .None }
-    let .Ok(colon) = try username.find(":") else { return .None }
-    .Some(username[0..colon].clone())
+    let end = stun.HEADER_SIZE + std.bytes.load_u16_be(packet, 2).to_u64()
+    if packet.len() < end { return .None }
+
+    // Walk STUN attributes in wire order, ignoring any attributes that appear after integrity or fingerprint.
+    let at = stun.HEADER_SIZE
+    let ufrag: Option<(u64, u64)> = .None
+    let locked = false
+    while at < end {
+        if end - at < stun.ATTRIBUTE_HEADER_SIZE { return .None }
+        let kind = std.bytes.load_u16_be(packet, at)
+        let len = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        let val_start = at + stun.ATTRIBUTE_HEADER_SIZE
+        let next = val_start + ((len + 3) & ~3u64)
+        if next > end { return .None }
+        if !locked && kind == stun.ATTR_USERNAME && ufrag.is_none() {
+            ufrag = find_ufrag_span(packet, val_start, val_start + len)
+        }
+        if kind == stun.ATTR_MESSAGE_INTEGRITY || kind == stun.ATTR_MESSAGE_INTEGRITY_SHA256 || kind == stun.ATTR_FINGERPRINT {
+            locked = true
+        }
+        at = next
+    }
+    ufrag
+}
+
+/// find_ufrag_span validates UTF-8 on packet[start..end] and returns the span before the first colon without allocating for ASCII.
+priv fn find_ufrag_span(packet: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    // Scan once for the first colon and any non-ASCII byte; pure ASCII needs no UTF-8 copy.
+    let colon: Option<u64> = .None
+    let is_ascii = true
+    for i in start..end {
+        let b = packet[i]
+        if b >= 128 { is_ascii = false }
+        if b == ':' && colon.is_none() { colon = .Some(i) }
+    }
+    let .Some(at) = colon else { return .None }
+    if !is_ascii && (try std.text.from_utf8_slice(packet[start..end])).is_err() { return .None }
+    .Some((start, at))
 }

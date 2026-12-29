@@ -108,12 +108,19 @@ priv fn receive_data(mut a: Association, flags: u8, value: [u8], now: u64) {
     if !record_number(mut a.inbound, tsn) { return }
     if flags & 8 != 0 { a.inbound.ack_now = true }
 
-    // Join the chunk with its neighbors.
-    let part = Fragment {
-        first: tsn, next: tsn + 1, begins: flags & 2 != 0, ends: flags & 1 != 0, ordered: flags & 4 == 0, stream: std.bytes.load_u16_be(value, 4),
-        ssn: std.bytes.load_u16_be(value, 6), ppid: std.bytes.load_u32_be(value, 8), data: [],
+    // Deliver complete single-chunk messages directly without building a Fragment wrapper.
+    let begins = flags & 2 != 0
+    let ends = flags & 1 != 0
+    let ordered = flags & 4 == 0
+    let stream = std.bytes.load_u16_be(value, 4)
+    let ssn = std.bytes.load_u16_be(value, 6)
+    let ppid = std.bytes.load_u32_be(value, 8)
+    if begins && ends {
+        deliver_message(mut a, ordered, stream, ssn, ppid, value[12..].to_vec())
+    } else {
+        let part = Fragment { first: tsn, next: tsn + 1, begins, ends, ordered, stream, ssn, ppid, data: [] }
+        receive_part(mut a, move part, value[12..])
     }
-    receive_part(mut a, move part, value[12..])
 
     // Chunks in order free space sooner or later, unless the peer leaves out what they wait for.
     if a.phase != .Ended && held(a.inbound) > 2 * a.config.receive_window { abort_with(mut a, CAUSE_VIOLATION, .ProtocolViolation) }
@@ -121,13 +128,6 @@ priv fn receive_data(mut a: Association, flags: u8, value: [u8], now: u64) {
 
 /// receive_part stores a chunk and delivers the message that it completes.
 priv fn receive_part(mut a: Association, move part: Fragment, data: [u8]) {
-    // Most messages fit in one chunk.
-    if part.begins && part.ends {
-        part.data.push_bytes(data)
-        deliver(mut a, move part)
-        return
-    }
-
     // A message without end would fill the window forever.
     a.inbound.buffered += data.len()
     let at = join_fragment(mut a.inbound.fragments, move part, data)
@@ -138,12 +138,21 @@ priv fn receive_part(mut a: Association, move part: Fragment, data: [u8]) {
     }
     if a.inbound.fragments[at].begins && a.inbound.fragments[at].ends {
         a.inbound.buffered -= size
-        if a.inbound.fragments.try_remove(at) is .Some(whole) { deliver(mut a, move whole) }
+        if a.inbound.fragments.try_remove(at) is .Some(whole) {
+            let Fragment { ordered, stream, ssn, ppid, data: payload, .. } = move whole
+            deliver_message(mut a, ordered, stream, ssn, ppid, move payload)
+        }
     }
 }
 
 /// record_number adds a number to those that arrived and reports whether it is new.
 priv fn record_number(mut i: Inbound, tsn: u64) -> bool {
+    // Fast path for in-order packets with no open gaps.
+    if tsn == i.cumulative + 1 && i.gaps.is_empty() {
+        i.cumulative = tsn
+        return true
+    }
+
     // Find the first gap block that ends at or behind the number.
     let at = find_first(i.gaps.len()) { k => i.gaps[k].to >= tsn }
     if tsn <= i.cumulative || (at < i.gaps.len() && i.gaps[at].from <= tsn) {
@@ -243,10 +252,9 @@ priv fn open_stream(mut i: Inbound, stream: u16) -> u64 {
     i.streams.len() - 1
 }
 
-/// deliver gives a whole message to the host, or holds an ordered one until its turn.
-priv fn deliver(mut a: Association, move whole: Fragment) {
+/// deliver_message gives a whole message to the host, or holds an ordered one until its turn.
+priv fn deliver_message(mut a: Association, ordered: bool, stream: u16, ssn: u16, ppid: u32, move data: Vec<u8>) {
     // An unordered message has no turn.
-    let Fragment { ordered, stream, ssn, ppid, data, .. } = move whole
     if !ordered {
         a.effects.push(.Message { stream, ppid, data: move data })
         return
@@ -322,7 +330,7 @@ priv fn schedule_ack(mut i: Inbound, now: u64) {
 /// push_sack appends a SACK that describes everything that arrived.
 priv fn push_sack(mut a: Association, mut packet: Vec<u8>) {
     // The gap blocks count from the cumulative number, and those that do not fit wait for the next SACK.
-    let room = (a.config.max_packet - packet.len() - 16) / 4 - MAX_DUPLICATES
+    let room = (a.config.max_packet.saturating_sub(packet.len() + 16) / 4).saturating_sub(MAX_DUPLICATES)
     let count = std.num.min(a.inbound.gaps.len(), room)
     let free = a.config.receive_window.saturating_sub(held(a.inbound))
     let at = begin_chunk(mut packet, SACK, 0)

@@ -16,9 +16,9 @@ priv const UNORDERED: u8 = 0x80
 /// encode_open returns the OPEN of a channel.
 priv fn encode_open(options: Options) -> Vec<u8> fails { Error } {
     // Both lengths have 16 bits.
-    let label = std.bytes.of_str(options.label)
-    let protocol = std.bytes.of_str(options.protocol)
-    if label.len() > 65535 || protocol.len() > 65535 { fail .TooLong }
+    let label_len = options.label.len()
+    let protocol_len = options.protocol.len()
+    if label_len > 65535 || protocol_len > 65535 { fail .TooLong }
     let order: u8 = if options.ordered { 0 } else { UNORDERED }
     let (kind, limit): (u8, u32) = match options.reliability {
         .Reliable => (0, 0),
@@ -26,18 +26,18 @@ priv fn encode_open(options: Options) -> Vec<u8> fails { Error } {
         .Lifetime(millis) => (2, millis),
     }
 
-    // Write the message.
-    let out: Vec<u8> = Vec.with_capacity(OPEN_SIZE + label.len() + protocol.len())
+    // Write the message directly into one byte buffer without copying label or protocol strings first.
+    let out: Vec<u8> = Vec.with_capacity_u8(OPEN_SIZE + label_len + protocol_len)
     out.push(OPEN)
     out.push(kind | order)
     out.push_u16_be(options.priority)
     out.push_u32_be(limit)
-    out.push_u16_be(label.len().to_u16())
-    out.push_u16_be(protocol.len().to_u16())
+    out.push_u16_be(label_len.to_u16())
+    out.push_u16_be(protocol_len.to_u16())
 
     // The names follow without a separator.
-    out.push_bytes(label)
-    out.push_bytes(protocol)
+    out.push_str(options.label)
+    out.push_str(options.protocol)
     out
 }
 

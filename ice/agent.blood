@@ -273,6 +273,7 @@ pub fn Agent.apply(mut a: Agent, move event: Event, now: u64) needs { blood_cryp
         .Timer => {}
         .Close => {
             clear(mut a)
+            a.ids.cleanse()
             a.old_route = .None
             change_state(mut a, .Closed)
             return

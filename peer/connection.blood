@@ -285,18 +285,18 @@ priv fn update_state(mut c: Connection) {
 /// pump moves effects between the layers until none is left.
 priv fn pump(mut c: Connection, now: u64) needs { blood_crypto.Native } {
     loop {
-        // DTLS is below the association.
+        // Drain data channels and media first so outbound sends feed DTLS in the same pass.
         let has_moved = false
-        if c.secure.len_linear() > 0 {
-            for effect in move c.secure[0].transport.take_effects() {
-                has_moved = true
-                carry_dtls_effect(mut c, move effect, now)
-            }
-        }
         if !c.data.associations.is_empty() {
             for effect in move c.data.associations[0].take_effects() {
                 has_moved = true
                 carry_channel_effect(mut c, move effect, now)
+            }
+        }
+        if c.secure.len_linear() > 0 {
+            for effect in move c.secure[0].transport.take_effects() {
+                has_moved = true
+                carry_dtls_effect(mut c, move effect, now)
             }
         }
 

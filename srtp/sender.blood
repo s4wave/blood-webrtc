@@ -16,9 +16,9 @@ pub struct Sender {
     /// rtcp protects RTCP compounds.
     priv rtcp: SessionKeys
     /// highest holds the largest RTP packet index of each stream.
-    priv highest: std.BTreeMap<u32, u64>
+    priv highest: Map<u32, u64>
     /// next_rtcp holds the next RTCP index of each stream.
-    priv next_rtcp: std.BTreeMap<u32, u32>
+    priv next_rtcp: Map<u32, u32>
 }
 
 /// new derives the session keys of a direction from its master key and salt with default options.
@@ -32,7 +32,7 @@ pub fn Sender.new_with_config(
 ) -> Sender needs { blood_crypto.Native } fails { Error } {
     Sender {
         config, rtp: derive_keys(profile, key, salt, LABEL_RTP)?, rtcp: derive_keys(profile, key, salt, LABEL_RTCP)?,
-        highest: std.BTreeMap.new(), next_rtcp: std.BTreeMap.new(),
+        highest: Map.new(), next_rtcp: Map.new(),
     }
 }
 
@@ -50,19 +50,28 @@ pub fn Sender.cleanse(mut s: Sender) needs { blood_crypto.Native } {
 /// Two different packets must never share a stream and a sequence number between wraps, because they would share a
 /// nonce. Sending the same packet again is safe.
 pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // Count the wraps of the sequence number.
+    // Count the wraps of the sequence number using a single map lookup.
     let header = read_header(packet)?
-    let known = s.highest.get_cloned(header.ssrc)
-    let index = if known is .Some(highest) { estimate_index(highest, header.sequence) } else { header.sequence.to_u64() }
+    let slot = s.highest.index_of_opt(header.ssrc)
+    let index = if slot is .Some(at) {
+        estimate_index(s.highest.values_view()[at], header.sequence)
+    } else {
+        header.sequence.to_u64()
+    }
     if index > MAX_RTP_INDEX { fail .KeyExhausted }
 
-    // Encrypt and remember the newest packet.
+    // Encrypt and update the newest packet index in place.
     let sealed = if s.config.cryptex {
         seal_rtp_cryptex(s.rtp, move packet, header, index)?
     } else {
         seal_rtp(s.rtp, move packet, header, index)?
     }
-    if index >= (known ?? 0) { s.highest.insert(header.ssrc, index) }
+    if slot is .Some(at) {
+        let values = s.highest.values_view_mut()
+        if index >= values[at] { values[at] = index }
+    } else {
+        s.highest.insert(header.ssrc, index)
+    }
     sealed
 }
 
@@ -70,8 +79,14 @@ pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs 
 pub fn Sender.protect_rtcp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
     // Every compound takes the next index, also when it fails, so that no nonce repeats.
     let ssrc = read_rtcp_ssrc(packet)?
-    let index = s.next_rtcp.get_cloned(ssrc) ?? 0
+    let slot = s.next_rtcp.index_of_opt(ssrc)
+    let index = if slot is .Some(at) { s.next_rtcp.values_view()[at] } else { 0 }
     if index > MAX_RTCP_INDEX { fail .KeyExhausted }
-    s.next_rtcp.insert(ssrc, index + 1)
+    if slot is .Some(at) {
+        let values = s.next_rtcp.values_view_mut()
+        values[at] = index + 1
+    } else {
+        s.next_rtcp.insert(ssrc, index + 1)
+    }
     seal_rtcp(s.rtcp, move packet, ssrc, index)?
 }

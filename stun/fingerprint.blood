@@ -9,11 +9,18 @@ priv const FINGERPRINT_SIZE: u64 = 8
 
 /// add_fingerprint appends the FINGERPRINT attribute, which must be the last.
 pub fn Message.add_fingerprint(mut m: Message) fails { Error } {
-    // The checksum covers a header that already counts the attribute.
-    let covered = covered_bytes(m, ATTR_FINGERPRINT, m.bytes().len(), FINGERPRINT_SIZE)?
-    let value = std.bytes.Bytes.with_capacity(4)
-    value.push_u32_be(std.hash.crc32(covered) ^ FINGERPRINT_XOR)
-    m.add(ATTR_FINGERPRINT, value.view_of())?
+    // Patch the header length in place so CRC-32 runs directly over m.raw without copying the message.
+    if !may_follow(m.slots, ATTR_FINGERPRINT) { fail .OutOfOrder { kind: ATTR_FINGERPRINT } }
+    let old_body = m.raw.len() - HEADER_SIZE
+    let new_body = old_body + FINGERPRINT_SIZE
+    if new_body > MAX_BODY_SIZE { fail .TooLong { kind: ATTR_FINGERPRINT } }
+    m.raw.put_u16_be(2, new_body.to_u16())
+    let fp = std.hash.crc32(m.raw.view_of()) ^ FINGERPRINT_XOR
+    m.raw.put_u16_be(2, old_body.to_u16())
+
+    // Encode the 4-byte checksum on the stack and append the attribute.
+    let value: [u8; 4] = [(fp >> 24).to_u8(), ((fp >> 16) & 255).to_u8(), ((fp >> 8) & 255).to_u8(), (fp & 255).to_u8()]
+    m.add(ATTR_FINGERPRINT, value)?
 }
 
 /// check_fingerprint fails unless the last attribute is the FINGERPRINT of the message.

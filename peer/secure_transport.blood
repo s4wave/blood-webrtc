@@ -105,8 +105,8 @@ priv fn start_media(mut c: Connection, move keys: dtls.SrtpKeys, now: u64) needs
             c.secure[0].sender.push(move s)
             c.secure[0].receiver.push(move r)
             c.secure[0].profile = .Some(keys.profile)
-            for packet in c.demux.open(.Rtp) { deliver(mut c, .Rtp, packet.clone(), now) }
-            for packet in c.demux.open(.Rtcp) { deliver(mut c, .Rtcp, packet.clone(), now) }
+            for packet in move c.demux.open(.Rtp) { deliver(mut c, .Rtp, move packet, now) }
+            for packet in move c.demux.open(.Rtcp) { deliver(mut c, .Rtcp, move packet, now) }
         } else {
             s.cleanse()
         }

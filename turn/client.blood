@@ -243,6 +243,8 @@ priv fn finish(mut c: Client, reason: CloseReason) needs { blood_crypto.Native }
     // A closed client holds no secrets of the exchange and no timers.
     c.phase = .Ended
     cleanse_auth(mut c)
+    if std.mem.take(mut c.config.oauth) is .Some(oauth) { blood_crypto.cleanse(mut oauth.mac_key[..]) }
+    c.ids.cleanse()
     c.requests.clear()
     c.permissions.clear()
     c.channels.clear()

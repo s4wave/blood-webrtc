@@ -228,7 +228,7 @@ priv fn leave(mut p: Ports, id: u64) {
 
 /// deliver copies a datagram to every agent that expects it. An agent whose inbox is full loses it, as on a network.
 priv fn deliver(p: Ports, link: Link, from: std.sys.SocketAddr, packet: [u8]) {
-    for id in p.router.receivers(from, packet) {
+    p.router.for_each_receiver(from, packet) { id =>
         if p.places.lookup(id) is .Some(at) { offer_mail(p.members[at].inbox, .Input { input: .Packet { link, from, packet: packet.to_vec() } }) }
     }
 }

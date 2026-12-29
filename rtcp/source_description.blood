@@ -67,7 +67,7 @@ pub fn SourceDescription.has_cname(d: SourceDescription) -> bool {
 /// read_source_description reads the body of a source description.
 priv fn read_source_description(body: [u8], count: u8) -> SourceDescription fails { Error } {
     // Read as many chunks as the header counts.
-    let chunks: Vec<SdesChunk> = []
+    let chunks: Vec<SdesChunk> = Vec.with_capacity(count.to_u64())
     let at: u64 = 0
     for _ in 0..count {
         // A chunk has at least its source and the zero that ends its items.

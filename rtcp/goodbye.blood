@@ -15,7 +15,7 @@ priv fn read_goodbye(body: [u8], count: u8) -> Goodbye fails { Error } {
     // Read the sources.
     let at = count.to_u64() * 4
     if body.len() < at { fail .UnexpectedEnd }
-    let bye = Goodbye {}
+    let bye = Goodbye { sources: Vec.with_capacity(count.to_u64()) }
     for i in 0..count.to_u64() { bye.sources.push(std.bytes.load_u32_be(body, i * 4)) }
 
     // Read the reason that may follow behind its length.

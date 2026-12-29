@@ -48,7 +48,7 @@ pub fn Message.new(kind: MessageType, transaction_id: [u8; 12]) -> Message requi
     raw.push_u16_be(0)
     raw.push_u32_be(MAGIC_COOKIE)
     raw.push_bytes(transaction_id)
-    Message { raw: move raw, slots: [] }
+    Message { raw: move raw, slots: Vec.with_capacity(8) }
 }
 
 /// decode reads the message at the start of a packet and ignores bytes after it.
@@ -60,7 +60,7 @@ pub fn Message.decode(packet: [u8]) -> Message fails { Error } {
     if packet.len() < end { fail .UnexpectedEnd }
 
     // Index the attributes, which start on 4-byte boundaries.
-    let slots: Vec<Slot> = []
+    let slots: Vec<Slot> = Vec.with_capacity(std.num.min((end - HEADER_SIZE) / 8 + 1, 16))
     let at = HEADER_SIZE
     while at < end {
         // Read the attribute header and check that its padded value fits.
@@ -137,6 +137,26 @@ pub fn Message.add(mut m: Message, kind: u16, value: [u8]) fails { Error } {
     // Count it in the header.
     m.raw.put_u16_be(2, (m.raw.len() - HEADER_SIZE).to_u16())
     m.slots.push(Slot { kind, at, len: value.len() })
+}
+
+/// add_str appends a UTF-8 text attribute directly into m.raw without allocating an intermediate byte vector.
+priv fn add_str(mut m: Message, kind: u16, text: str) fails { Error } {
+    // Refuse an attribute that receivers would ignore or that the length cannot count.
+    if !may_follow(m.slots, kind) { fail .OutOfOrder { kind } }
+    let at = m.raw.len()
+    let body = at - HEADER_SIZE + ATTRIBUTE_HEADER_SIZE
+    let len = text.len()
+    if len > MAX_BODY_SIZE - ATTRIBUTE_HEADER_SIZE || body + padded(len) > MAX_BODY_SIZE { fail .TooLong { kind } }
+
+    // Append the attribute header, string bytes, and zero padding.
+    m.raw.push_u16_be(kind)
+    m.raw.push_u16_be(len.to_u16())
+    m.raw.push_str(text)
+    for _ in len..padded(len) { m.raw.push_byte(0) }
+
+    // Count it in the header.
+    m.raw.put_u16_be(2, (m.raw.len() - HEADER_SIZE).to_u16())
+    m.slots.push(Slot { kind, at, len })
 }
 
 /// attribute_start returns the offset of the first attribute of this type, for the checks that cover the bytes before it.

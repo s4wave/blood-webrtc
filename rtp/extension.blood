@@ -155,7 +155,7 @@ priv fn read_extensions(profile: u16, data: [u8]) -> Extensions fails { Error } 
 
 /// read_one_byte reads values until the block or the reserved identifier ends them.
 priv fn read_one_byte(data: [u8]) -> Vec<Extension> fails { Error } {
-    let list: Vec<Extension> = []
+    let list: Vec<Extension> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < data.len() {
         // A zero byte pads, and identifier 0 with a length or 15 ends the block.
@@ -176,7 +176,7 @@ priv fn read_one_byte(data: [u8]) -> Vec<Extension> fails { Error } {
 
 /// read_two_byte reads values until the block ends.
 priv fn read_two_byte(data: [u8]) -> Vec<Extension> fails { Error } {
-    let list: Vec<Extension> = []
+    let list: Vec<Extension> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < data.len() {
         // A zero byte pads.

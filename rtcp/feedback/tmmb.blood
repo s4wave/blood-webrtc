@@ -66,7 +66,7 @@ priv fn read_tmmb_entries(body: [u8], require_non_empty: bool) -> Vec<TmmbEntry>
     if require_non_empty && body.len() == 8 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
 
     // Decode exponent (6 bits), mantissa (17 bits), and overhead (9 bits).
-    let entries: Vec<TmmbEntry> = []
+    let entries: Vec<TmmbEntry> = Vec.with_capacity(body.len() / 8 - 1)
     for i in 1..body.len() / 8 {
         let ssrc = std.bytes.load_u32_be(body, i * 8)
         let word = std.bytes.load_u32_be(body, i * 8 + 4)

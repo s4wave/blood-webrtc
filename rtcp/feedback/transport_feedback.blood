@@ -44,33 +44,34 @@ pub struct TransportFeedback {
     pub statuses: Vec<PacketStatus> = []
 }
 
-/// read_transport_feedback reads the body of a transport feedback packet.
-priv fn read_transport_feedback(body: [u8]) -> TransportFeedback fails { Error } {
-    // Expand chunks until they cover the stated number of packets.
+/// read_transport_feedback reads the body of a transport feedback packet within status_budget.
+priv fn read_transport_feedback(body: [u8], status_budget: u64) -> TransportFeedback fails { Error } {
+    // Validate the stated status count and measure chunks and delta bytes before allocating statuses.
     if body.len() < FEEDBACK_INFO_SIZE { fail .UnexpectedEnd }
     let count = std.bytes.load_u16_be(body, 10).to_u64()
-    let symbols: Vec<u16> = []
+    if count > status_budget { fail .TooLong { kind: KIND_TRANSPORT_FEEDBACK } }
+    let seen: u64 = 0
+    let delta_bytes: u64 = 0
     let at = FEEDBACK_INFO_SIZE
-    while symbols.len() < count {
+    while seen < count {
         if body.len() < at + 2 { fail .UnexpectedEnd }
         let word = std.bytes.load_u16_be(body, at)
         if word >> 15 == 0 && (word & 0x1fff) == 0 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
-        push_chunk_symbols(word, count - symbols.len(), mut symbols)
+        let (chunk_syms, chunk_deltas) = chunk_counts(word, count - seen)
+        seen += chunk_syms
+        delta_bytes += chunk_deltas
         at += 2
+        if delta_bytes > body.len() - at { fail .UnexpectedEnd }
     }
 
-    // Read the delta of each packet that has one.
-    let statuses: Vec<PacketStatus> = []
-    for symbol in symbols {
-        let size: u64 = if symbol == SYMBOL_SMALL_DELTA { 1 } else if symbol == SYMBOL_LARGE_DELTA { 2 } else { 0 }
-        if body.len() < at + size { fail .UnexpectedEnd }
-        statuses.push(match symbol {
-            SYMBOL_NOT_RECEIVED => .NotReceived,
-            SYMBOL_SMALL_DELTA => .Received { delta: body[at].to_i16() },
-            SYMBOL_LARGE_DELTA => .Received { delta: std.bytes.load_i16_be(body, at) },
-            _ => .ReceivedWithoutDelta,
-        })
-        at += size
+    // Decode each validated status chunk directly into a pre-sized status vector.
+    let statuses: Vec<PacketStatus> = Vec.with_capacity(count)
+    let delta_at = at
+    let chunk_at = FEEDBACK_INFO_SIZE
+    while statuses.len() < count {
+        let word = std.bytes.load_u16_be(body, chunk_at)
+        decode_chunk_statuses(word, count - statuses.len(), body, mut delta_at, mut statuses)
+        chunk_at += 2
     }
 
     // Read the fixed part.
@@ -109,11 +110,10 @@ priv fn write_transport_feedback(f: TransportFeedback, mut out: std.bytes.Bytes)
     out.push_u24_be(f.reference_time)
     out.push_byte(f.feedback_count)
 
-    // Write the chunks.
-    let symbols = f.statuses.map({ status => symbol_of(status) })
+    // Write the chunks directly from f.statuses without allocating an intermediate symbol list.
     let at: u64 = 0
-    while at < symbols.len() {
-        let chunk = encode_chunk(symbols[at..])
+    while at < f.statuses.len() {
+        let chunk = encode_status_chunk(f.statuses[at..])
         out.push_u16_be(chunk.word)
         at += chunk.count
     }

@@ -594,3 +594,23 @@ test "an ice lite agent sends role conflict to a controlled peer without switchi
         assert reply.error_code()?.code == stun.CODE_ROLE_CONFLICT
     }
 }
+
+test "router request_ufrag ignores USERNAME appended after MESSAGE-INTEGRITY" {
+    provide { blood_crypto.Native } {
+        // Build a Binding request signed with MESSAGE-INTEGRITY, then append a spoofed USERNAME after it.
+        let req = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [4u8; 12])
+        req.add_integrity(std.bytes.of_str("secret-password"))?
+        let raw = req.into_vec()
+        let spoof: Vec<u8> = [0x00, 0x06, 0x00, 0x07, 'a', 'b', 'c', ':', 'd', 'e', 'f', 0x00]
+        raw.push_bytes(spoof)
+        raw.put_u16_be(2, (raw.len() - stun.HEADER_SIZE).to_u16())
+
+        // Both request_ufrag and Router.for_each_receiver must ignore the post-integrity USERNAME.
+        assert request_ufrag(raw).is_none()
+        let router = Router.new()
+        router.register("abc", 42)
+        let seen: Vec<u64> = []
+        router.for_each_receiver(ip4(1, 2, 3000), raw) { id => seen.push(id) }
+        assert seen.is_empty()
+    }
+}

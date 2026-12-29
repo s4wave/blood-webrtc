@@ -11,7 +11,7 @@ pub const MAX_TEXT_BYTES: u64 = 763
 pub fn Message.add_text(mut m: Message, kind: u16, text: str) fails { Error } {
     let limit = if kind == ATTR_USERNAME { MAX_USERNAME_BYTES } else { MAX_TEXT_BYTES }
     if text.len() > limit { fail .TooLong { kind } }
-    m.add(kind, std.bytes.of_str(text))?
+    add_str(mut m, kind, text)?
 }
 
 /// text reads a text attribute of any length and rejects bytes that are not UTF-8.

@@ -58,8 +58,12 @@ priv fn read_nack(body: [u8]) -> Nack fails { Error } {
     if body.len() < 8 { fail .UnexpectedEnd }
     if body.len() == 8 || body.len() % 4 != 0 { fail .InvalidPacket { kind: KIND_TRANSPORT_FEEDBACK } }
 
-    // Read each pair.
-    let n = Nack { sender_ssrc: std.bytes.load_u32_be(body, 0), media_ssrc: std.bytes.load_u32_be(body, 4) }
+    // Read each pair into a pre-sized vector.
+    let n = Nack {
+        sender_ssrc: std.bytes.load_u32_be(body, 0),
+        media_ssrc: std.bytes.load_u32_be(body, 4),
+        pairs: Vec.with_capacity(body.len() / 4 - 2),
+    }
     for i in 2..body.len() / 4 {
         n.pairs.push(NackPair { packet_id: std.bytes.load_u16_be(body, i * 4), lost: std.bytes.load_u16_be(body, i * 4 + 2) })
     }

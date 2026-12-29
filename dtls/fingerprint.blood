@@ -19,20 +19,31 @@ pub fn Fingerprint.of_certificate(certificate_pem: [u8]) -> Fingerprint needs { 
 
 /// parse reads the value of a fingerprint attribute, such as "sha-256 AB:CD:...".
 pub fn Fingerprint.parse(value: str) -> Fingerprint fails { Error } {
-    // The name of the hash is not case sensitive.
+    // The name of the hash is not case sensitive, and a SHA-256 colon-separated hex string is exactly 95 bytes.
     let fields = value.split_whitespace()
     if fields.len() != 2 { fail .InvalidFingerprint }
-    if std.text.ascii_lower_str(fields[0]) != ALGORITHM { fail .UnsupportedAlgorithm }
+    if !std.text.eq_ignore_ascii_case(fields[0], ALGORITHM) { fail .UnsupportedAlgorithm }
+    let hex = fields[1]
+    if hex.len() != blood_crypto.SHA256_LENGTH * 3 - 1 { fail .InvalidFingerprint }
 
-    // The hash has two digits for each byte.
-    let digest: Vec<u8> = []
-    for pair in fields[1].split(":") {
-        if pair.len() != 2 { fail .InvalidFingerprint }
-        let byte = std.enc.hex_decode_vec(pair) ?? fail .InvalidFingerprint
-        digest.push(byte[0])
+    // Decode all 32 colon-separated hex byte pairs directly into one buffer.
+    let digest: Vec<u8> = Vec.with_capacity_u8(blood_crypto.SHA256_LENGTH)
+    for i in 0..blood_crypto.SHA256_LENGTH {
+        let at = i * 3
+        if i > 0 && hex.byte(at - 1) != ':' { fail .InvalidFingerprint }
+        let hi = hex_nibble(hex.byte(at)) ?? fail .InvalidFingerprint
+        let lo = hex_nibble(hex.byte(at + 1)) ?? fail .InvalidFingerprint
+        digest.push_byte((hi << 4) | lo)
     }
-    if digest.len() != blood_crypto.SHA256_LENGTH { fail .InvalidFingerprint }
     Fingerprint { digest: move digest }
+}
+
+/// hex_nibble returns the 4-bit value of an ASCII hexadecimal digit, or none for other bytes.
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
 }
 
 /// to_value returns the value of the fingerprint attribute.

@@ -396,3 +396,28 @@ test "replay window caps oversized configs and cleanse zeros session keys" {
         assert r.rtcp.cipher_key.all({ b => b == 0 }) && r.rtcp.auth_key.all({ b => b == 0 }) && r.rtcp.salt.all({ b => b == 0 })
     }
 }
+
+test "replay window clears old bits across a full-window forward jump and cryptex handles CSRC-only packets" {
+    provide { blood_crypto.Native } {
+        // Jumping ahead by more than the window size forgets prior entries and accepts unseen indices inside the new window.
+        let w = new_window_with_size(10, 128)
+        record(mut w, 50)
+        record(mut w, 400)
+        assert !is_new(w, 400) && !is_new(w, 50) && is_new(w, 300) && is_new(w, 273) && !is_new(w, 272)
+        record(mut w, 300)
+        assert !is_new(w, 300)
+
+        // RFC 9335 cryptex with CSRCs and no original header extension synthesizes 0xC0DE across all profiles.
+        let cfg = Config { cryptex: true }
+        for profile in all_profiles() {
+            let (key, salt) = master(profile)
+            let s = Sender.new_with_config(profile, key, salt, cfg)?
+            let r = Receiver.new_with_config(profile, key, salt, cfg)?
+            let p: Vec<u8> = [0x81, 0x60, 0, 5, 0, 0, 0, 9, 0xca, 0xfe, 0xba, 0xbe, 0x11, 0x22, 0x33, 0x44, 1, 2, 3, 4]
+            let sealed = s.protect_rtp(p.clone())?
+            assert (sealed[0] & 0x10) != 0 && std.bytes.load_u16_be(sealed, 16) == CRYPTEX_ONE_BYTE_ID
+            let opened = r.open_rtp(move sealed)?
+            assert opened[12..16] == p[12..16] && opened[20..] == p[16..]
+        }
+    }
+}

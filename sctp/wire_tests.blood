@@ -216,3 +216,36 @@ test "INIT caps unknown reportable parameters and FORWARD_TSN ignores reserved s
     receive_forward(mut l.b.side, fwd)
     assert !l.b.side.inbound.index.contains(MAX_STREAMS)
 }
+
+test "single packet caps unknown-chunk and heartbeat replies and drops reserved stream DATA" {
+    // A single packet with 16 unknown reportable chunks must emit at most MAX_CONTROL_REPLIES_PER_PACKET replies.
+    let l = connected_link()
+    let pkt = new_packet(l.b.side.config, l.b.side.tag)
+    for _ in 0..16u64 { pkt.append_cloned([0xc1u8, 0, 0, 4]) }
+    seal_packet(mut pkt)
+    l.b.side.receive(pkt, l.now)
+    let replies = file(mut l.b)
+    assert replies.len() == MAX_CONTROL_REPLIES_PER_PACKET
+
+    // A single packet with 16 HEARTBEAT chunks must also be capped at MAX_CONTROL_REPLIES_PER_PACKET replies.
+    let hb = new_packet(l.b.side.config, l.b.side.tag)
+    for _ in 0..16u64 { hb.append_cloned([HEARTBEAT, 0, 0, 4]) }
+    seal_packet(mut hb)
+    l.b.side.receive(hb, l.now)
+    let hb_replies = file(mut l.b)
+    assert hb_replies.len() == MAX_CONTROL_REPLIES_PER_PACKET
+
+    // An incoming DATA chunk naming reserved stream 65535 must not open a stream or deliver a message.
+    let bad = new_packet(l.b.side.config, l.b.side.tag)
+    let at = begin_chunk(mut bad, DATA, 3)
+    bad.push_u32_be(low32(l.b.side.inbound.cumulative + 1))
+    bad.push_u16_be(MAX_STREAMS)
+    bad.push_u16_be(0)
+    bad.push_u32_be(51)
+    bad.push_bytes([1, 2, 3, 4])
+    end_chunk(mut bad, at)
+    seal_packet(mut bad)
+    l.b.side.receive(bad, l.now)
+    let _ = file(mut l.b)
+    assert l.b.received.is_empty() && !l.b.side.inbound.index.contains(MAX_STREAMS)
+}

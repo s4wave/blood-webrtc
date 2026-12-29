@@ -1,6 +1,16 @@
 /// Incoming media passes the interceptors and reaches the track of its stream.
 namespace media_pipeline
 
+/// lookup_incoming returns the route of an incoming SSRC using the single-slot cache before probing the map.
+priv fn lookup_incoming<I>(mut p: Pipeline<I>, ssrc: u32) -> Option<Incoming> {
+    if p.last_in_at < p.incoming.len() && p.incoming.keys_view()[p.last_in_at] == ssrc {
+        return .Some(p.incoming.values_view()[p.last_in_at])
+    }
+    let .Some(at) = p.incoming.index_of_opt(ssrc) else { return .None }
+    p.last_in_at = at
+    .Some(p.incoming.values_view()[at])
+}
+
 /// handle_rtp takes a decrypted media packet.
 ///
 /// A packet of an unannounced stream waits until the stream names its track, and the call fails once too many wait.
@@ -8,7 +18,7 @@ pub fn Pipeline.handle_rtp<I: interceptor.Interceptor>(mut p: Pipeline<I>, datag
     // Most packets belong to a known stream.
     let packet = rtp.Packet.unmarshal(datagram)?
     let ssrc = packet.header.ssrc
-    if p.incoming.get_cloned(ssrc) is .Some(route) { return p.receive(route, move packet, now)? }
+    if lookup_incoming(mut p, ssrc) is .Some(route) { return p.receive(route, move packet, now)? }
 
     // Otherwise its extensions or its payload type may tell the track.
     let names = p.probes.note(ssrc, p.read_names(packet))

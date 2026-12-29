@@ -18,15 +18,6 @@ pub struct Codec {
     pub rtcp_feedback: Vec<str> = []
 }
 
-/// Target is the payload type that an rtcp-fb attribute applies to.
-@derive(Copy, Eq)
-priv enum Target {
-    /// Every applies to all payload types, written as "*".
-    Every
-    /// One applies to a single payload type.
-    One(u8)
-}
-
 /// UNSET_SLOT marks an unused payload type in the 256-entry stack index table.
 priv const UNSET_SLOT: u16 = 0xffff
 
@@ -107,99 +98,98 @@ priv fn merge_attribute(mut index_of: [u16; 256], mut codecs: Vec<Codec>, mut sh
     // Fallback for hand-built attributes that place "key:value" inside key.
     let colon = std.text.find_byte_in(attribute.key, 0, attribute.key.len(), ':')
     if colon >= attribute.key.len() { return }
-    let key: view str = attribute.key[..colon]
-    let val: view str = attribute.key[colon + 1..]
+    let key = attribute.key[..colon].clone()
+    let val = attribute.key[colon + 1..].clone()
     apply_codec_attribute(mut index_of, mut codecs, mut shared, key, val)
+}
+
+/// ensure_codec_slot returns the index of payload_type in codecs, creating a new entry if absent.
+priv fn ensure_codec_slot(mut index_of: [u16; 256], mut codecs: Vec<Codec>, payload_type: u8) -> u64 {
+    // Reuse the existing slot when seen, or append a new Codec entry at the tail.
+    let pt = payload_type.to_u64()
+    if index_of[pt] != UNSET_SLOT { return index_of[pt].to_u64() }
+    let at = codecs.len()
+    index_of[pt] = at.to_u16()
+    codecs.push(Codec { payload_type })
+    at
 }
 
 /// apply_codec_attribute dispatches a pre-split key and value to the matching codec attribute parser.
 priv fn apply_codec_attribute(mut index_of: [u16; 256], mut codecs: Vec<Codec>, mut shared: Vec<str>, key: str, value: str) {
     match key {
-        "rtpmap" => {
-            let .Some(codec) = parse_rtpmap(value) else { return }
-            merge_codec(mut index_of, mut codecs, move codec)
-        },
-        "fmtp" => {
-            let .Some(codec) = parse_fmtp(value) else { return }
-            merge_codec(mut index_of, mut codecs, move codec)
-        },
-        "rtcp-fb" => {
-            let .Some((target, feedback)) = parse_rtcp_fb(value) else { return }
-            match target {
-                .Every => shared.push(move feedback),
-                .One(payload_type) => merge_codec(mut index_of, mut codecs, Codec { payload_type, rtcp_feedback: [move feedback] }),
-            }
-        },
+        "rtpmap" => apply_rtpmap(mut index_of, mut codecs, value),
+        "fmtp" => apply_fmtp(mut index_of, mut codecs, value),
+        "rtcp-fb" => apply_rtcp_fb(mut index_of, mut codecs, mut shared, value),
         _ => (),
     }
 }
 
-/// merge_codec fills the empty fields of the payload type's codec and appends the feedback types.
-priv fn merge_codec(mut index_of: [u16; 256], mut codecs: Vec<Codec>, move codec: Codec) {
-    // Insert new payload types directly into codecs without a 256-slot heap table.
-    let pt = codec.payload_type.to_u64()
-    if index_of[pt] == UNSET_SLOT {
-        index_of[pt] = codecs.len().to_u16()
-        codecs.push(move codec)
-        return
-    }
-
-    // Fill the fields that are still empty without redundant clones.
-    let at = index_of[pt].to_u64()
-    if codecs[at].name.is_empty() { codecs[at].name = move codec.name }
-    if codecs[at].clock_rate == 0 { codecs[at].clock_rate = codec.clock_rate }
-    if codecs[at].encoding_parameters.is_empty() { codecs[at].encoding_parameters = move codec.encoding_parameters }
-    if codecs[at].fmtp.is_empty() { codecs[at].fmtp = move codec.fmtp }
-    for fb in move codec.rtcp_feedback { codecs[at].rtcp_feedback.push(move fb) }
-}
-
-/// parse_rtpmap reads "payload name/clock[/parameters]", or returns none when it is malformed.
-priv fn parse_rtpmap(value: str) -> Option<Codec> {
+/// apply_rtpmap parses "payload name/clock[/parameters]" and populates its codec slot directly in place.
+priv fn apply_rtpmap(mut index_of: [u16; 256], mut codecs: Vec<Codec>, value: str) {
     // One space separates the payload type from the encoding; reject extra spaces.
     let space = std.text.find_byte_in(value, 0, value.len(), ' ')
-    if space >= value.len() || std.text.find_byte_in(value, space + 1, value.len(), ' ') < value.len() { return .None }
-    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return .None }
+    if space >= value.len() || std.text.find_byte_in(value, space + 1, value.len(), ' ') < value.len() { return }
+    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return }
 
     // Split "name/clock[/parameters]" by '/' without allocating a split vector.
     let enc_start = space + 1
     let s1 = std.text.find_byte_in(value, enc_start, value.len(), '/')
     let name_end = std.num.min(s1, value.len())
     let clock_rate: u32 = 0
-    let encoding_parameters = ""
+    let param_start: u64 = 0
+    let param_end: u64 = 0
     if s1 < value.len() {
         let clk_start = s1 + 1
         let s2 = std.text.find_byte_in(value, clk_start, value.len(), '/')
         let clk_end = std.num.min(s2, value.len())
-        let .Some(rate) = parse_u64_span_opt(value, clk_start, clk_end) else { return .None }
-        if rate > std.u32.MAX.to_u64() { return .None }
+        let .Some(rate) = parse_u64_span_opt(value, clk_start, clk_end) else { return }
+        if rate > std.u32.MAX.to_u64() { return }
         clock_rate = rate.to_u32()
         if s2 < value.len() {
-            let param_start = s2 + 1
-            let s3 = std.text.find_byte_in(value, param_start, value.len(), '/')
-            let param_end = std.num.min(s3, value.len())
-            encoding_parameters = value[param_start..param_end].clone()
+            param_start = s2 + 1
+            param_end = std.num.min(std.text.find_byte_in(value, param_start, value.len(), '/'), value.len())
         }
     }
-    .Some(Codec { payload_type, name: value[enc_start..name_end].clone(), clock_rate, encoding_parameters: move encoding_parameters })
+
+    // Fill only fields that are still unset so the first attribute wins without cloning overwritten strings.
+    let at = ensure_codec_slot(mut index_of, mut codecs, payload_type)
+    if codecs[at].name.is_empty() { codecs[at].name = value[enc_start..name_end].clone() }
+    if codecs[at].clock_rate == 0 { codecs[at].clock_rate = clock_rate }
+    if param_end > param_start && codecs[at].encoding_parameters.is_empty() {
+        codecs[at].encoding_parameters = value[param_start..param_end].clone()
+    }
 }
 
-/// parse_fmtp reads "payload parameters", or returns none when it is malformed.
-priv fn parse_fmtp(value: str) -> Option<Codec> {
-    let space = std.text.find_byte_in(value, 0, value.len(), ' ')
-    if space >= value.len() { return .None }
-    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return .None }
-    .Some(Codec { payload_type, fmtp: value[space + 1..].clone() })
+/// parse_rtpmap reads "payload name/clock[/parameters]", or returns none when it is malformed.
+priv fn parse_rtpmap(value: str) -> Option<Codec> {
+    let index_of: [u16; 256] = [UNSET_SLOT; 256]
+    let codecs: Vec<Codec> = []
+    apply_rtpmap(mut index_of, mut codecs, value)
+    if codecs.is_empty() { .None } else { .Some(codecs[0].clone()) }
 }
 
-/// parse_rtcp_fb reads "payload feedback" or "* feedback", or returns none when it is malformed.
-priv fn parse_rtcp_fb(value: str) -> Option<(Target, str)> {
-    // Separate the target from the feedback type without copying the target span.
+/// apply_fmtp parses "payload parameters" and fills the codec slot's fmtp directly in place.
+priv fn apply_fmtp(mut index_of: [u16; 256], mut codecs: Vec<Codec>, value: str) {
+    // Split payload type from format parameters and record the first fmtp seen for that payload type.
     let space = std.text.find_byte_in(value, 0, value.len(), ' ')
-    if space >= value.len() { return .None }
-    let feedback = value[space + 1..].clone()
-    if space == 1 && value.byte(0) == '*' { return .Some((Target.Every, move feedback)) }
-    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return .None }
-    .Some((Target.One(payload_type), move feedback))
+    if space >= value.len() { return }
+    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return }
+    let at = ensure_codec_slot(mut index_of, mut codecs, payload_type)
+    if codecs[at].fmtp.is_empty() { codecs[at].fmtp = value[space + 1..].clone() }
+}
+
+/// apply_rtcp_fb parses "payload feedback" or "* feedback" and appends directly without a temporary vector.
+priv fn apply_rtcp_fb(mut index_of: [u16; 256], mut codecs: Vec<Codec>, mut shared: Vec<str>, value: str) {
+    // Route wildcard feedback to shared and per-payload feedback directly to its codec slot.
+    let space = std.text.find_byte_in(value, 0, value.len(), ' ')
+    if space >= value.len() { return }
+    if space == 1 && value.byte(0) == '*' {
+        shared.push(value[space + 1..].clone())
+        return
+    }
+    let .Some(payload_type) = parse_payload_type_span(value, 0, space) else { return }
+    let at = ensure_codec_slot(mut index_of, mut codecs, payload_type)
+    codecs[at].rtcp_feedback.push(value[space + 1..].clone())
 }
 
 /// parse_payload_type_span returns a payload type from text[start..end], or none when invalid.

@@ -145,8 +145,12 @@ priv fn begin_param(mut out: Vec<u8>, kind: u16) -> u64 {
 
 /// end_chunk writes the length of a chunk or parameter and pads it.
 priv fn end_chunk(mut out: Vec<u8>, at: u64) {
-    out.put_u16_be(at + 2, (out.len() - at).to_u16())
-    while (out.len() - at) % 4 != 0 { out.push_byte(0) }
+    let len = out.len() - at
+    out.put_u16_be(at + 2, len.to_u16())
+    let rem = len & 3
+    if rem != 0 {
+        for _ in rem..4 { out.push_byte(0) }
+    }
 }
 
 /// PeerInit is what INIT and INIT_ACK say about their sender.

@@ -54,7 +54,7 @@ priv fn record(mut w: ReplayWindow, index: u64) {
         if delta >= w.size {
             for i in 0..w.seen.len() { w.seen[i] = 0 }
         } else {
-            for i in 0..delta { mark(mut w, index - i, false) }
+            for i in 1..delta { mark(mut w, index - i, false) }
         }
         w.highest = index
     }

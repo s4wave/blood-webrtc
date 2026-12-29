@@ -349,3 +349,48 @@ test "fire_on_track_before_first_rtp announces once on settle" {
     assert events.len() == 1
     assert events[0] is .Media { .. }
 }
+
+test "renegotiated and restored SDES extension IDs update already-sending outgoing routes" {
+    // Establish an active sending stream with a RID and record the initial negotiated SDES MID and RID IDs.
+    let w = new_world()
+    let _ = w.alice.add_transceiver(.Video, .SendOnly)
+    w.alice.add_layer(0, video_info("hi"), StreamNumbers { ssrc: 200, repair_ssrc: .Some(201) })?
+    let _ = negotiate(mut w)?
+    let old_mid_id = w.alice.engine().extension_id(sdp.URI_SDES_MID, .Video) ?? 0
+    let old_rid_id = w.alice.engine().extension_id(sdp.URI_SDES_RTP_STREAM_ID, .Video) ?? 0
+    assert old_mid_id != 0 && old_mid_id != 12 && old_rid_id != 0 && old_rid_id != 13
+    w.alice.write_rtp(packet(200, 1, 96), START)?
+    let .Rtp(first_wire) = w.alice.take_datagrams()[0] else { assert false; return }
+    let first_pkt = rtp.Packet.unmarshal(first_wire)?
+    assert first_pkt.header.extensions.get_view(old_mid_id) == .Some(std.bytes.of_str("m0"))
+    assert first_pkt.header.extensions.get_view(old_rid_id) == .Some(std.bytes.of_str("hi"))
+
+    // Save a checkpoint, then apply a remote description that remaps SDES MID to 12 and SDES RID to 13.
+    let saved = w.alice.checkpoint()
+    let remapped = describe(mut w.bob, .Offer, [.Some(0)])?
+    for a in mut remapped.media[0].attributes {
+        if a.key == sdp.ATTR_EXTMAP && a.value.ends_with(sdp.URI_SDES_MID) {
+            a.value = "12 ${sdp.URI_SDES_MID}"
+        } else if a.key == sdp.ATTR_EXTMAP && a.value.ends_with(sdp.URI_SDES_RTP_STREAM_ID) {
+            a.value = "13 ${sdp.URI_SDES_RTP_STREAM_ID}"
+        }
+    }
+    let _ = w.alice.apply_remote(remapped)?
+    w.alice.write_rtp(packet(200, 2, 96), START)?
+    let .Rtp(remapped_wire) = w.alice.take_datagrams()[0] else { assert false; return }
+    let remapped_pkt = rtp.Packet.unmarshal(remapped_wire)?
+    assert remapped_pkt.header.extensions.get_view(12) == .Some(std.bytes.of_str("m0"))
+    assert remapped_pkt.header.extensions.get_view(13) == .Some(std.bytes.of_str("hi"))
+    assert remapped_pkt.header.extensions.get_view(old_mid_id).is_none()
+    assert remapped_pkt.header.extensions.get_view(old_rid_id).is_none()
+
+    // Restoring the checkpoint must restore the original SDES MID and RID extension IDs on the sending route.
+    w.alice.restore(move saved)
+    w.alice.write_rtp(packet(200, 3, 96), START)?
+    let .Rtp(restored_wire) = w.alice.take_datagrams()[0] else { assert false; return }
+    let restored_pkt = rtp.Packet.unmarshal(restored_wire)?
+    assert restored_pkt.header.extensions.get_view(old_mid_id) == .Some(std.bytes.of_str("m0"))
+    assert restored_pkt.header.extensions.get_view(old_rid_id) == .Some(std.bytes.of_str("hi"))
+    assert restored_pkt.header.extensions.get_view(12).is_none()
+    assert restored_pkt.header.extensions.get_view(13).is_none()
+}

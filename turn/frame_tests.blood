@@ -87,3 +87,9 @@ test "a first byte between the two ranges ends the stream" {
         assert (try frame_length([first, 0, 0, 0])) is .Err(.NotTurn)
     }
 }
+
+test "a stream STUN frame with non-4-byte-aligned length is refused" {
+    for bad_len in [1u8, 2, 3, 5, 7] {
+        assert (try frame_length([0, 1, 0, bad_len])) is .Err(.NotTurn)
+    }
+}

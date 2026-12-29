@@ -2,13 +2,20 @@
 namespace turn
 
 /// receive_packet reads one packet from the server and drops what it cannot use.
-priv fn receive_packet(mut c: Client, packet: Vec<u8>, now: u64) needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
-    // Channel frames carry most of the data.
+priv fn receive_packet(mut c: Client, move packet: Vec<u8>, now: u64) needs { blood_crypto.Native, PasswordHash } fails { stun.Error } {
+    // Channel frames carry most of the data; index sequentially allocated channels in O(1).
     if is_channel_data(packet) {
-        let .Ok(data) = try channel_payload(packet) else { return }
+        let end = CHANNEL_HEADER_SIZE + std.bytes.load_u16_be(packet, 2).to_u64()
+        if packet.len() < end { return }
         let number = channel_number(packet)
-        let .Some(at) = c.channels.find_index { channel => channel.number == number } else { return }
-        c.effects.push(.Data { peer: c.channels[at].peer, data: data.to_vec() })
+        let idx = (number - MIN_CHANNEL).to_u64()
+        let at: u64 = if idx < c.channels.len() && c.channels[idx].number == number {
+            idx
+        } else {
+            let .Some(found) = c.channels.find_index { channel => channel.number == number } else { return }
+            found
+        }
+        c.effects.push(.Data { peer: c.channels[at].peer, data: packet[CHANNEL_HEADER_SIZE..end].to_vec() })
         return
     }
 
@@ -81,13 +88,18 @@ priv fn Client.learn_auth(mut c: Client, message: stun.Message) -> bool needs { 
     let realm = message.text(stun.ATTR_REALM) ?? known
     if realm.is_empty() || nonce.is_empty() { return false }
 
-    // Use the OAuth MAC key directly when configured; otherwise derive the RFC 8489 MD5 long-term key.
+    // Use the OAuth MAC key directly when configured; otherwise assemble and cleanse the MD5 key input in place.
     let key = if c.config.oauth is .Some(oauth) {
         if oauth.mac_key.is_empty() { return false }
         oauth.mac_key.clone()
     } else {
-        let raw = std.bytes.of_str(stun.long_term_key_text(c.config.username, realm, c.config.password))
+        let raw: Vec<u8> = Vec.with_capacity_u8(c.config.username.len() + 1 + realm.len() + 1 + c.config.password.len())
         defer blood_crypto.cleanse(mut raw[..])
+        raw.push_str(c.config.username)
+        raw.push_byte(':')
+        raw.push_str(realm)
+        raw.push_byte(':')
+        raw.push_str(c.config.password)
         PasswordHash.md5(raw)
     }
     cleanse_auth(mut c)

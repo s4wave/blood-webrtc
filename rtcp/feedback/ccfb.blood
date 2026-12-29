@@ -79,8 +79,8 @@ priv fn ecn_to_bits(ecn: Ecn) -> u16 {
     }
 }
 
-/// read_ccfb reads the body of an RFC 8888 congestion control feedback packet.
-priv fn read_ccfb(body: [u8]) -> CongestionControlFeedback fails { Error } {
+/// read_ccfb reads the body of an RFC 8888 congestion control feedback packet within metric_budget.
+priv fn read_ccfb(body: [u8], metric_budget: u64) -> CongestionControlFeedback fails { Error } {
     // The body starts with sender_ssrc and ends with the 4-byte report timestamp.
     if body.len() < 8 { fail .UnexpectedEnd }
     let end = body.len() - 4
@@ -98,7 +98,7 @@ priv fn read_ccfb(body: [u8]) -> CongestionControlFeedback fails { Error } {
         let media_ssrc = std.bytes.load_u32_be(body, at)
         let begin_seq = std.bytes.load_u16_be(body, at + 4)
         let num_reports = std.bytes.load_u16_be(body, at + 6).to_u64()
-        if num_reports > MAX_CCFB_METRICS || num_reports > MAX_CCFB_TOTAL_METRICS - total_metrics {
+        if num_reports > MAX_CCFB_METRICS || num_reports > metric_budget - total_metrics {
             fail .TooLong { kind: KIND_TRANSPORT_FEEDBACK }
         }
         total_metrics += num_reports

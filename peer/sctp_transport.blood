@@ -26,6 +26,8 @@ pub struct SctpTransport {
     priv counts: stats.PeerConnectionStats
     /// numbers finds a channel that is not closed by its id.
     priv numbers: Map<u16, u64>
+    /// last_num_at caches the most recently accessed slot in numbers to skip hash probes.
+    priv last_num_at: u64 = 0
     /// watched lists the channels whose queue is above its threshold.
     priv watched: Vec<u64>
 }
@@ -46,6 +48,9 @@ pub fn Connection.data_channel(c: Connection, channel: u64) -> Option<DataChanne
 
 /// place_of finds the place of a channel in the ordered list.
 priv fn place_of(d: SctpTransport, number: u64) -> Option<u64> {
+    // Before old closed channels are pruned, channel number matches its vector index directly.
+    if number < d.channels.len() && d.channels[number].number == number { return .Some(number) }
+
     // Half of the rest goes in every round.
     let (low, high) = (0u64, d.channels.len())
     while low < high {
@@ -200,13 +205,17 @@ priv fn open_channel(mut d: SctpTransport, at: u64, now: u64) fails { datachanne
     d.numbers.insert(id, d.channels[at].number)
 }
 
-/// carry_channel_effect does what the association asks for.
-priv fn carry_channel_effect(mut c: Connection, move effect: datachannel.Effect, now: u64) needs { blood_crypto.Native } {
+/// carry_channel_effect does what the association asks for and reports whether another layer gained work.
+priv fn carry_channel_effect(mut c: Connection, move effect: datachannel.Effect, now: u64) -> bool needs { blood_crypto.Native } {
     match move effect {
-        .Transmit(packet) => { if (try c.secure[0].transport.send(packet)).is_err() { return } }
+        .Transmit(packet) => {
+            if (try c.secure[0].transport.send(packet)).is_err() { return false }
+            false
+        }
         .Connected => {
             c.data.state = .Connected
             for at in 0..c.data.channels.len() { if c.data.channels[at].state == .Connecting { note_open(mut c, at) } }
+            false
         }
         .Opened { id, options } => {
             let at = add_channel(mut c.data, DataChannel { number: 0, options: move options, id: .Some(id), is_remote: true, state: .Open, was_open: true })
@@ -215,19 +224,34 @@ priv fn carry_channel_effect(mut c: Connection, move effect: datachannel.Effect,
             c.data.counts.data_channels_accepted += 1
             c.data.counts.data_channels_opened += 1
             c.events.push(.DataChannelAnnounced { channel: number })
+            false
         }
         .Message { id, text, data } => {
-            let number = c.data.numbers.get_cloned(id) ?? return
-            let at = place_of(c.data, number) ?? return
+            let number: u64 = if c.data.last_num_at < c.data.numbers.len() && c.data.numbers.keys_view()[c.data.last_num_at] == id {
+                c.data.numbers.values_view()[c.data.last_num_at]
+            } else {
+                let .Some(slot) = c.data.numbers.index_of_opt(id) else { return false }
+                c.data.last_num_at = slot
+                c.data.numbers.values_view()[slot]
+            }
+            let at = place_of(c.data, number) ?? return false
             c.data.channels[at].messages_received += 1
             c.data.channels[at].bytes_received += data.len()
             c.events.push(.DataChannelMessage { channel: number, is_text: text, data: move data })
+            false
         }
-        .ChannelClosed(id) => { note_closed(mut c, place_of(c.data, c.data.numbers.get_cloned(id) ?? return) ?? return) }
+        .ChannelClosed(id) => {
+            note_closed(mut c, place_of(c.data, c.data.numbers.get_cloned(id) ?? return false) ?? return false)
+            false
+        }
         .Closed(_) => {
             // A graceful close goes on with DTLS.
             end_channels(mut c)
-            if c.closes_at.is_some() { c.close(now) }
+            if c.closes_at.is_some() {
+                c.close(now)
+                return true
+            }
+            false
         }
     }
 }
@@ -261,12 +285,24 @@ priv fn end_channels(mut c: Connection) {
 
 /// report_low_queues tells the application which queues fell to their threshold. It looks only at queues that were above it.
 priv fn report_low_queues(mut c: Connection) {
-    // Most calls find nothing to watch.
+    // Most calls find nothing to watch; compact c.data.watched in place when active.
     if c.data.watched.is_empty() { return }
-    let kept: Vec<u64> = []
-    for number in move std.mem.take(mut c.data.watched) {
-        let at = place_of(c.data, number) ?? continue
-        if c.buffered_amount(number) > c.data.channels[at].low_threshold { kept.push(number) } else { c.events.push(.BufferedAmountLow { channel: number }) }
+    let has_assoc = !c.data.associations.is_empty()
+    let write: u64 = 0
+    for read in 0..c.data.watched.len() {
+        let number = c.data.watched[read]
+        let .Some(at) = place_of(c.data, number) else { continue }
+        let buffered: u64 = if has_assoc {
+            if c.data.channels[at].id is .Some(id) { c.data.associations[0].buffered(id) } else { 0 }
+        } else {
+            0
+        }
+        if buffered > c.data.channels[at].low_threshold {
+            c.data.watched[write] = number
+            write += 1
+        } else {
+            c.events.push(.BufferedAmountLow { channel: number })
+        }
     }
-    c.data.watched = move kept
+    c.data.watched.truncate(write)
 }

@@ -117,9 +117,6 @@ priv fn parse_signed(field: str) -> i64 fails { Error } {
 
 /// span_equals reports whether text[start..end] equals expected byte-for-byte without allocating.
 priv fn span_equals(text: str, start: u64, end: u64, expected: str) -> bool {
-    if end - start != expected.len() { return false }
-    for i in 0..expected.len() {
-        if text.byte(start + i) != expected.byte(i) { return false }
-    }
-    true
+    let slice: view str = text[start..end]
+    slice == expected
 }

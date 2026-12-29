@@ -59,10 +59,13 @@ pub fn channel_payload(frame: [u8]) -> [u8] fails { FrameError } {
 
 /// frame_length returns the size of the first frame in the bytes of a stream, or none while its header is incomplete.
 pub fn frame_length(stream: [u8]) -> Option<u64> fails { FrameError } {
-    // The first byte tells the two kinds of frames apart.
+    // The first byte tells the two kinds of frames apart; RFC 8489 STUN lengths must be multiples of 4.
     if stream.len() < CHANNEL_HEADER_SIZE { return .None }
     let length = std.bytes.load_u16_be(stream, 2).to_u64()
-    if stream[0] < 4 { return .Some(STUN_HEADER_SIZE + length) }
+    if stream[0] < 4 {
+        if (length & 3) != 0 { fail .NotTurn }
+        return .Some(STUN_HEADER_SIZE + length)
+    }
     if !is_channel_data(stream) { fail .NotTurn }
     .Some(CHANNEL_HEADER_SIZE + padded(length))
 }

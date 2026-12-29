@@ -107,6 +107,11 @@ pub fn Transport.free(move t: Transport) needs { blood_crypto.Native } {
     conn.free()
 }
 
+/// has_effects reports whether any actions are queued for the host.
+pub fn Transport.has_effects(t: Transport) -> bool {
+    !t.effects.is_empty()
+}
+
 /// take_effects returns the queued actions and empties the queue.
 pub fn Transport.take_effects(mut t: Transport) -> Vec<Effect> {
     std.mem.take(mut t.effects)
@@ -176,11 +181,15 @@ priv fn is_single_app_record(packet: [u8]) -> bool {
 
 /// read_single_app_message decrypts a single application data record without an extra trailing WantInput read.
 priv fn read_single_app_message(mut t: Transport, bound: u64) needs { blood_crypto.Native } {
-    // Plaintext of one DTLS record is strictly shorter than its ciphertext, so one read drains it completely.
-    let result = try t.conn.read(std.num.max(bound, 1))
-    flush(mut t)
+    // Plaintext of one DTLS record fits strictly within bound minus the 13-byte record header.
+    let result = try t.conn.read(std.num.max(bound.saturating_sub(13), 1))
     match move result {
         .Ok((step, data)) => {
+            if step == .Ready {
+                t.effects.push(.Message { data: move data })
+                return
+            }
+            flush(mut t)
             if step == .WantInput {
                 t.has_buffered = true
                 t.largest = std.num.max(t.largest, bound)
@@ -189,11 +198,12 @@ priv fn read_single_app_message(mut t: Transport, bound: u64) needs { blood_cryp
             if step == .Closed {
                 say_goodbye(mut t)
                 finish(mut t, .PeerClosed)
-                return
             }
-            t.effects.push(.Message { data: move data })
         }
-        .Err(_) => finish(mut t, .Failed),
+        .Err(_) => {
+            flush(mut t)
+            finish(mut t, .Failed)
+        }
     }
 }
 

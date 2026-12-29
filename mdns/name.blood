@@ -61,10 +61,10 @@ priv fn read_name(packet: [u8], start: u64) -> Name fails { Malformed } {
             return Name { text: normalize(text.into_str_lossy()), next: next ?? at + 1 }
         }
 
-        // Two set bits mark a jump.
+        // Two set bits mark a jump, which must stay past the 12-byte DNS header and strictly move backward.
         if length >= 0xc0 {
             let target = (length & 0x3f) * 256 + byte_at(packet, at + 1)?.to_u64()
-            if target >= lowest { fail Malformed {} }
+            if target < HEADER_SIZE || target >= lowest { fail Malformed {} }
             if next is .None { next = .Some(at + 2) }
             lowest = target
             at = target

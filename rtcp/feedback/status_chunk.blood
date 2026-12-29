@@ -81,14 +81,11 @@ priv fn chunk_counts(word: u16, limit: u64) -> (u64, u64) {
         return (count, count * delta_size)
     }
 
-    // Single-bit status vectors encode 0 (not received) or 1 (1-byte delta).
+    // Single-bit status vectors encode 0 (not received) or 1 (1-byte delta); count set bits in O(1).
     if (word >> 14) & 1 == 0 {
         let count = std.num.min(14, limit)
-        let deltas: u64 = 0
-        for i in 0..count {
-            if ((word >> (13 - i).to_u16()) & 1) != 0 { deltas += 1 }
-        }
-        return (count, deltas)
+        let bits = (word & 0x3fff) >> (14 - count).to_u16()
+        return (count, bits.popcount().to_u64())
     }
 
     // Two-bit status vectors encode up to 7 arbitrary 2-bit symbols.

@@ -13,6 +13,8 @@ pub struct Receiver {
     priv rtcp: SessionKeys
     /// rtp_windows holds the window of each RTP stream.
     priv rtp_windows: Map<u32, ReplayWindow>
+    /// last_rtp_at caches the most recently accessed slot in rtp_windows to skip hash probes.
+    priv last_rtp_at: u64 = 0
     /// rtcp_windows holds the window of each RTCP sender.
     priv rtcp_windows: Map<u32, ReplayWindow>
 }
@@ -46,10 +48,15 @@ pub fn Receiver.cleanse(mut r: Receiver) needs { blood_crypto.Native } {
 
 /// open_rtp returns the RTP packet behind its protected form.
 pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // Find the index and refuse a replay before any cryptography unless replay protection is disabled.
+    // Find the index using the cached slot before probing the map, and refuse replays early.
     let header = read_header(packet)?
-    let slot = r.rtp_windows.index_of_opt(header.ssrc)
+    let slot: Option<u64> = if r.last_rtp_at < r.rtp_windows.len() && r.rtp_windows.keys_view()[r.last_rtp_at] == header.ssrc {
+        .Some(r.last_rtp_at)
+    } else {
+        r.rtp_windows.index_of_opt(header.ssrc)
+    }
     let index = if slot is .Some(at) {
+        r.last_rtp_at = at
         estimate_index(r.rtp_windows.values_view()[at].highest, header.sequence)
     } else {
         header.sequence.to_u64()
@@ -69,6 +76,7 @@ pub fn Receiver.open_rtp(mut r: Receiver, move packet: Vec<u8>) -> Vec<u8> needs
     } else {
         let window_size = if r.config.disable_srtp_replay_protection { 64 } else { r.config.srtp_replay_protection_window }
         r.rtp_windows.insert(header.ssrc, new_window_with_size(index, window_size))
+        if r.rtp_windows.index_of_opt(header.ssrc) is .Some(at) { r.last_rtp_at = at }
     }
     plain
 }

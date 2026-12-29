@@ -115,5 +115,20 @@ test "ccfb rejects multi-block packets exceeding the total metric budget" {
         for _ in 0..16000u64 { raw.push_u16_be(0) }
     }
     raw.push_u32_be(0)
-    assert (try read_ccfb(raw.view_of())).err() == .Some(.TooLong { kind: KIND_TRANSPORT_FEEDBACK })
+    assert (try read_ccfb(raw.view_of(), MAX_CCFB_TOTAL_METRICS)).err() == .Some(.TooLong { kind: KIND_TRANSPORT_FEEDBACK })
+
+    // Compound datagrams carrying multiple CCFB packets must also respect MAX_CCFB_TOTAL_METRICS.
+    let one = CongestionControlFeedback {
+        sender_ssrc: 0x11223344,
+        blocks: [CcfbBlock { media_ssrc: 1, begin_seq: 0, metrics: Vec.filled(16000, CcfbMetric {}) }],
+        report_timestamp: 1,
+    }
+    let compound = marshal([
+        .CongestionControlFeedback(one.clone()),
+        .CongestionControlFeedback(one.clone()),
+        .CongestionControlFeedback(one.clone()),
+        .CongestionControlFeedback(one.clone()),
+        .CongestionControlFeedback(move one),
+    ])?
+    assert (try unmarshal(compound)).err() == .Some(.TooLong { kind: KIND_TRANSPORT_FEEDBACK })
 }

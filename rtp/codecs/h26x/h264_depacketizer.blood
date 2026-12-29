@@ -21,10 +21,10 @@ pub fn H264Depacketizer.push(mut d: H264Depacketizer, payload: [u8]) -> Vec<u8> 
     let partial = std.mem.take(mut d.partial)
     if payload.is_empty() { fail .UnexpectedEnd }
     let kind = payload[0] & H264_TYPE_MASK
-    let out = std.bytes.Bytes.new()
 
     // A plain unit is the whole payload.
     if kind > 0 && kind < H264_STAP_A {
+        let out = std.bytes.Bytes.with_capacity(payload.len() + 4)
         push_unit(mut out, d.framing, payload)
         return out.into_vec()
     }
@@ -47,7 +47,12 @@ pub fn H264Depacketizer.push(mut d: H264Depacketizer, payload: [u8]) -> Vec<u8> 
     partial.push_bytes(payload[2..])
 
     // The last fragment completes the unit.
-    if ends { push_unit(mut out, d.framing, partial.view_of()) } else { d.partial = move partial }
+    if !ends {
+        d.partial = move partial
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(partial.len() + 4)
+    push_unit(mut out, d.framing, partial.view_of())
     out.into_vec()
 }
 

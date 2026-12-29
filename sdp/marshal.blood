@@ -45,10 +45,11 @@ priv fn push_media(mut out: std.text.Builder, media: Media) {
 
     // Write the transport protocol stack and format list.
     out.push_byte(' ')
-    push_joined(mut out, media.protocols, "/")
+    push_joined_byte(mut out, media.protocols, '/')
     out.push_byte(' ')
-    push_joined(mut out, media.formats, " ")
-    out.push_str("\r\n")
+    push_joined_byte(mut out, media.formats, ' ')
+    out.push_byte('\r')
+    out.push_byte('\n')
 
     // Write the lines that belong to it.
     push_optional(mut out, "i=", media.title)
@@ -151,13 +152,15 @@ priv fn push_time_zones(mut out: std.text.Builder, zones: Vec<TimeZone>) {
 /// push_attributes writes the "a=" lines, where an empty value omits the colon.
 priv fn push_attributes(mut out: std.text.Builder, attributes: Vec<Attribute>) {
     for attribute in attributes {
-        out.push_str("a=")
+        out.push_byte('a')
+        out.push_byte('=')
         out.push_str(attribute.key)
         if !attribute.value.is_empty() {
             out.push_byte(':')
             out.push_str(attribute.value)
         }
-        out.push_str("\r\n")
+        out.push_byte('\r')
+        out.push_byte('\n')
     }
 }
 
@@ -165,7 +168,8 @@ priv fn push_attributes(mut out: std.text.Builder, attributes: Vec<Attribute>) {
 priv fn push_line(mut out: std.text.Builder, prefix: str, value: str) {
     out.push_str(prefix)
     out.push_str(value)
-    out.push_str("\r\n")
+    out.push_byte('\r')
+    out.push_byte('\n')
 }
 
 /// push_optional writes one line when its value is present.
@@ -187,10 +191,10 @@ priv fn estimate_marshal_capacity(s: Session) -> u64 {
     cap
 }
 
-/// push_joined writes the parts with a separator between them.
-priv fn push_joined(mut out: std.text.Builder, parts: Vec<str>, separator: str) {
+/// push_joined_byte writes the parts separated by one ASCII byte.
+priv fn push_joined_byte(mut out: std.text.Builder, parts: Vec<str>, separator: u8) {
     for i in 0..parts.len() {
-        if i > 0 { out.push_str(separator) }
+        if i > 0 { out.push_byte(separator) }
         out.push_str(parts[i])
     }
 }

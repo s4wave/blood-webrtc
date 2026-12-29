@@ -220,7 +220,7 @@ priv fn Client.handle(mut c: Client, move event: Event, now: u64) needs { blood_
             c.phase = .Allocating
             send_request(mut c, .Allocate, 0, now)?
         }
-        .Packet(packet) => receive_packet(mut c, packet, now)?,
+        .Packet(packet) => receive_packet(mut c, move packet, now)?,
         .Send { peer, data } => send_or_queue(mut c, peer, move data, now)?,
         .Permit(peer) => { if c.phase == .Active { let _ = permit_peer(mut c, peer, now)? } }
         .Timer => c.tick(now)?,

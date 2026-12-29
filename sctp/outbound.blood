@@ -151,7 +151,7 @@ priv fn new_outbound(config: Config, tsn: u32) -> Outbound {
 /// open_lane returns the index of a stream's lane.
 priv fn open_lane(mut o: Outbound, stream: u16) -> u64 {
     // Check the single-slot cache first to avoid hash probes on active streams.
-    if !o.lanes.is_empty() && o.lanes[o.last_lane_at].stream == stream { return o.last_lane_at }
+    if o.last_lane_at < o.lanes.len() && o.lanes[o.last_lane_at].stream == stream { return o.last_lane_at }
     if o.index.lookup(stream) is .Some(lane) {
         o.last_lane_at = lane
         return lane
@@ -196,14 +196,15 @@ priv fn flush(mut a: Association, now: u64) {
     let has_data = carries_data(a.phase)
     if has_data && a.outbound.skip_due { send_skip(mut a, now) }
 
-    // Fill one packet after the other with right-sized buffers for SACK-only and single-small-message packets.
-    while a.inbound.ack_now || (has_data && (may_resend(a.outbound) || may_send(a.outbound))) {
-        let packet = new_packet_with_capacity(a.config, a.peer_tag, flush_packet_capacity(a, has_data))
+    // Fill one packet after the other with right-sized buffers, evaluating send readiness once per packet.
+    loop {
+        let can_resend = has_data && may_resend(a.outbound)
+        let can_send = has_data && !can_resend && may_send(a.outbound)
+        if !a.inbound.ack_now && !can_resend && !can_send { break }
+        let packet = new_packet_with_capacity(a.config, a.peer_tag, flush_packet_capacity(a, can_resend, can_send))
         if a.inbound.ack_now { push_sack(mut a, mut packet) }
-        if has_data {
-            push_lost(mut a, mut packet, now)
-            push_unsent(mut a, mut packet, now)
-        }
+        if can_resend { push_lost(mut a, mut packet, now) }
+        if can_send || (has_data && can_resend && may_send(a.outbound)) { push_unsent(mut a, mut packet, now) }
         if packet.len() > HEADER_SIZE { transmit(mut a, move packet) }
     }
 
@@ -212,15 +213,15 @@ priv fn flush(mut a: Association, now: u64) {
 }
 
 /// flush_packet_capacity estimates the byte capacity needed for the next outbound packet in flush.
-priv fn flush_packet_capacity(a: Association, has_data: bool) -> u64 {
+priv fn flush_packet_capacity(a: Association, can_resend: bool, can_send: bool) -> u64 {
     // Size SACK-only packets tightly instead of reserving a full MTU.
     let sack_bytes = if a.inbound.ack_now { 16 + a.inbound.gaps.len() * 4 + a.inbound.duplicates.len() * 4 } else { 0 }
-    if !has_data || (!may_resend(a.outbound) && !may_send(a.outbound)) {
+    if !can_resend && !can_send {
         return std.num.min(a.config.max_packet, HEADER_SIZE + sack_bytes)
     }
 
     // Size packets carrying a single trailing small message tightly; multi-message bursts take a full MTU.
-    if a.outbound.lost.is_empty() && a.outbound.sending + 1 == queue_end(a.outbound.messages) {
+    if !can_resend && a.outbound.sending + 1 == queue_end(a.outbound.messages) {
         let at = slot(a.outbound.messages, a.outbound.sending)
         let rem = a.outbound.messages.items[at].data.len() - a.outbound.messages.items[at].cut
         return std.num.min(a.config.max_packet, HEADER_SIZE + sack_bytes + DATA_HEADER_SIZE + padded(rem))

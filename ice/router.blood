@@ -42,6 +42,11 @@ pub fn Router.unregister(mut r: Router, ufrag: str, agent: u64) {
 ///
 /// Only our own packets teach the router, so a stranger cannot fill it or take over an address.
 pub fn Router.learn(mut r: Router, remote: std.sys.SocketAddr, agent: u64) {
+    // Fast path: most packets reuse the latest owner of remote without modifying either map.
+    if r.owners.get_view(remote) is .Some(existing) {
+        if !existing.is_empty() && existing[existing.len() - 1] == agent { return }
+    }
+
     // An address that is new to the agent has to be found again when the agent leaves.
     let owners = r.owners.remove(remote) ?? []
     if !owners.contains(agent) {

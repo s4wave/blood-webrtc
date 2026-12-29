@@ -11,8 +11,8 @@ Lock {
       name: "blood_crypto"
       url: "https://github.com/s4wave/blood-crypto"
       version: "0.1.0"
-      commit: "b2b9024c0c560cf5e9b8265d57f7845d7d50a76c"
-      hash: "blake3:4cd195ec079c26e3f9983527fd7ea615821fc8e53e4e675f86feba6877dd7789"
+      commit: "011628053dee3d034823f11facdd32ff5ddfca72"
+      hash: "blake3:796a4c0f87a9fe6896f236c6aedf58fabf12f7dbb60431a9e72977a7a4c91fb9"
       allow_ffi: true
     }
   ]

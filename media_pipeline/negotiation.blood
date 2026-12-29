@@ -17,7 +17,9 @@ pub enum Role {
 ///
 /// A section without a transceiver gets a new one, unless the peer rejects it or has added MAX_ANNOUNCED. Media flows after settle.
 pub fn Pipeline.apply_remote<I: interceptor.Interceptor>(mut p: Pipeline<I>, session: sdp.Session) -> Vec<Option<u64>> fails { media_engine.Error } {
+    // Apply remote codecs and extensions, then refresh cached SDES extension IDs on active senders.
     p.engine.apply_remote(session)?
+    refresh_outgoing_extensions(mut p)
     let numbers: Vec<Option<u64>> = []
     for media in session.media {
         // Data channels have no transceiver.

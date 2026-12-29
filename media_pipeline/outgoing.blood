@@ -16,6 +16,41 @@ pub fn Pipeline.add_layer<I>(mut p: Pipeline<I>, index: u64, move info: media_pi
     add_encoding(mut p.transceivers[index].sender, move info, numbers)?
 }
 
+/// make_outgoing builds an Outgoing route with cached SDES MID and RID header extension IDs.
+priv fn make_outgoing<I>(p: Pipeline<I>, index: u64, layer: u64, is_repair: bool) -> Outgoing {
+    // Look up negotiated SDES header extension IDs once so add_names skips engine scans per packet.
+    let kind = p.transceivers[index].kind
+    let mid_ext_id = p.engine.extension_id(sdp.URI_SDES_MID, kind)
+    let rid_uri = if is_repair { sdp.URI_SDES_REPAIRED_RTP_STREAM_ID } else { sdp.URI_SDES_RTP_STREAM_ID }
+    let rid_ext_id = p.engine.extension_id(rid_uri, kind)
+    Outgoing { transceiver: index, layer, is_repair, mid_ext_id, rid_ext_id }
+}
+
+/// refresh_outgoing_extensions updates cached SDES MID and RID header extension IDs on every outgoing route.
+priv fn refresh_outgoing_extensions<I>(mut p: Pipeline<I>) {
+    // Look up negotiated extension IDs per media kind once before updating routes in place.
+    if p.outgoing.is_empty() { return }
+    let audio_mid = p.engine.extension_id(sdp.URI_SDES_MID, .Audio)
+    let audio_rid = p.engine.extension_id(sdp.URI_SDES_RTP_STREAM_ID, .Audio)
+    let audio_rrid = p.engine.extension_id(sdp.URI_SDES_REPAIRED_RTP_STREAM_ID, .Audio)
+    let video_mid = p.engine.extension_id(sdp.URI_SDES_MID, .Video)
+    let video_rid = p.engine.extension_id(sdp.URI_SDES_RTP_STREAM_ID, .Video)
+    let video_rrid = p.engine.extension_id(sdp.URI_SDES_REPAIRED_RTP_STREAM_ID, .Video)
+
+    // Refresh every outgoing route with the current extension IDs for its transceiver's kind.
+    for i in 0..p.outgoing.len() {
+        let tr = p.outgoing.values_view()[i].transceiver
+        let is_audio = p.transceivers[tr].kind == .Audio
+        let routes = p.outgoing.values_view_mut()
+        routes[i].mid_ext_id = if is_audio { audio_mid } else { video_mid }
+        routes[i].rid_ext_id = if routes[i].is_repair {
+            if is_audio { audio_rrid } else { video_rrid }
+        } else {
+            if is_audio { audio_rid } else { video_rid }
+        }
+    }
+}
+
 /// shares_number reports whether two layers use a stream number twice.
 priv fn shares_number(a: StreamNumbers, b: StreamNumbers) -> bool {
     a.ssrc == b.ssrc || a.repair_ssrc == .Some(b.ssrc) || b.repair_ssrc == .Some(a.ssrc) || (a.repair_ssrc.is_some() && a.repair_ssrc == b.repair_ssrc)
@@ -62,7 +97,7 @@ pub fn Pipeline.replace_track<I: interceptor.Interceptor>(
         if numbers.repair_ssrc is .Some(ssrc) {
             if next_repair is .Some(payload_type) {
                 stream.repair = .Some(interceptor.Repair { ssrc, payload_type, first_sequence: numbers.repair_sequence })
-                p.outgoing.insert(ssrc, Outgoing { transceiver: index, layer, is_repair: true })
+                p.outgoing.insert(ssrc, make_outgoing(p, index, layer, true))
             }
         }
         p.interceptor.bind_local(stream, now)
@@ -127,10 +162,10 @@ priv fn start_sending<I: interceptor.Interceptor>(mut p: Pipeline<I>, index: u64
         if numbers.repair_ssrc is .Some(ssrc) {
             if formats.repair_of(format.payload_type) is .Some(payload_type) {
                 repair = .Some(interceptor.Repair { ssrc, payload_type, first_sequence: numbers.repair_sequence })
-                p.outgoing.insert(ssrc, Outgoing { transceiver: index, layer, is_repair: true })
+                p.outgoing.insert(ssrc, make_outgoing(p, index, layer, true))
             }
         }
-        p.outgoing.insert(numbers.ssrc, Outgoing { transceiver: index, layer, is_repair: false })
+        p.outgoing.insert(numbers.ssrc, make_outgoing(p, index, layer, false))
 
         // From here on packets pass.
         let stream = describe_stream(p, index, numbers.ssrc, format, .SendOnly)
@@ -164,19 +199,35 @@ priv fn describe_stream<I>(p: Pipeline<I>, index: u64, ssrc: u32, format: media_
     }
 }
 
+/// lookup_outgoing returns the route of an outgoing SSRC using the single-slot cache before probing the map.
+priv fn lookup_outgoing<I>(mut p: Pipeline<I>, ssrc: u32) -> Option<Outgoing> {
+    if p.last_out_at < p.outgoing.len() && p.outgoing.keys_view()[p.last_out_at] == ssrc {
+        return .Some(p.outgoing.values_view()[p.last_out_at])
+    }
+    let .Some(at) = p.outgoing.index_of_opt(ssrc) else { return .None }
+    p.last_out_at = at
+    .Some(p.outgoing.values_view()[at])
+}
+
 /// write_rtp sends a packet of a settled layer.
 pub fn Pipeline.write_rtp<I: interceptor.Interceptor>(mut p: Pipeline<I>, move packet: rtp.Packet, now: u64) fails { media_pipeline.track.Error, rtp.Error } {
-    let .Some(route) = p.outgoing.get_cloned(packet.header.ssrc) else { fail media_pipeline.track.Error.NotBound }
+    let .Some(route) = lookup_outgoing(mut p, packet.header.ssrc) else { fail media_pipeline.track.Error.NotBound }
     if route.is_repair { fail media_pipeline.track.Error.NotBound }
     p.interceptor.write_rtp(mut packet, now)?
-    p.queue_rtp(move packet)?
+    p.queue_rtp_routed(.Some(route), move packet)?
 }
 
 /// queue_rtp names a packet if the peer may not know its stream, and hands it to the transport.
 ///
 /// It takes one buffer and one map lookup per packet, whatever the number of streams.
 priv fn Pipeline.queue_rtp<I>(mut p: Pipeline<I>, move packet: rtp.Packet) fails { rtp.Error } {
-    if p.outgoing.get_cloned(packet.header.ssrc) is .Some(route) { if !route.is_known { p.add_names(route, mut packet)? } }
+    let route = lookup_outgoing(mut p, packet.header.ssrc)
+    p.queue_rtp_routed(route, move packet)?
+}
+
+/// queue_rtp_routed marshals and queues an RTP packet whose outgoing route has already been resolved.
+priv fn Pipeline.queue_rtp_routed<I>(mut p: Pipeline<I>, route: Option<Outgoing>, move packet: rtp.Packet) fails { rtp.Error } {
+    if route is .Some(r) { if !r.is_known { p.add_names(r, mut packet)? } }
     let out = std.bytes.Bytes.with_capacity(packet.header.size() + packet.payload.len() + packet.padding.to_u64() + TAG_ROOM)
     packet.marshal_into(mut out)?
     p.datagrams.push(.Rtp(out.into_vec()))
@@ -187,15 +238,14 @@ priv fn Pipeline.add_names<I>(p: Pipeline<I>, route: Outgoing, mut packet: rtp.P
     // An application that writes its own extension block keeps it.
     if packet.header.extensions.form() is .Raw { .. } { return }
     let t: view Transceiver = p.transceivers[route.transceiver]
-    if t.mid is .Some(mid) {
-        if p.engine.extension_id(sdp.URI_SDES_MID, t.kind) is .Some(id) { packet.header.extensions.set_widening(id, std.bytes.of_str(mid))? }
+    if route.mid_ext_id is .Some(id) {
+        if t.mid is .Some(mid) { packet.header.extensions.set_widening(id, std.bytes.of_str(mid))? }
     }
 
     // Retransmissions name the layer that they repair.
-    let rid = t.sender.encodings[route.layer].info.rid.clone()
+    let rid: view str = t.sender.encodings[route.layer].info.rid
     if rid.is_empty() { return }
-    let uri = if route.is_repair { sdp.URI_SDES_REPAIRED_RTP_STREAM_ID } else { sdp.URI_SDES_RTP_STREAM_ID }
-    if p.engine.extension_id(uri, t.kind) is .Some(id) { packet.header.extensions.set_widening(id, std.bytes.of_str(rid))? }
+    if route.rid_ext_id is .Some(id) { packet.header.extensions.set_widening(id, std.bytes.of_str(rid))? }
 }
 
 /// write_rtcp sends control packets in one datagram.

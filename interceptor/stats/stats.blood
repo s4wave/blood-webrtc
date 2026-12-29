@@ -48,6 +48,8 @@ priv struct Counter {
 pub struct Stats {
     /// counters holds each bound stream.
     priv counters: Map<u32, Counter>
+    /// last_at caches the most recently accessed counter slot to skip hash probes.
+    priv last_at: u64 = 0
     /// repair_owners maps a repair stream SSRC back to its media stream SSRC.
     priv repair_owners: Map<u32, u32>
 }
@@ -88,9 +90,17 @@ priv fn Stats.unbind(mut s: Stats, ssrc: u32) {
     if counters[at].bindings == 0 { let _ = s.counters.remove(ssrc) }
 }
 
+/// counter_slot returns the slot of ssrc in s.counters using the single-slot cache first.
+priv fn Stats.counter_slot(mut s: Stats, ssrc: u32) -> Option<u64> {
+    if s.last_at < s.counters.len() && s.counters.keys_view()[s.last_at] == ssrc { return .Some(s.last_at) }
+    let .Some(at) = s.counters.index_of_opt(ssrc) else { return .None }
+    s.last_at = at
+    .Some(at)
+}
+
 /// with_counter changes the counter of a bound stream.
 priv fn Stats.with_counter(mut s: Stats, ssrc: u32, change: |mut Counter| -> ()) {
-    if s.counters.index_of_opt(ssrc) is .Some(at) { s.counters.with_value_mut(at) { mut counter => change(mut counter) } }
+    if s.counter_slot(ssrc) is .Some(at) { s.counters.with_value_mut(at) { mut counter => change(mut counter) } }
 }
 
 /// receive counts a packet that arrived.
@@ -209,7 +219,7 @@ impl interceptor.Interceptor for Stats {
     }
     /// write_rtp counts a packet that leaves.
     fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
-        if x.counters.index_of_opt(packet.header.ssrc) is .Some(at) {
+        if x.counter_slot(packet.header.ssrc) is .Some(at) {
             x.counters.with_value_mut(at) { mut c => c.send(packet) }
         } else if x.repair_owners.lookup(packet.header.ssrc) is .Some(media_ssrc) {
             x.with_counter(media_ssrc) { mut c => c.send_retransmit(packet) }

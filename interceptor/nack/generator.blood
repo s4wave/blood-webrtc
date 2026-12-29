@@ -22,6 +22,8 @@ pub struct Generator {
     priv ssrc: u32
     /// logs holds the arrivals of each stream.
     priv logs: Map<u32, ReceiveLog>
+    /// last_at caches the most recently accessed stream slot to skip hash probes.
+    priv last_at: u64 = 0
     /// timer runs while a packet is missing.
     priv timer: interceptor.Timer
     /// missing is a buffer for the numbers of one request.
@@ -35,7 +37,17 @@ pub fn Generator.new(ssrc: u32, config: GeneratorConfig) -> Generator requires c
 
 /// record notes the arrival of a packet and starts the timer when one before it is missing.
 priv fn Generator.record(mut g: Generator, header: rtp.Header, now: u64) {
-    let .Some(at) = g.logs.index_of_opt(header.ssrc) else { return }
+    // Check the cached slot before probing the map.
+    let ssrc = header.ssrc
+    let at: u64 = if g.last_at < g.logs.len() && g.logs.keys_view()[g.last_at] == ssrc {
+        g.last_at
+    } else {
+        let .Some(found) = g.logs.index_of_opt(ssrc) else { return }
+        g.last_at = found
+        found
+    }
+
+    // Update the receive log and arm the NACK timer if a gap opened.
     let logs = g.logs.values_view_mut()
     logs[at].add(header.sequence_number)
     if g.logs.values_view()[at].has_gap() { g.timer.arm(now) }

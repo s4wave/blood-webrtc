@@ -10,6 +10,8 @@ pub struct Reporter {
     priv recorder: Recorder
     /// extensions holds the extension identifier of each stream.
     priv extensions: Map<u32, u8>
+    /// last_at caches the most recently accessed stream slot to skip hash probes.
+    priv last_at: u64 = 0
     /// epoch is the arrival of the first packet, from which the feedback counts time.
     priv epoch: Option<u64>
     /// timer runs while a packet awaits its report.
@@ -32,8 +34,15 @@ impl interceptor.Interceptor for Reporter {
     }
     /// read_rtp records the arrival of a numbered packet.
     fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
-        // Read the number.
-        let .Some(id) = x.extensions.get_cloned(packet.header.ssrc) else { return }
+        // Read the extension identifier using the single-slot cache before probing the map.
+        let ssrc = packet.header.ssrc
+        let id: u8 = if x.last_at < x.extensions.len() && x.extensions.keys_view()[x.last_at] == ssrc {
+            x.extensions.values_view()[x.last_at]
+        } else {
+            let .Some(at) = x.extensions.index_of_opt(ssrc) else { return }
+            x.last_at = at
+            x.extensions.values_view()[at]
+        }
         let .Some(value) = packet.header.extensions.get_view(id) else { return }
         let decoded = try rtp.decode_transport_sequence(value)
         let .Ok(sequence) = decoded else { return }
@@ -41,7 +50,7 @@ impl interceptor.Interceptor for Reporter {
         // Count the time in microseconds.
         let epoch = x.epoch ?? now
         x.epoch = .Some(epoch)
-        x.recorder.record(packet.header.ssrc, sequence, (now.saturating_sub(epoch) / 1000).to_i64())
+        x.recorder.record(ssrc, sequence, (now.saturating_sub(epoch) / 1000).to_i64())
         x.timer.arm(now)
     }
     /// next_deadline returns the time of the next report.

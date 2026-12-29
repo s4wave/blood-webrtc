@@ -7,6 +7,8 @@ pub struct Sequencer {
     priv next: u16
     /// extensions holds the extension identifier of each stream that negotiated the number.
     priv extensions: Map<u32, u8>
+    /// last_at caches the most recently accessed stream slot to skip hash probes.
+    priv last_at: u64 = 0
     /// repairs holds the retransmission stream of each stream that has one.
     priv repairs: Map<u32, u32>
 }
@@ -36,7 +38,14 @@ impl interceptor.Interceptor for Sequencer {
     }
     /// write_rtp numbers a packet.
     fn write_rtp(mut x: Self, mut packet: rtp.Packet, now: u64) fails { rtp.Error } {
-        let .Some(id) = x.extensions.get_cloned(packet.header.ssrc) else { return }
+        let ssrc = packet.header.ssrc
+        let id: u8 = if x.last_at < x.extensions.len() && x.extensions.keys_view()[x.last_at] == ssrc {
+            x.extensions.values_view()[x.last_at]
+        } else {
+            let .Some(at) = x.extensions.index_of_opt(ssrc) else { return }
+            x.last_at = at
+            x.extensions.values_view()[at]
+        }
         packet.header.extensions.set_widening(id, [(x.next >> 8).to_u8(), (x.next & 255).to_u8()])?
         x.next = x.next.wrapping_add(1)
     }

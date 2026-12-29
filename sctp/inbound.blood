@@ -116,11 +116,12 @@ priv fn receive_data(mut a: Association, flags: u8, value: [u8], now: u64) {
     if !record_number(mut a.inbound, tsn) { return }
     if flags & 8 != 0 { a.inbound.ack_now = true }
 
-    // Deliver complete single-chunk messages directly without building a Fragment wrapper.
+    // Deliver complete single-chunk messages directly without building a Fragment wrapper, ignoring reserved stream IDs.
     let begins = flags & 2 != 0
     let ends = flags & 1 != 0
     let ordered = flags & 4 == 0
     let stream = std.bytes.load_u16_be(value, 4)
+    if stream >= MAX_STREAMS { return }
     let ssn = std.bytes.load_u16_be(value, 6)
     let ppid = std.bytes.load_u32_be(value, 8)
     if begins && ends {
@@ -316,7 +317,7 @@ priv fn merge_bridge(mut fragments: Vec<Fragment>, idx: u64, data: [u8], move ri
 /// open_stream returns the index of an incoming stream.
 priv fn open_stream(mut i: Inbound, stream: u16) -> u64 {
     // Check the single-slot cache first to avoid hash lookups on active streams.
-    if !i.streams.is_empty() && i.streams[i.last_stream_at].stream == stream { return i.last_stream_at }
+    if i.last_stream_at < i.streams.len() && i.streams[i.last_stream_at].stream == stream { return i.last_stream_at }
     if i.index.lookup(stream) is .Some(at) {
         i.last_stream_at = at
         return at

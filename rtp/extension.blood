@@ -158,7 +158,7 @@ priv fn read_extensions(profile: u16, data: [u8]) -> Extensions fails { Error } 
 priv fn read_one_byte(data: [u8]) -> Vec<Extension> fails { Error } {
     // Skip allocation for empty blocks, then scan one-byte extension headers in wire order.
     if data.is_empty() { return [] }
-    let list: Vec<Extension> = Vec.with_capacity(4)
+    let list: Vec<Extension> = Vec.with_capacity(2)
     let at: u64 = 0
     while at < data.len() {
         // A zero byte pads, and identifier 0 with a length or 15 ends the block.

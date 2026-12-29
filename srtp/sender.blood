@@ -17,6 +17,8 @@ pub struct Sender {
     priv rtcp: SessionKeys
     /// highest holds the largest RTP packet index of each stream.
     priv highest: Map<u32, u64>
+    /// last_rtp_at caches the most recently accessed slot in highest to skip hash probes.
+    priv last_rtp_at: u64 = 0
     /// next_rtcp holds the next RTCP index of each stream.
     priv next_rtcp: Map<u32, u32>
 }
@@ -53,10 +55,15 @@ pub fn Sender.cleanse(mut s: Sender) needs { blood_crypto.Native } {
 /// Two different packets must never share a stream and a sequence number between wraps, because they would share a
 /// nonce. Sending the same packet again is safe.
 pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs { blood_crypto.Native } fails { Error } {
-    // Count the wraps of the sequence number using a single map lookup.
+    // Count the wraps of the sequence number using the cached slot before probing the map.
     let header = read_header(packet)?
-    let slot = s.highest.index_of_opt(header.ssrc)
+    let slot: Option<u64> = if s.last_rtp_at < s.highest.len() && s.highest.keys_view()[s.last_rtp_at] == header.ssrc {
+        .Some(s.last_rtp_at)
+    } else {
+        s.highest.index_of_opt(header.ssrc)
+    }
     let index = if slot is .Some(at) {
+        s.last_rtp_at = at
         estimate_index(s.highest.values_view()[at], header.sequence)
     } else {
         header.sequence.to_u64()
@@ -74,6 +81,7 @@ pub fn Sender.protect_rtp(mut s: Sender, move packet: Vec<u8>) -> Vec<u8> needs 
         if index >= values[at] { values[at] = index }
     } else {
         s.highest.insert(header.ssrc, index)
+        if s.highest.index_of_opt(header.ssrc) is .Some(at) { s.last_rtp_at = at }
     }
     sealed
 }

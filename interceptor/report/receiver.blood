@@ -7,6 +7,8 @@ pub struct ReceiverReports {
     priv ssrc: u32
     /// streams holds the incoming streams.
     priv streams: Map<u32, Incoming>
+    /// last_at caches the most recently accessed stream slot to skip hash probes.
+    priv last_at: u64 = 0
     /// timer runs while streams exist.
     priv timer: interceptor.Timer
 }
@@ -29,7 +31,14 @@ impl interceptor.Interceptor for ReceiverReports {
     }
     /// read_rtp measures a packet.
     fn read_rtp(mut x: Self, packet: rtp.Packet, now: u64) {
-        let .Some(at) = x.streams.index_of_opt(packet.header.ssrc) else { return }
+        let ssrc = packet.header.ssrc
+        let at: u64 = if x.last_at < x.streams.len() && x.streams.keys_view()[x.last_at] == ssrc {
+            x.last_at
+        } else {
+            let .Some(found) = x.streams.index_of_opt(ssrc) else { return }
+            x.last_at = found
+            found
+        }
         let streams = x.streams.values_view_mut()
         streams[at].record(packet.header, now)
     }

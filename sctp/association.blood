@@ -7,6 +7,9 @@ priv const MAX_INIT_TRIES: u64 = 8
 /// MAX_ERRORS is the number of timeouts in a row after which the peer counts as gone.
 priv const MAX_ERRORS: u64 = 10
 
+/// MAX_CONTROL_REPLIES_PER_PACKET caps HEARTBEAT_ACK and unknown-chunk ERROR replies emitted from one datagram.
+priv const MAX_CONTROL_REPLIES_PER_PACKET: u64 = 4
+
 /// NEVER is the time of a timer that is off.
 priv const NEVER: u64 = std.u64.MAX
 
@@ -116,6 +119,9 @@ pub fn Association.new(move config: Config, seed: [u8]) -> Association requires 
     }
 }
 
+/// has_effects reports whether any actions are queued for the host.
+pub fn Association.has_effects(a: Association) -> bool { !a.effects.is_empty() }
+
 /// take_effects returns the queued actions and empties the queue.
 pub fn Association.take_effects(mut a: Association) -> Vec<Effect> { std.mem.take(mut a.effects) }
 
@@ -130,6 +136,9 @@ pub fn Association.config(a: Association) -> Config { a.config.clone() }
 
 /// buffered returns the bytes of a stream that the peer has not acknowledged, including those not sent yet.
 pub fn Association.buffered(a: Association, stream: u16) -> u64 {
+    if a.outbound.last_lane_at < a.outbound.lanes.len() && a.outbound.lanes[a.outbound.last_lane_at].stream == stream {
+        return a.outbound.lanes[a.outbound.last_lane_at].buffered
+    }
     if a.outbound.index.lookup(stream) is .Some(lane) { a.outbound.lanes[lane].buffered } else { 0 }
 }
 
@@ -232,14 +241,15 @@ pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
     if tag != expected { return }
     a.bytes_received += packet.len()
 
-    // Read the chunks in order.
+    // Read the chunks in order while bounding control replies emitted from one datagram.
     let at = HEADER_SIZE
     let has_data = false
+    let control_replies: u64 = 0
     while at < packet.len() && a.phase != .Ended {
         let .Some(span) = read_span(packet, at) else { break }
         let kind = packet[at]
         has_data = has_data || kind == DATA
-        if !receive_chunk(mut a, kind, packet[at + 1], packet[span.from..span.to], now) { break }
+        if !receive_chunk(mut a, kind, packet[at + 1], packet[span.from..span.to], now, mut control_replies) { break }
         at = span.next
     }
     if has_data { schedule_ack(mut a.inbound, now) }
@@ -247,7 +257,7 @@ pub fn Association.receive(mut a: Association, packet: [u8], now: u64) {
 }
 
 /// receive_chunk handles one chunk and reports whether the rest of the packet counts.
-priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now: u64) -> bool {
+priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now: u64, mut control_replies: u64) -> bool {
     match kind {
         DATA => receive_data(mut a, flags, value, now),
         SACK => receive_sack(mut a, value, now),
@@ -261,7 +271,12 @@ priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now:
         INIT_ACK => receive_init_ack(mut a, value, now),
         COOKIE_ECHO => receive_cookie(mut a, value, now),
         COOKIE_ACK => { if a.phase == .CookieSent { establish(mut a, now) } }
-        HEARTBEAT => send_chunk(mut a, HEARTBEAT_ACK, 0, value),
+        HEARTBEAT => {
+            if control_replies < MAX_CONTROL_REPLIES_PER_PACKET {
+                control_replies += 1
+                send_chunk(mut a, HEARTBEAT_ACK, 0, value)
+            }
+        }
         HEARTBEAT_ACK => receive_heartbeat_ack(mut a, value, now),
         SHUTDOWN => receive_shutdown(mut a, value, now),
         SHUTDOWN_ACK => receive_shutdown_ack(mut a),
@@ -273,7 +288,10 @@ priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now:
         ERROR => {}
         _ => {
             // The top bits of an unknown type say whether to report it and whether to go on.
-            if kind & 0x40 != 0 { report_unknown(mut a, kind, flags, value) }
+            if kind & 0x40 != 0 && control_replies < MAX_CONTROL_REPLIES_PER_PACKET {
+                control_replies += 1
+                report_unknown(mut a, kind, flags, value)
+            }
             return kind & 0x80 != 0
         }
     }
@@ -284,10 +302,10 @@ priv fn receive_chunk(mut a: Association, kind: u8, flags: u8, value: [u8], now:
 priv fn settle(mut a: Association, now: u64) {
     // Resets wait for data, and the end waits for both.
     if a.phase == .Ended { return }
-    run_held_reset(mut a)
+    if a.reconfig.held.is_some() { run_held_reset(mut a) }
     flush(mut a, now)
-    request_resets(mut a, now)
-    advance_shutdown(mut a, now)
+    if !a.reconfig.queued.is_empty() { request_resets(mut a, now) }
+    if a.phase == .ShutdownPending || a.phase == .ShutdownReceived { advance_shutdown(mut a, now) }
 }
 
 /// report_unknown returns a chunk that this package does not know, cut to fit.

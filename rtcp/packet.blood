@@ -42,12 +42,17 @@ pub fn unmarshal(datagram: [u8]) -> Vec<Packet> fails { Error } {
     if datagram.is_empty() { fail .Empty }
     let packets: Vec<Packet> = Vec.with_capacity(std.num.min(datagram.len() / 8 + 1, 8))
     let statuses: u64 = 0
+    let ccfb_metrics: u64 = 0
     let at: u64 = 0
     while at < datagram.len() {
-        // Limit the statuses of the whole datagram before expanding feedback chunks, because two bytes can expand to thousands.
+        // Limit feedback expansion across the whole compound datagram before allocating.
         let frame = read_frame(datagram, at)?
-        let packet = read_packet(frame, datagram[at..frame.end], datagram[at + HEADER_SIZE..frame.body_end], MAX_STATUSES - statuses)?
+        let body = datagram[at + HEADER_SIZE..frame.body_end]
+        let packet = read_packet(frame, datagram[at..frame.end], body, MAX_STATUSES - statuses, MAX_CCFB_TOTAL_METRICS - ccfb_metrics)?
         if packet is .TransportFeedback(f) { statuses += f.statuses.len() }
+        if packet is .CongestionControlFeedback(f) {
+            for b in f.blocks { ccfb_metrics += b.metrics.len() }
+        }
         packets.push(move packet)
         at = frame.end
     }
@@ -91,7 +96,7 @@ priv fn estimate_compound_size(packets: [Packet]) -> u64 {
 }
 
 /// read_packet reads the body by the packet type and the feedback format.
-priv fn read_packet(frame: Frame, whole: [u8], body: [u8], status_budget: u64) -> Packet fails { Error } {
+priv fn read_packet(frame: Frame, whole: [u8], body: [u8], status_budget: u64, ccfb_budget: u64) -> Packet fails { Error } {
     match (frame.kind, frame.count) {
         (KIND_SENDER_REPORT, count) => .SenderReport(read_sender_report(body, count)?),
         (KIND_RECEIVER_REPORT, count) => .ReceiverReport(read_receiver_report(body, count)?),
@@ -100,7 +105,7 @@ priv fn read_packet(frame: Frame, whole: [u8], body: [u8], status_budget: u64) -
         (KIND_TRANSPORT_FEEDBACK, FORMAT_NACK) => .Nack(read_nack(body)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBR) => .Tmmbr(read_tmmbr(body)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TMMBN) => .Tmmbn(read_tmmbn(body)?),
-        (KIND_TRANSPORT_FEEDBACK, FORMAT_CCFB) => .CongestionControlFeedback(read_ccfb(body)?),
+        (KIND_TRANSPORT_FEEDBACK, FORMAT_CCFB) => .CongestionControlFeedback(read_ccfb(body, ccfb_budget)?),
         (KIND_TRANSPORT_FEEDBACK, FORMAT_TRANSPORT_WIDE) => .TransportFeedback(read_transport_feedback(body, status_budget)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_PICTURE_LOSS) => .PictureLoss(read_picture_loss(body)?),
         (KIND_PAYLOAD_FEEDBACK, FORMAT_SLI) => .SliceLossIndication(read_slice_loss(body)?),

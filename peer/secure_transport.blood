@@ -65,27 +65,41 @@ priv fn deliver(mut c: Connection, protocol: mux.Protocol, move packet: Vec<u8>,
     }
 }
 
-/// carry_dtls_effect does what the DTLS connection asks for.
-priv fn carry_dtls_effect(mut c: Connection, move effect: dtls.Effect, now: u64) needs { blood_crypto.Native } {
+/// carry_dtls_effect does what the DTLS connection asks for and reports whether another layer gained work.
+priv fn carry_dtls_effect(mut c: Connection, move effect: dtls.Effect, now: u64) -> bool needs { blood_crypto.Native } {
     match move effect {
-        .Transmit(packet) => transmit(mut c, move packet),
+        .Transmit(packet) => {
+            transmit(mut c, move packet)
+            false
+        }
         .Connected(keys) => {
             c.dtls_state = .Connected
             if move keys is .Some(k) { start_media(mut c, move k, now) }
             update_state(mut c)
             start_association(mut c, now)
+            true
         }
         .Message(data) => {
-            if c.data.associations.is_empty() { c.traffic.packets_discarded += 1 } else { c.data.associations[0].receive(data, now) }
+            if c.data.associations.is_empty() {
+                c.traffic.packets_discarded += 1
+                false
+            } else {
+                c.data.associations[0].receive(data, now)
+                true
+            }
         }
         .Closed(reason) => match reason {
-            .Requested => return,
-            .PeerClosed => finish(mut c),
+            .Requested => false,
+            .PeerClosed => {
+                finish(mut c)
+                false
+            }
             .FingerprintMismatch | .HandshakeFailed | .TimedOut | .Failed => {
                 // Nothing more can be trusted, but the application decides when to give up.
                 c.dtls_state = .Failed
                 end_channels(mut c)
                 update_state(mut c)
+                false
             }
         },
     }

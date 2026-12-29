@@ -148,8 +148,8 @@ pub fn Connection.take_events(mut c: Connection) -> Vec<Event> { std.mem.take(mu
 /// local_candidate stores a candidate that the ICE agent found, and gives it to the application.
 pub fn Connection.local_candidate(mut c: Connection, move candidate: ice.Candidate) {
     // Two ways can lead to the same address.
+    if c.state == .Closed || c.ice.candidates.any({ known => known == candidate }) { return }
     let text = candidate.text()
-    if c.state == .Closed || c.ice.candidates.any({ known => known.text() == text }) { return }
     c.ice.candidates.push(move candidate)
 
     // One section stands for the transport of all of them.
@@ -284,36 +284,34 @@ priv fn update_state(mut c: Connection) {
 
 /// pump moves effects between the layers until none is left.
 priv fn pump(mut c: Connection, now: u64) needs { blood_crypto.Native } {
+    // Drain data channels and DTLS while they feed each other; skip extra passes for host-only effects.
     loop {
-        // Drain data channels and media first so outbound sends feed DTLS in the same pass.
-        let has_moved = false
-        if !c.data.associations.is_empty() {
+        let has_feedback = false
+        if !c.data.associations.is_empty() && c.data.associations[0].has_effects() {
             for effect in move c.data.associations[0].take_effects() {
-                has_moved = true
-                carry_channel_effect(mut c, move effect, now)
+                if carry_channel_effect(mut c, move effect, now) { has_feedback = true }
             }
         }
-        if c.secure.len_linear() > 0 {
+        if c.secure.len_linear() > 0 && c.secure[0].transport.has_effects() {
             for effect in move c.secure[0].transport.take_effects() {
-                has_moved = true
-                carry_dtls_effect(mut c, move effect, now)
+                if carry_dtls_effect(mut c, move effect, now) { has_feedback = true }
             }
         }
+        if !has_feedback { break }
+    }
 
-        // Media does not wait for the data channels.
-        for datagram in move c.pipeline.take_datagrams() {
-            has_moved = true
-            protect(mut c, move datagram)
-        }
+    // Drain media datagrams and events once after DTLS/SCTP settle, since neither feeds back into DTLS or SCTP.
+    if c.pipeline.has_datagrams() {
+        for datagram in move c.pipeline.take_datagrams() { protect(mut c, move datagram) }
+    }
+    if c.pipeline.has_events() {
         for event in move c.pipeline.take_events() {
-            has_moved = true
             c.events.push(match move event {
                 .TrackStarted { transceiver, track } => .TrackStarted { transceiver, track },
                 .Media { transceiver, track, packet, is_repaired } => .Media { transceiver, track, packet: move packet, is_repaired },
                 .Control(packets) => .Control { packets: move packets },
             })
         }
-        if !has_moved { break }
     }
     report_low_queues(mut c)
     forget_closed(mut c.data)

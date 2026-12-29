@@ -125,9 +125,12 @@ test "answers with compressed names are read" {
 }
 
 test "hostile packets fail instead of looping or reading past the end" {
-    // Two pointers that name each other, and one that names itself.
+    // Two pointers that name each other, one that names itself, and pointers into the 12-byte DNS header.
     let header: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
-    for tail in [[0xc0u8, 12, 0, 1, 0, 1], [0xc0u8, 14, 0xc0, 12, 0, 1], [0xc0u8, 200, 0, 1, 0, 1], [63u8, 1, 2, 3, 4, 5]] {
+    for tail in [
+        [0xc0u8, 0, 0, 1, 0, 1], [0xc0u8, 5, 0, 1, 0, 1], [0xc0u8, 11, 0, 1, 0, 1],
+        [0xc0u8, 12, 0, 1, 0, 1], [0xc0u8, 14, 0xc0, 12, 0, 1], [0xc0u8, 200, 0, 1, 0, 1], [63u8, 1, 2, 3, 4, 5],
+    ] {
         let packet = header.clone()
         for byte in tail { packet.push(byte) }
         assert (try decode_message(packet)).is_err()

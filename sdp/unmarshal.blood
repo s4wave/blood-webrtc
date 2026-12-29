@@ -291,15 +291,56 @@ priv fn read_time_zones(text: str, mut at: u64) -> Vec<TimeZone> fails { Error }
     zones
 }
 
-/// read_attribute reads the value of an "a=" line and splits it at the first colon.
+/// read_attribute reads the value of an "a=" line and splits it at the first colon in one pass.
 priv fn read_attribute(text: str, mut at: u64) -> Attribute fails { Error } {
-    // A line without a colon, or that starts with one, is a property.
-    let (start, stop) = read_line_span(text, mut at)?
-    let colon = std.text.find_byte_in(text, start, stop, ':')
-    if colon == start || colon >= stop { return Attribute { key: intern_attr_key(text, start, stop) } }
+    // Scan once for the terminating LF, the first colon, and any invalid NUL or interior CR.
+    let start = at
+    let len = text.len()
+    let colon = len
+    let pos = start
+    while pos < len {
+        let b = text.byte(pos)
+        if b == '\n' { break }
+        if b == ':' && colon == len { colon = pos }
+        if b == 0 { fail .Syntax { at: pos } }
+        if b == '\r' {
+            // Allow only trailing CR bytes immediately before the terminating LF.
+            let cr_end = pos + 1
+            while cr_end < len && text.byte(cr_end) == '\r' { cr_end += 1 }
+            if cr_end >= len { fail .UnexpectedEnd }
+            if text.byte(cr_end) != '\n' { fail .Syntax { at: pos } }
+            at = cr_end + 1
+            if colon == start || colon >= pos { return Attribute { key: intern_attr_key(text, start, pos) } }
+            return Attribute { key: intern_attr_key(text, start, colon), value: intern_attr_value(text, colon + 1, pos) }
+        }
+        pos += 1
+    }
 
-    // Slice key and value directly, interning static attribute keys without allocating.
-    Attribute { key: intern_attr_key(text, start, colon), value: text[colon + 1..stop].clone() }
+    // Reject unterminated lines and split the attribute at the first colon when present.
+    if pos >= len { fail .UnexpectedEnd }
+    at = pos + 1
+    if colon == start || colon >= pos { return Attribute { key: intern_attr_key(text, start, pos) } }
+    Attribute { key: intern_attr_key(text, start, colon), value: intern_attr_value(text, colon + 1, pos) }
+}
+
+/// intern_attr_value returns a static literal for common WebRTC SDP attribute values to avoid heap allocations.
+priv fn intern_attr_value(text: str, start: u64, end: u64) -> str {
+    let len = end - start
+    if len == 0 { return "" }
+    match (len, text.byte(start)) {
+        (1, '0') => "0",
+        (1, '1') => "1",
+        (1, '2') => "2",
+        (1, '3') => "3",
+        (4, '5') if span_equals(text, start, end, "5000") => "5000",
+        (6, 'a') if span_equals(text, start, end, "active") => "active",
+        (6, '2') if span_equals(text, start, end, "262144") => "262144",
+        (7, 'a') if span_equals(text, start, end, "actpass") => "actpass",
+        (7, 'p') if span_equals(text, start, end, "passive") => "passive",
+        (7, 't') if span_equals(text, start, end, "trickle") => "trickle",
+        (16, '9') if span_equals(text, start, end, "9 IN IP4 0.0.0.0") => "9 IN IP4 0.0.0.0",
+        _ => text[start..end].clone(),
+    }
 }
 
 /// read_media reads the value of an "m=" line.

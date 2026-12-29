@@ -74,7 +74,7 @@ priv fn parse_extensions(line: str, mut at: u64, mut has_more: bool, mut candida
         if span_equals(line, ks, ke, "tcptype") {
             candidate.tcp_type = .Some(read_tcp_type_span(line, vs, ve)?)
         } else {
-            candidate.extensions.push(Extension { key: line[ks..ke].clone(), value: if vs == ve { "" } else { line[vs..ve].clone() } })
+            candidate.extensions.push(Extension { key: intern_ext_key(line, ks, ke), value: if vs == ve { "" } else { line[vs..ve].clone() } })
         }
         if !has_more { break }
         let next = next_space_field(line, mut at, mut has_more)?
@@ -127,10 +127,20 @@ pub fn Candidate.text(c: Candidate) -> str {
     out.push_byte(' ')
     out.push_u64(c.priority.to_u64())
 
-    // Write the host address, port, and candidate type.
+    // Write the host address, port, and candidate type without allocating for IPv4 addresses.
     out.push_byte(' ')
     match c.address {
-        .Ip(ip) => out.push_str(ip.text()),
+        .Ip(.V4(v4)) => {
+            let o = v4.octets()
+            out.push_u64(o[0].to_u64())
+            out.push_byte('.')
+            out.push_u64(o[1].to_u64())
+            out.push_byte('.')
+            out.push_u64(o[2].to_u64())
+            out.push_byte('.')
+            out.push_u64(o[3].to_u64())
+        }
+        .Ip(.V6(v6)) => out.push_str(std.sys.IpAddr.V6(v6).text()),
         .Name(name) => out.push_str(name),
     }
     out.push_byte(' ')
@@ -244,13 +254,21 @@ priv fn is_ice_span(line: str, start: u64, end: u64, shortest: u64, longest: u64
     true
 }
 
+/// intern_ext_key returns a static literal for common ICE candidate extension keys to avoid heap allocations.
+priv fn intern_ext_key(line: str, start: u64, end: u64) -> str {
+    // Match against the four standard ICE extension keys before cloning.
+    let len = end - start
+    if len == 10 && span_equals(line, start, end, "generation") { return "generation" }
+    if len == 5 && span_equals(line, start, end, "ufrag") { return "ufrag" }
+    if len == 10 && span_equals(line, start, end, "network-id") { return "network-id" }
+    if len == 12 && span_equals(line, start, end, "network-cost") { return "network-cost" }
+    line[start..end].clone()
+}
+
 /// span_equals reports whether line[start..end] equals expected byte-for-byte.
 priv fn span_equals(line: str, start: u64, end: u64, expected: str) -> bool {
-    if end - start != expected.len() { return false }
-    for i in 0..expected.len() {
-        if line.byte(start + i) != expected.byte(i) { return false }
-    }
-    true
+    let slice: view str = line[start..end]
+    slice == expected
 }
 
 /// span_eq_ignore_ascii_case reports whether line[start..end] equals expected ignoring ASCII case.

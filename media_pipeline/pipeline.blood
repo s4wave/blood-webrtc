@@ -28,8 +28,12 @@ pub struct Pipeline<I> {
     priv transceivers: Vec<Transceiver>
     /// outgoing finds the layer of an outgoing stream.
     priv outgoing: Map<u32, Outgoing>
+    /// last_out_at caches the most recently accessed outgoing map slot to skip hash probes.
+    priv last_out_at: u64 = 0
     /// incoming finds the track of an incoming stream.
     priv incoming: Map<u32, Incoming>
+    /// last_in_at caches the most recently accessed incoming map slot to skip hash probes.
+    priv last_in_at: u64 = 0
     /// probes holds the streams without a track.
     priv probes: Probes
     /// outbox collects what the interceptors send.
@@ -51,6 +55,10 @@ priv struct Outgoing {
     priv is_repair: bool
     /// is_known reports that the peer has reported on the stream, so its packets need no names any more.
     priv is_known: bool = false
+    /// mid_ext_id caches the negotiated SDES MID header extension identifier.
+    priv mid_ext_id: Option<u8> = .None
+    /// rid_ext_id caches the negotiated SDES RID or RRID header extension identifier.
+    priv rid_ext_id: Option<u8> = .None
 }
 
 /// Incoming is the place of an incoming stream.
@@ -114,6 +122,12 @@ priv fn check_live<I>(p: Pipeline<I>, index: u64) fails { Error } {
     if index >= p.transceivers.len() { fail .NoTransceiver }
     if p.transceivers[index].is_stopped { fail .Stopped }
 }
+
+/// has_datagrams reports whether any packets wait for the transport.
+pub fn Pipeline.has_datagrams<I>(p: Pipeline<I>) -> bool { !p.datagrams.is_empty() }
+
+/// has_events reports whether any events wait for the host.
+pub fn Pipeline.has_events<I>(p: Pipeline<I>) -> bool { !p.events.is_empty() }
 
 /// take_datagrams returns the packets for the transport in order.
 pub fn Pipeline.take_datagrams<I>(mut p: Pipeline<I>) -> Vec<Datagram> { std.mem.take(mut p.datagrams) }

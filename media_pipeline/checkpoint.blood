@@ -42,6 +42,7 @@ pub fn Pipeline.restore<I: interceptor.Interceptor>(mut p: Pipeline<I>, move c: 
     // Numbers never change, so the saved transceivers come first.
     let Checkpoint { engine, transceivers: saved } = move c
     p.engine = move engine
+    refresh_outgoing_extensions(mut p)
     for i in 0..saved.len() {
         if p.transceivers[i].is_stopped { continue }
         p.transceivers[i].mid = saved[i].mid.clone()

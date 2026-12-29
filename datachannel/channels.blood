@@ -70,6 +70,8 @@ pub struct Channels {
     priv channels: Vec<Channel>
     /// index finds a channel by its number.
     priv index: Map<u16, u64>
+    /// last_at caches the most recently accessed index in channels to skip hash probes.
+    priv last_at: u64 = 0
     /// next_id is the first number of this side that never served.
     priv next_id: u32
     /// free_ids holds the numbers of this side that served and are free again.
@@ -124,7 +126,7 @@ pub fn Channels.open_negotiated(mut c: Channels, id: u16, options: Options) fail
 /// send queues a message on a channel.
 pub fn Channels.send(mut c: Channels, id: u16, text: bool, move data: Vec<u8>, now: u64) fails { Error } {
     // Look at the channel.
-    let at = c.index.lookup(id) ?? fail .UnknownChannel
+    let at = lookup_channel(mut c, id) ?? fail .UnknownChannel
     if c.channels[at].closing { fail .Closing }
     let reliability: sctp.Reliability = match c.channels[at].reliability {
         .Reliable => .Reliable,
@@ -161,6 +163,9 @@ pub fn Channels.is_connected(c: Channels) -> bool { c.association.is_connected()
 
 /// zero_checksum_enabled reports whether the underlying association negotiated RFC 9653 zero checksums.
 pub fn Channels.zero_checksum_enabled(c: Channels) -> bool { c.association.zero_checksum_enabled() }
+
+/// has_effects reports whether any actions are queued for the host.
+pub fn Channels.has_effects(c: Channels) -> bool { !c.effects.is_empty() }
 
 /// take_effects returns the queued actions and empties the queue.
 pub fn Channels.take_effects(mut c: Channels) -> Vec<Effect> { std.mem.take(mut c.effects) }
@@ -219,18 +224,26 @@ priv fn use_id(mut c: Channels, id: u16) {
 /// is_own_id reports whether this side opens channels with the number.
 priv fn is_own_id(c: Channels, id: u16) -> bool { (id % 2 == 0) == (c.role == .Client) }
 
+/// lookup_channel returns the index of channel id using the single-slot cache before probing the map.
+priv fn lookup_channel(mut c: Channels, id: u16) -> Option<u64> {
+    if c.last_at < c.channels.len() && c.channels[c.last_at].id == id { return .Some(c.last_at) }
+    let .Some(at) = c.index.lookup(id) else { return .None }
+    c.last_at = at
+    .Some(at)
+}
+
 /// add_channel stores a channel.
 priv fn add_channel(mut c: Channels, move channel: Channel) {
-    c.index.insert(channel.id, c.channels.len())
+    let at = c.channels.len()
+    c.index.insert(channel.id, at)
     c.channels.push(move channel)
+    c.last_at = at
 }
 
 /// absorb handles what the association reports until it has nothing new.
 priv fn absorb(mut c: Channels, now: u64) {
-    loop {
-        let news = c.association.take_effects()
-        if news.is_empty() { return }
-        for effect in move news {
+    while c.association.has_effects() {
+        for effect in move c.association.take_effects() {
             match move effect {
                 .Transmit(packet) => c.effects.push(.Transmit { packet: move packet }),
                 .Connected => c.effects.push(.Connected),
@@ -240,6 +253,7 @@ priv fn absorb(mut c: Channels, now: u64) {
                 .Closed(reason) => {
                     c.channels.clear()
                     c.index = Map.new()
+                    c.last_at = 0
                     c.held_size = 0
                     c.effects.push(.Closed { reason: if c.violated { .ProtocolViolation } else { reason } })
                 }
@@ -251,7 +265,7 @@ priv fn absorb(mut c: Channels, now: u64) {
 /// handle takes one event of the peer.
 priv fn handle(mut c: Channels, id: u16, move event: Event, now: u64) {
     // Between both resets the peer may already use the number again, while this side still waits for an answer.
-    let found = c.index.lookup(id)
+    let found = lookup_channel(mut c, id)
     if found is .Some(at) {
         if c.channels[at].peer_done {
             hold(mut c, at, move event)

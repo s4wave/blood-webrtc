@@ -127,45 +127,7 @@ pub fn tcp_addresses(ports: std.sync.Mutex<Ports>) -> Vec<std.sys.SocketAddr> {
     ports.with { mut p => p.tcp.map { socket => socket.address } }
 }
 
-/// IFADDRS_OFF_NEXT is the byte offset of ifa_next in LP64 struct ifaddrs.
-priv const IFADDRS_OFF_NEXT: u64 = 0
-
-/// IFADDRS_OFF_NAME is the byte offset of ifa_name in LP64 struct ifaddrs.
-priv const IFADDRS_OFF_NAME: u64 = 8
-
-/// IFADDRS_OFF_FLAGS is the byte offset of ifa_flags in LP64 struct ifaddrs.
-priv const IFADDRS_OFF_FLAGS: u64 = 16
-
-/// IFADDRS_OFF_ADDR is the byte offset of ifa_addr in LP64 struct ifaddrs.
-priv const IFADDRS_OFF_ADDR: u64 = 24
-
-/// IFF_UP marks an active network interface.
-priv const IFF_UP: u32 = 1
-
-/// IFF_LOOPBACK marks a loopback network interface.
-priv const IFF_LOOPBACK: u32 = 8
-
-/// SIN_ADDR_OFF is the byte offset of sin_addr in struct sockaddr_in.
-priv const SIN_ADDR_OFF: u64 = 4
-
-/// SIN6_ADDR_OFF is the byte offset of sin6_addr in struct sockaddr_in6.
-priv const SIN6_ADDR_OFF: u64 = 8
-
-/// MAX_IFNAME_BYTES bounds interface name reads from getifaddrs.
-priv const MAX_IFNAME_BYTES: u64 = 64
-
-/// IfAddrsSys exposes POSIX getifaddrs and freeifaddrs for enumerating IPv4 and IPv6 interfaces with names.
-@target(os: "linux", os: "macos")
-pub shareable extern service IfAddrsSys {
-    /// getifaddrs allocates a linked list of local network interface addresses.
-    fn getifaddrs(mut ifap: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs";
-    /// freeifaddrs releases the list returned by getifaddrs.
-    fn freeifaddrs(ifap: std.ffi.Ptr<u8>) = "freeifaddrs";
-}
-
 /// host_addresses returns non-loopback IPv4 addresses from std.sys.Net.local_addrs with port 0.
-///
-/// For IPv6 addresses and OS interface names, call host_interfaces or host_addresses_filtered with std.Unsafe and IfAddrsSys.
 pub fn host_addresses() -> Vec<std.sys.SocketAddr> needs { std.sys.Net } fails { std.sys.IoError } {
     let found: Vec<std.sys.SocketAddr> = []
     for ip in std.sys.Net.local_addrs()? {
@@ -174,105 +136,21 @@ pub fn host_addresses() -> Vec<std.sys.SocketAddr> needs { std.sys.Net } fails {
     found
 }
 
-/// host_addresses_filtered returns local IPv4 and IPv6 UDP host addresses with port 0 that match filter.
-pub fn host_addresses_filtered(filter: HostFilter) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.Unsafe, IfAddrsSys } fails { std.sys.IoError } {
+/// host_addresses_filtered returns local UDP host addresses with port 0 that match filter.
+pub fn host_addresses_filtered(filter: HostFilter) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } fails { std.sys.IoError } {
     filter_addresses(host_interfaces()?, filter, .Udp)
 }
 
-/// host_interfaces returns all active IPv4 and IPv6 interface addresses with their OS interface names.
-pub fn host_interfaces() -> Vec<HostInterface> needs { std.sys.Net, std.Unsafe, IfAddrsSys } fails { std.sys.IoError } {
-    if !(std.os.target() is .Linux | .MacOs) {
-        let fallback: Vec<HostInterface> = []
-        for ip4 in std.sys.Net.local_addrs()? {
-            let ip = std.sys.IpAddr.V4(ip4)
-            fallback.push(HostInterface { name: "", ip, is_loopback: is_loopback_ip(ip) })
-        }
-        return fallback
+/// host_interfaces returns active local IPv4 interface addresses from std.sys.Net.local_addrs.
+///
+/// Callers that need OS interface names or IPv6 addresses can pass explicit HostInterface entries to filter_addresses or open_with_interfaces.
+pub fn host_interfaces() -> Vec<HostInterface> needs { std.sys.Net } fails { std.sys.IoError } {
+    let found: Vec<HostInterface> = []
+    for ip4 in std.sys.Net.local_addrs()? {
+        let ip = std.sys.IpAddr.V4(ip4)
+        if !is_unspecified_ip(ip) { found.push(HostInterface { name: "", ip, is_loopback: is_loopback_ip(ip) }) }
     }
-    match try posix_host_interfaces() {
-        .Ok(found) => found,
-        .Err(errno) => fail std.sys.io_of(errno.code, "getifaddrs"),
-    }
-}
-
-/// posix_host_interfaces enumerates UP IPv4 and IPv6 addresses using POSIX getifaddrs.
-priv fn posix_host_interfaces() -> Vec<HostInterface> needs { std.Unsafe, IfAddrsSys } fails { std.os.Errno } {
-    // Call getifaddrs, retrying on EINTR.
-    let head_opt: Option<std.ffi.Ptr<u8>> = loop {
-        let ptr: Option<std.ffi.Ptr<u8>> = .None
-        let got: std.os.Attempt<Option<std.ffi.Ptr<u8>>> = try {
-            let _ = IfAddrsSys.getifaddrs(mut ptr)?
-            std.os.Attempt.Done { value: ptr }
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        }
-        if std.os.settle(got)? is .Some(value) { break value }
-    }
-    let .Some(head) = head_opt else { return [] }
-
-    // Copy all UP IPv4 and IPv6 entries before freeing the list.
-    defer IfAddrsSys.freeifaddrs(head)
-    let os = std.os.target()
-    let out: Vec<HostInterface> = []
-    let cur = head.raw()
-    while cur != 0 {
-        if read_ifaddr_entry(os, cur) is .Some(entry) { out.push(move entry) }
-        cur = std.ffi.Ptr.from_raw<u64>(cur + IFADDRS_OFF_NEXT).read()
-    }
-    out
-}
-
-/// read_ifaddr_entry reads one struct ifaddrs node when it is UP and carries an IPv4 or IPv6 address.
-priv fn read_ifaddr_entry(os: std.os.Os, node: u64) -> Option<HostInterface> needs { std.Unsafe } {
-    // Skip interfaces that are down or have no socket address.
-    let flags = std.ffi.Ptr.from_raw<u32>(node + IFADDRS_OFF_FLAGS).read()
-    let sa = std.ffi.Ptr.from_raw<u64>(node + IFADDRS_OFF_ADDR).read()
-    if (flags & IFF_UP) == 0 || sa == 0 { return .None }
-
-    // Decode the address family using the OS sockaddr layout.
-    let b0 = std.ffi.Ptr.from_raw<u8>(sa).read()
-    let b1 = std.ffi.Ptr.from_raw<u8>(sa + 1).read()
-    let family = if os is .MacOs { b1.to_i32() } else { (b0.to_u32() | (b1.to_u32() << 8)).to_i32() }
-    let ip = if family == std.os.AF_INET {
-        read_ipv4_at(sa + SIN_ADDR_OFF)
-    } else if family == std.os.AF_INET6 {
-        read_ipv6_at(sa + SIN6_ADDR_OFF)
-    } else {
-        return .None
-    }
-    if is_unspecified_ip(ip) { return .None }
-
-    // Copy the NUL-terminated interface name and loopback flag.
-    let name_ptr = std.ffi.Ptr.from_raw<u64>(node + IFADDRS_OFF_NAME).read()
-    let name = read_c_name(name_ptr)
-    let is_loopback = (flags & IFF_LOOPBACK) != 0 || is_loopback_ip(ip)
-    .Some(HostInterface { name: move name, ip, is_loopback })
-}
-
-/// read_ipv4_at reads four network-order bytes into an IPv4 address.
-priv fn read_ipv4_at(addr: u64) -> std.sys.IpAddr needs { std.Unsafe } {
-    let octets: [u8; 4] = [0u8; 4]
-    for i in 0..4u64 { octets[i] = std.ffi.Ptr.from_raw<u8>(addr + i).read() }
-    .V4(std.sys.Ipv4Addr.from_octets(octets))
-}
-
-/// read_ipv6_at reads sixteen network-order bytes into an IPv6 address.
-priv fn read_ipv6_at(addr: u64) -> std.sys.IpAddr needs { std.Unsafe } {
-    let octets: [u8; 16] = [0u8; 16]
-    for i in 0..16u64 { octets[i] = std.ffi.Ptr.from_raw<u8>(addr + i).read() }
-    .V6(std.sys.Ipv6Addr.from_octets(octets))
-}
-
-/// read_c_name reads a bounded NUL-terminated interface name into a string.
-priv fn read_c_name(addr: u64) -> str needs { std.Unsafe } {
-    if addr == 0 { return "" }
-    let bytes = std.bytes.Bytes.with_capacity(16)
-    for i in 0..MAX_IFNAME_BYTES {
-        let ch = std.ffi.Ptr.from_raw<u8>(addr + i).read()
-        if ch == 0 { break }
-        bytes.push_byte(ch)
-    }
-    bytes.into_str_lossy()
+    found
 }
 
 /// interface_name_for returns the first interface name assigned to ip, if any.

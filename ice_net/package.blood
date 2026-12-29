@@ -12,6 +12,6 @@ Package {
             allow_ffi: true,
         }
     ]
-    ffi: .Some { value: Ffi { symbols: ["getpeername", "getifaddrs", "freeifaddrs"] } }
+    ffi: .Some { value: Ffi { symbols: ["getpeername"] } }
     caps: [.Clock, .Net, .Random, .Scheduler]
 }

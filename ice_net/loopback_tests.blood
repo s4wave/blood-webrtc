@@ -340,12 +340,14 @@ test "ephemeral udp port range binds inside bounds, skips busy ports, and fails 
 }
 
 test "host_interfaces and host_addresses_filtered exclude loopback, unspecified, and link-local addresses" {
-    provide { std.sys.Host, std.Unsafe, IfAddrsSys } {
+    provide { std.sys.Host } {
         let interfaces = host_interfaces()?
         assert !interfaces.is_empty()
         for iface in interfaces {
             assert !is_unspecified_ip(iface.ip)
         }
+        let with_loopback = host_addresses_filtered(HostFilter { include_loopback: true })?
+        assert !with_loopback.is_empty()
         for address in host_addresses_filtered(HostFilter {})? {
             assert address.port() == 0
             assert !is_loopback_ip(address.ip())

@@ -98,6 +98,7 @@ priv fn request_ufrag_range(packet: [u8]) -> Option<(u64, u64)> {
     // Walk STUN attributes in wire order, ignoring any attributes that appear after integrity or fingerprint.
     let at = stun.HEADER_SIZE
     let ufrag: Option<(u64, u64)> = .None
+    let seen_username = false
     let locked = false
     while at < end {
         if end - at < stun.ATTRIBUTE_HEADER_SIZE { return .None }
@@ -106,7 +107,8 @@ priv fn request_ufrag_range(packet: [u8]) -> Option<(u64, u64)> {
         let val_start = at + stun.ATTRIBUTE_HEADER_SIZE
         let next = val_start + ((len + 3) & ~3u64)
         if next > end { return .None }
-        if !locked && kind == stun.ATTR_USERNAME && ufrag.is_none() {
+        if !locked && kind == stun.ATTR_USERNAME && !seen_username {
+            seen_username = true
             ufrag = find_ufrag_span(packet, val_start, val_start + len)
         }
         if kind == stun.ATTR_MESSAGE_INTEGRITY || kind == stun.ATTR_MESSAGE_INTEGRITY_SHA256 || kind == stun.ATTR_FINGERPRINT {

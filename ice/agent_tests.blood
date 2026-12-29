@@ -614,3 +614,34 @@ test "router request_ufrag ignores USERNAME appended after MESSAGE-INTEGRITY" {
         assert seen.is_empty()
     }
 }
+
+test "router request_ufrag does not fall through past a malformed first USERNAME" {
+    // Build a Binding request with a colon-less USERNAME before a valid one.
+    let no_colon = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [5u8; 12])
+    no_colon.add_text(stun.ATTR_USERNAME, "nocolon")?
+    no_colon.add_text(stun.ATTR_USERNAME, "abc:def")?
+    let no_colon_raw = no_colon.into_vec()
+    let decoded_no_colon = stun.Message.decode(no_colon_raw)?
+    let first_username = decoded_no_colon.text(stun.ATTR_USERNAME)?
+    assert (try first_username.find(":")).is_err()
+    assert request_ufrag_range(no_colon_raw).is_none()
+    assert request_ufrag(no_colon_raw).is_none()
+
+    // Build a Binding request with an invalid UTF-8 USERNAME before a valid one.
+    let bad_utf8 = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [6u8; 12])
+    bad_utf8.add(stun.ATTR_USERNAME, [0xffu8, ':', 'x'])?
+    bad_utf8.add_text(stun.ATTR_USERNAME, "abc:def")?
+    let bad_utf8_raw = bad_utf8.into_vec()
+    let decoded_bad_utf8 = stun.Message.decode(bad_utf8_raw)?
+    assert (try decoded_bad_utf8.text(stun.ATTR_USERNAME)).is_err()
+    assert request_ufrag_range(bad_utf8_raw).is_none()
+    assert request_ufrag(bad_utf8_raw).is_none()
+
+    // Confirm Router.for_each_receiver also refuses to route either packet by the second USERNAME.
+    let router = Router.new()
+    router.register("abc", 42)
+    let seen: Vec<u64> = []
+    router.for_each_receiver(ip4(1, 2, 3000), no_colon_raw) { id => seen.push(id) }
+    router.for_each_receiver(ip4(1, 2, 3000), bad_utf8_raw) { id => seen.push(id) }
+    assert seen.is_empty()
+}
